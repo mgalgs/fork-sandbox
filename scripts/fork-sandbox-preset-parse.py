@@ -78,11 +78,15 @@ except ImportError:
     )
     sys.exit(1)
 
-HARNESSES = ("claude", "pi", "pi-local", "codex")
+HARNESSES = ("claude", "pi", "pi-local", "codex", "agy")
 
-# Which agent property carries a harness's own extra-argument flag.
+# Which agent property carries a harness's own extra-argument flag. agy has
+# settable key this round: its flags (model, effort, output format,
+# permissions) are fixed by the launcher, so every *-args key is refused on an
+# agy seat, and "agy_args" is a placeholder that is always empty.
 ARGS_KEY_FOR_HARNESS = {"claude": "claude_args", "pi": "pi_args",
-                        "pi-local": "pi_args", "codex": "codex_args"}
+                        "pi-local": "pi_args", "codex": "codex_args",
+                        "agy": "agy_args"}
 
 STEP_ACTIONS = ("code", "review", "maintain", "plan")
 
@@ -170,6 +174,7 @@ def main():
             fail(f"agents.{name}: expected a mapping of properties")
         agent = {"harness": "", "model": "", "claude_args": "", "pi_args": "",
                  "codex_args": "",
+                 "agy_args": "",
                  "repeat": 1, "refresh_at": "", "refresh_max": "",
                  "endpoint": "", "network": ""}
         for prop, value in props.items():
@@ -181,7 +186,7 @@ def main():
                 # (an OpenRouter model id carries its own slash).
                 harness, _, combined = value.partition("/")
                 if harness not in HARNESSES:
-                    fail(f"{path}: takes 'claude', 'pi' or 'codex', not "
+                    fail(f"{path}: takes 'claude', 'pi', 'codex' or 'agy', not "
                          f"'{harness}'")
                 agent["harness"] = harness
                 if combined:

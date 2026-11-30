@@ -1344,6 +1344,8 @@ config_dir="${FORK_SANDBOX_CONFIG_DIR:-$HOME/.config/fork-sandbox}"
 # confirmation, not in an error.
 declare -A FS_CONFIGURE_TARGETS=(
     [pi.env:OPENROUTER_API_KEY]=secret
+    [agy.env:GEMINI_API_KEY]=secret
+    [agy.env:GOOGLE_GEMINI_BASE_URL]=plain
     [model.env:MODEL_ENDPOINT]=plain
     [model.env:MODEL_ID]=plain
     [model.env:MODEL_CTX]=plain
@@ -1360,7 +1362,7 @@ Usage: fork-sandbox.sh configure [--remove] [--all] [--dry-run]
 
 Discover per-machine config already on this host -- an OPENROUTER_API_KEY,
 a local model endpoint, a kubectl context -- and install the pieces you
-pick into ~/.config/fork-sandbox/{pi,model,k8s}.env.
+pick into ~/.config/fork-sandbox/{pi,agy,model,k8s}.env.
 
   --remove    show what is currently set and remove the selected keys,
               instead of adding new ones.
@@ -2073,7 +2075,7 @@ while [[ "${1:-}" == -* ]]; do
             shift
             ;;
         --harness)
-            harness_spec="${2:?--harness requires claude, pi or codex}"
+            harness_spec="${2:?--harness requires claude, pi, codex or agy}"
             harness_given=true
             shift 2
             ;;
@@ -2109,7 +2111,7 @@ while [[ "${1:-}" == -* ]]; do
             shift 2
             ;;
         --review-harness)
-            review_harness_spec="${2:?--review-harness requires claude, pi or codex}"
+            review_harness_spec="${2:?--review-harness requires claude, pi, codex or agy}"
             review_harness_given=true
             shift 2
             ;;
@@ -2194,7 +2196,7 @@ while [[ "${1:-}" == -* ]]; do
             shift 2
             ;;
         --maintainer-harness)
-            maintainer_harness_spec="${2:?--maintainer-harness requires claude, pi or codex}"
+            maintainer_harness_spec="${2:?--maintainer-harness requires claude, pi, codex or agy}"
             maintainer_harness_given=true
             shift 2
             ;;
@@ -3347,9 +3349,9 @@ if [[ "$harness" == "pi-local" ]]; then
 fi
 
 case "$harness" in
-    claude|pi|codex) ;;
+    claude|pi|codex|agy) ;;
     *)
-        echo "Error: --harness takes 'claude', 'pi' or 'codex'," >&2
+        echo "Error: --harness takes 'claude', 'pi', 'codex' or 'agy'," >&2
         echo "not '$harness'." >&2
         exit 1
         ;;
@@ -3375,10 +3377,10 @@ if [[ "$review_harness_given" == true ]]; then
     fi
 
     case "$review_harness" in
-        claude|pi|codex) ;;
+        claude|pi|codex|agy) ;;
         *)
-            echo "Error: --review-harness takes 'claude', 'pi' or" >&2
-            echo "'codex', not '$review_harness'." >&2
+            echo "Error: --review-harness takes 'claude', 'pi', 'codex'" >&2
+            echo "or 'agy', not '$review_harness'." >&2
             exit 1
             ;;
     esac
@@ -3404,13 +3406,31 @@ if [[ "$maintainer_harness_given" == true ]]; then
     fi
 
     case "$maintainer_harness" in
-        claude|pi|codex) ;;
+        claude|pi|codex|agy) ;;
         *)
-            echo "Error: --maintainer-harness takes 'claude', 'pi'" >&2
-            echo "or 'codex', not '$maintainer_harness'." >&2
+            echo "Error: --maintainer-harness takes 'claude', 'pi'," >&2
+            echo "'codex' or 'agy', not '$maintainer_harness'." >&2
             exit 1
             ;;
     esac
+fi
+
+# agy is a local-only harness this round: its key rides a per-harness env
+# file on this machine, and the cluster path has neither the binary nor the
+# proxy for it yet. Refused for any seat that names it, before anything is
+# submitted, rather than letting a pod fail on an unknown harness.
+fs_refuse_agy_k8s() {
+    echo "Error: --harness agy is not supported with --k8s. The Antigravity" >&2
+    echo "CLI runs in local sandboxes only for now; the cluster has no agy" >&2
+    echo "image or Gemini key proxy. Drop --k8s, or seat the run on another" >&2
+    echo "harness." >&2
+    exit 1
+}
+if [[ "$k8s_mode" == true ]]; then
+    for k8s_agy_h in "$harness" "${review_harness:-}" "${maintainer_harness:-}"; do
+        [[ "$k8s_agy_h" == agy ]] && fs_refuse_agy_k8s
+    done
+    unset k8s_agy_h
 fi
 
 # pi is the cluster path's default harness (see the --k8s block below,
@@ -3511,6 +3531,17 @@ resolve_model() {
 
     case "$resolve_harness" in
         claude|pi)
+            return 0
+            ;;
+        agy)
+            # A tier token (hydrogen, neon, carbon) becomes its agy slug; any
+            # other value goes through verbatim and agy itself refuses an
+            # unknown slug. One table: FS_AGY_MODEL_SLUGS in the lib.
+            resolved="$(fs_agy_model_slug "$current")"
+            if [[ "$resolved" != "$current" ]]; then
+                echo "fork-sandbox: model '$current' -> '$resolved' (agy tiers)" >&2
+            fi
+            printf -v "$varname" '%s' "$resolved"
             return 0
             ;;
         codex)
@@ -3712,6 +3743,12 @@ if [[ "$harness" == "claude" && "$network" == "sealed" ]]; then
     echo "A local proxy that lets claude talk to a self-hosted endpoint is" >&2
     echo "tabled, not built -- sealed currently means pi against a" >&2
     echo "self-hosted endpoint only." >&2
+    exit 1
+fi
+if [[ "$harness" == "agy" && "$network" == "sealed" ]]; then
+    echo "Error: --network sealed is not supported with --harness agy: it" >&2
+    echo "talks to the Gemini API, and no self-hosted-endpoint path exists for" >&2
+    echo "it." >&2
     exit 1
 fi
 if [[ "$harness" == "codex" && "$network" == "sealed" ]]; then
@@ -4363,6 +4400,12 @@ if [[ "$k8s_mode" == true ]]; then
             exit 1
         fi
     fi
+
+    # agy seats named by a preset (the flag-named ones were refused earlier).
+    for k8s_agy_h in "${preset_agent_harness[@]:-}" "${preset_step_fix_harness[@]:-}"; do
+        [[ "$k8s_agy_h" == agy ]] && fs_refuse_agy_k8s
+    done
+    unset k8s_agy_h
 
     # Same handoff check the local path applies below, applied here before
     # this run is handed to fork-sandbox-k8s.sh: this script is meant to be
@@ -5945,6 +5988,70 @@ codex)
     run_formatter=""
     fs_reject_unsafe_chars "$codex_bin" "$codex_auth_src" "$codex_auth_dir" \
         "$codex_real" "$codex_bin_dir" "$codex_root" "$codex_node"
+    ;;
+
+agy)
+    # Google's Antigravity CLI, the harness Gemini models run best in. A
+    # local-only harness this round (--k8s refuses it above). The key is a
+    # Gemini API key in agy.env, the pi precedent: visible to the leg, which
+    # is the accepted risk, with egress pinning as the mitigation. NEVER the
+    # operator's Google login: agy's own sign-in state (~/.gemini, a keyring,
+    # ADC) is not bound or passed, and agy.env may carry only the two keys in
+    # FS_AGY_ENV_KEYS. Checked before anything is cloned.
+    harness_env_file="$config_dir/agy.env"
+    fs_agy_check_env_file "$harness_env_file" || exit 1
+    if [[ -z "$rh_model" ]]; then
+        echo "Error: an agy run needs --model (hydrogen, neon, carbon, or a slug" >&2
+        echo "from \`agy models\`). Without one agy would pick its own default" >&2
+        echo "model, which is not one of the Gemini 4 tiers." >&2
+        exit 1
+    fi
+    agy_real=""
+    if [[ "$FS_BACKEND_TOOLCHAIN" == host ]]; then
+        agy_real="$(command -v agy 2>/dev/null || true)"
+        [[ -n "$agy_real" ]] || agy_real="$HOME/.local/bin/agy"
+        if [[ ! -x "$agy_real" ]]; then
+            echo "Error: cannot find agy. Install the Antigravity CLI:" >&2
+            echo "  curl -fsSL https://antigravity.google/cli | bash" >&2
+            exit 1
+        fi
+        agy_real="$(readlink -f "$agy_real")"
+        # One static binary, so one file to bind, unless /usr has it already.
+        if [[ "$agy_real" != /usr/* ]]; then
+            harness_flags+=(--bind-ro "$agy_real")
+        fi
+        harness_bin="$agy_real"
+        harness_version="$("$agy_real" --version 2>/dev/null | head -1 || true)"
+    else
+        agy_real="agy"
+        harness_bin="agy"
+        harness_version="$image_toolchain_version"
+    fi
+    #   --settings             session-only settings, never written: this is
+    #                          how the Gemini API-key provider is chosen
+    #                          without a settings.json in the sandbox home.
+    #   --model                a slug; agy exits non-zero on an unknown one
+    #                          rather than falling back.
+    #   --output-format stream-json
+    #                          NDJSON init/step_update/result events: the
+    #                          result carries the status, turns and usage.
+    #   --dangerously-skip-permissions
+    #                          the sandbox is the permission boundary. Note
+    #                          agy soft-denies an unapproved action and exits
+    #                          0, which is why success is the result's status,
+    #                          never the exit code (fs_agy_error).
+    # No -p: it takes its prompt as an ARGUMENT, and the prompt is a handoff
+    # of any size. With a non-tty stdin agy runs in print mode and reads the
+    # prompt from stdin, like every other harness here.
+    harness_cmd=("$agy_real" --settings '{"modelProvider":"gemini"}'
+                 --model "$rh_model" --output-format stream-json
+                 --dangerously-skip-permissions)
+    # shellcheck disable=SC2034  # read by fs_build_sandbox_cmd via its own
+    # nameref -- see fs_resolve_harness's declarations, above.
+    harness_exec=1
+    # agy's NDJSON is not claude's stream-json; the log keeps it raw.
+    run_formatter=""
+    fs_reject_unsafe_chars "$harness_env_file" "$agy_real"
     ;;
     esac
 

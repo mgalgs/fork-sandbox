@@ -2088,7 +2088,7 @@ printf '\n== the spec compiler ranks its models ==\n'
 check "--models lists each family weakest first" \
     "$(printf '%s\n' 'claude 1 haiku' 'claude 2 sonnet' 'claude 3 opus' \
         'claude 4 fable' 'codex 1 luna' 'codex 2 terra' 'codex 3 sol' \
-        'codex 4 astra')" \
+        'codex 4 astra' 'agy 1 hydrogen' 'agy 2 neon' 'agy 3 carbon')" \
     "$(python3 "$repo_dir/scripts/fork-sandbox-pipeline-spec.py" --models)"
 # check_ranks against doctored tables: loaded by path, since the filename's
 # hyphens are not a valid module name.
@@ -2111,7 +2111,7 @@ check "a name ranked twice is refused" \
     "$(rank_problems 'ps.RANKS["codex"] = ("luna", "sol", "sol", "terra", "astra")')"
 check "a name ranked under another family is refused" \
     "'sonnet' is ranked under codex, not its native harness claude" \
-    "$(rank_problems 'ps.RANKS = {"claude": ("haiku", "opus", "fable"), "codex": ("luna", "terra", "sol", "astra", "sonnet")}')"
+    "$(rank_problems 'ps.RANKS = {"claude": ("haiku", "opus", "fable"), "codex": ("luna", "terra", "sol", "astra", "sonnet"), "agy": ("hydrogen", "neon", "carbon")}')"
 check "a ranked name missing from MODELS is refused" \
     "'nova' is ranked but not in MODELS" \
     "$(rank_problems 'ps.RANKS["codex"] = ps.RANKS["codex"] + ("nova",)')"

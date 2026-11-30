@@ -52,7 +52,7 @@ Provenance (source):
 
 Network (isolation):
   Every run_end carries `network` alongside `harness` -- `harness` names
-  the binary (claude, pi, codex), `network` says what it could reach
+  the binary (claude, pi, codex, agy), `network` says what it could reach
   (pinned | sealed). A record from before the two were split carries only
   harness="pi-local"; list, show and stats normalize that on read to
   harness="pi", network="sealed" -- the log file itself is never rewritten,
@@ -505,7 +505,8 @@ PIPELINE_FIX_KEYS = ("harness", "model", "repeat")
 # under a slug-plus-hash name that does not parse back as a spec --
 # test_model_aliases_cover_pipeline_spec_models below holds the two tables
 # in step so a model added to one and not the other fails loudly.
-MODEL_ALIASES = ("sonnet", "opus", "haiku", "fable", "terra", "sol", "luna", "astra")
+MODEL_ALIASES = ("sonnet", "opus", "haiku", "fable", "terra", "sol", "luna", "astra",
+                 "hydrogen", "neon", "carbon")
 STAGE_LETTERS = {"code": "c", "review": "r", "maintain": "m", "plan": "p"}
 
 STEP_LOOP_RE = re.compile(r"step-([0-9]+)-loop\.json")

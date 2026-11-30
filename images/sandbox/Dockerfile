@@ -112,6 +112,7 @@ RUN set -eu; \
 ARG CLAUDE_VERSION=latest
 ARG CODEX_VERSION=latest
 ARG PI_VERSION=latest
+ARG AGY_VERSION=latest
 
 RUN if [ "$CLAUDE_VERSION" != none ]; then \
         npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_VERSION"; \
@@ -124,6 +125,35 @@ RUN if [ "$PI_VERSION" != none ]; then \
     fi
 RUN npm cache clean --force
 
+# The Antigravity CLI (agy) is a single native binary, not an npm package. It
+# is installed the way Google's own installer does it -- the release manifest
+# names the archive and its SHA-512 -- but into /usr/local/bin rather than a
+# home directory, and with the checksum checked here rather than trusted. Its
+# release server publishes only the current version per platform, hence
+# "latest" or "none". Auto-update has nowhere to write in a run and egress is
+# pinned, so it simply does not happen.
+RUN if [ "$AGY_VERSION" != none ]; then \
+        set -eu; \
+        case "$(dpkg --print-architecture)" in \
+            amd64) agy_platform=linux_amd64 ;; \
+            arm64) agy_platform=linux_arm64 ;; \
+            *) echo 'Error: agy has no build for this architecture.' >&2; exit 1 ;; \
+        esac; \
+        agy_tmp="$(mktemp -d)"; \
+        curl -fsSLo "$agy_tmp/manifest.json" \
+            "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${agy_platform}.json"; \
+        agy_url="$(jq -er .url "$agy_tmp/manifest.json")"; \
+        agy_sha="$(jq -er .sha512 "$agy_tmp/manifest.json")"; \
+        curl -fsSLo "$agy_tmp/payload" "$agy_url"; \
+        echo "$agy_sha  $agy_tmp/payload" | sha512sum -c -; \
+        case "$agy_url" in \
+            *.tar.gz*) tar -xzf "$agy_tmp/payload" -C "$agy_tmp" antigravity; \
+                       install -m 0755 "$agy_tmp/antigravity" /usr/local/bin/agy ;; \
+            *) install -m 0755 "$agy_tmp/payload" /usr/local/bin/agy ;; \
+        esac; \
+        rm -rf "$agy_tmp"; \
+    fi
+
 # What is actually in here, readable from inside a run and from `docker run`.
 # A run record that names the image should be able to say what the image held,
 # rather than leave "which claude ran this?" to guesswork.
@@ -134,6 +164,7 @@ RUN { \
         echo "claude=$(claude --version 2>/dev/null | head -1 || echo none)"; \
         echo "codex=$(codex --version 2>/dev/null | head -1 || echo none)"; \
         echo "pi=$(pi --version 2>/dev/null | head -1 || echo none)"; \
+        echo "agy=$(agy --version 2>/dev/null | head -1 || echo none)"; \
     } > /etc/fork-sandbox-image \
     && chmod 0444 /etc/fork-sandbox-image \
     && cat /etc/fork-sandbox-image

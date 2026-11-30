@@ -1567,6 +1567,11 @@ elif [[ "$usage_source" == "codex" && -s "$events" ]]; then
                              + ([.[].output_tokens // empty] | add)),
             }
           end' "$events" 2>/dev/null)"
+elif [[ "$usage_source" == "agy" ]]; then
+    # agy's result event carries the counts; the price comes from the model
+    # its own init event names (fs_agy_cost), null when that model has none.
+    run_usage="$(fs_agy_usage "$events")"
+    run_cost="$(fs_agy_cost "$events")"
 elif [[ -n "$formatter" && -s "$events" ]]; then
     run_cost="$("$formatter" --cost "$events" 2>/dev/null)"
     run_usage="$("$formatter" --usage "$events" 2>/dev/null)"
@@ -1580,6 +1585,18 @@ fi
 # rather than the summary saying only that the session wrote no result.
 if [[ -z "$run_error" ]]; then
     run_error="$(fs_harness_error "$harness" "$events")"
+fi
+# agy exits 0 on a soft-denied action and on several failures, so its exit
+# code is no evidence: a leg whose result is missing or not SUCCESS failed.
+# Same exit-code deferral as the pi model-error branch above.
+if [[ "$usage_source" == "agy" && -n "$run_error" && "$rc" == "0" ]]; then
+    rc=1
+    printf 'fork-sandbox: the agy session did not succeed: %s\n' "$run_error" >> "$sandbox_log"
+    if [[ "$refresh_enabled" == "0" && "${composed_pipeline:-0}" != 1 \
+        && "$run_step_count" == "1" && "${run_step_kind[1]}" == code \
+        && "${run_step_cap[1]}" == "1" ]]; then
+        printf '%s\n' "$rc" > "$run_dir/exit-code"
+    fi
 fi
 if [[ "$rc" != "0" ]]; then
     run_error+="$(fs_leg_retry_suffix "${impl_leg_retries_count:-0}")"
@@ -2336,6 +2353,9 @@ run_leg() {
                                  + ([.[].output_tokens // empty] | add)),
                 }
               end' "$leg_events" 2>/dev/null)"
+    elif [[ "$leg_usage_source" == "agy" ]]; then
+        leg_usage="$(fs_agy_usage "$leg_events")"
+        leg_cost="$(fs_agy_cost "$leg_events")"
     elif [[ -n "$leg_formatter" && -s "$leg_events" ]]; then
         leg_cost="$("$leg_formatter" --cost "$leg_events" 2>/dev/null)"
         leg_usage="$("$leg_formatter" --usage "$leg_events" 2>/dev/null)"
@@ -2360,6 +2380,13 @@ run_leg() {
     if [[ -n "$leg_harness_error" && "$leg_rc" != "0" ]]; then
         printf 'fork-sandbox: the %s leg of iteration %s exited %s: %s\n' \
             "$kind" "$n" "$leg_rc" "$leg_harness_error" >> "$sandbox_log"
+    fi
+    # agy exits 0 whatever happened (soft-denied actions, errors); only the
+    # result's status says whether the leg succeeded.
+    if [[ "$leg_usage_source" == "agy" && -n "$leg_harness_error" && "$leg_rc" == "0" ]]; then
+        leg_rc=1
+        printf 'fork-sandbox: the %s leg of iteration %s did not succeed: %s\n' \
+            "$kind" "$n" "$leg_harness_error" >> "$sandbox_log"
     fi
     if [[ -n "$leg_error" && "$leg_rc" == "0" ]]; then
         # Never turn a non-zero exit into a different one: the process's own
@@ -5017,6 +5044,18 @@ ended_at="$(date +%s)"
 tidy_summary_json="$(cat "$run_dir/tidy.json" 2>/dev/null)"
 [[ -n "$tidy_summary_json" ]] || tidy_summary_json=null
 
+# An agy run's own result facts -- status, turns, and the conversation id a
+# later continuation would pass to `agy --conversation` -- from the last
+# result event of the implement leg's stream. Absent (not null) on a run
+# whose implement leg was not agy, the same convention as the keys below.
+agy_summary_json=null
+if [[ "$usage_source" == "agy" ]]; then
+    agy_summary_json="$(fs_agy_result "$events" | jq -c \
+        '{status: (.status // null), num_turns: (.num_turns // null),
+          conversation_id: (.conversation_id // null)}' 2>/dev/null)"
+    [[ -n "$agy_summary_json" ]] || agy_summary_json='{"status":null,"num_turns":null,"conversation_id":null}'
+fi
+
 jq -n \
     --argjson version 1 \
     --arg mode "$mode" \
@@ -5025,6 +5064,7 @@ jq -n \
     --arg network "$network" \
     --arg usage_source "$usage_source" \
     --argjson usage "$run_usage" \
+    --argjson agy_summary "$agy_summary_json" \
     --arg model "$record_model" \
     --arg branch "$branch" \
     --arg origin_repo "$origin_repo" \
@@ -5117,6 +5157,7 @@ jq -n \
     # Both keys are absent, not null, on a run without --session-state:
     # their presence is how a caller tells a resumable run from one whose
     # transcript died with the sandbox.
+    + (if $agy_summary == null then {} else {agy: $agy_summary} end)
     + (if $session_state == "" then {} else {
         session_state: $session_state,
         session_id: (if $session_id == "" then null else $session_id end),

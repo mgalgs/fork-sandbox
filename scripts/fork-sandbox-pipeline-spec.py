@@ -19,7 +19,7 @@ or `ropus-msonnet` (opus review, sonnet maintain -- no code step at all).
              with p and no c is refused, and its own repeat must be 1.
     model    a name from MODELS below. It runs on its native harness, the
              first one listed for it.
-    harness  optional: claude, codex or pi, to seat the model on a
+    harness  optional: claude, codex, pi or agy, to seat the model on a
              non-native harness (`csolpi2`). The model needs an id for that
              harness in MODELS.
     repeat   optional, default 1. On the code step it is the agent's
@@ -37,7 +37,7 @@ Review and maintain seats reason harder than the rest: every r and m
 segment's agent carries `claude-args: --effort high` on claude and
 `codex-args: -c model_reasoning_effort=high` on codex (codex parses a -c
 value as TOML and falls back to a plain string, so it needs no quoting).
-Those arguments reach that agent's own legs only. A pi seat gets none, and
+Those arguments reach that agent's own legs only. A pi or agy seat gets none, and
 code and plan seats get none. The effort is not selectable in the spec.
 
 Fix legs ride the last code seat: no step names a fix_agent, so the
@@ -70,6 +70,11 @@ MODELS = {
     "terra": {"codex": "terra"},
     "sol": {"codex": "sol"},
     "astra": {"codex": "astra"},
+    # agy ids are tier names too: fork-sandbox.sh maps them to agy slugs
+    # (FS_AGY_MODEL_SLUGS in fork-sandbox-lib.sh -- the one place to edit).
+    "hydrogen": {"agy": "hydrogen"},
+    "neon": {"agy": "neon"},
+    "carbon": {"agy": "carbon"},
 }
 
 # Each family's MODELS names, weakest and cheapest first: what a router reads
@@ -84,16 +89,17 @@ MODELS = {
 RANKS = {
     "claude": ("haiku", "sonnet", "opus", "fable"),
     "codex": ("luna", "terra", "sol", "astra"),
+    "agy": ("hydrogen", "neon", "carbon"),
 }
 
-HARNESSES = ("claude", "codex", "pi")
+HARNESSES = ("claude", "codex", "pi", "agy")
 
 STAGES = {"c": "code", "r": "review", "m": "maintain", "p": "plan"}
 
 AGENT_NAMES = {"c": "coder", "r": "reviewer", "m": "maintainer", "p": "planner"}
 
 # Review and maintain seats run at high reasoning effort: harness -> the
-# preset key and value that asks for it. A harness not listed (pi) gets none.
+# preset key and value that asks for it. A harness not listed (pi, agy) gets none.
 HIGH_EFFORT = {
     "claude": ("claude-args", "--effort high"),
     "codex": ("codex-args", "-c model_reasoning_effort=high"),

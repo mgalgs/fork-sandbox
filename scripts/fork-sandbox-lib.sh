@@ -1649,12 +1649,16 @@ fs_harness_session_caps() {
 #           tool_result content block is an ordinary tool failure and is
 #           never looked at -- only a top-level result event counts.
 #   pi      nothing: its failure is read from the session file by the caller.
+#   agy     the result's status when it is not SUCCESS, or a missing result
+#           (see fs_agy_error).
 #
 # The message is provider text, so it is flattened to one line, stripped of
 # control characters (it reaches a terminal) and cut to 300 characters.
 # Malformed lines are skipped, never fatal. Args: harness, events file.
 fs_harness_error() {
     local harness="$1" events="$2" pick
+    # Before the empty-stream shortcut: for agy an empty stream IS the failure.
+    if [[ "$harness" == agy ]]; then fs_agy_error "$events"; return 0; fi
     [[ -s "$events" ]] || return 0
     case "$harness" in
     codex)
@@ -1676,6 +1680,157 @@ fs_harness_error() {
     jq -R -n -r '[inputs | fromjson? | select(type == "object")] | '"$pick"'
         | tostring | gsub("[\u0000-\u001f\u007f]+"; " ")
         | gsub("^ +| +$"; "") | .[0:300]' "$events" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------- agy --
+# The Antigravity CLI (`agy`), Google's own agent harness for Gemini models.
+#
+# THE ONE PLACE to correct once the slugs and prices are checked against a
+# live key. Both tables are keyed by what `agy models` calls a model.
+#
+# FS_AGY_MODEL_SLUGS: pipeline token / --model alias -> agy --model slug,
+# weakest first (Google's own positioning: hydrogen fast, neon middle, carbon
+# deep reasoning). The slugs are the ones compiled into agy 1.5.20 itself; an
+# alias in aliases.conf ("agy neon <slug>") still wins over this table, and a
+# value that is not a key here goes to agy verbatim, which exits non-zero on a
+# slug it does not know rather than fall back.
+declare -A FS_AGY_MODEL_SLUGS=(
+    [hydrogen]=gemini-4-hydrogen
+    [neon]=gemini-4-neon
+    [carbon]=gemini-4-carbon
+)
+
+# FS_AGY_PRICES_JSON: published USD per million tokens, by slug. A model with
+# no published price is null and its runs cost null -- never a guess. Only
+# Neon's is known.
+FS_AGY_PRICES_JSON='{
+  "gemini-4-hydrogen": null,
+  "gemini-4-neon": {"input": 3, "cached_input": 0.15, "output": 15},
+  "gemini-4-carbon": null
+}'
+
+# Hosts an agy leg needs, for whoever builds an egress allowlist (the local
+# backend pins egress to the default route and has no per-host list; the
+# cluster path will). Only the Gemini API endpoint is needed with an API key
+# -- auth, updater and telemetry hosts are deliberately NOT listed: agy runs
+# without them, and its background updater just fails quietly when blocked.
+# shellcheck disable=SC2034  # read by tests and docs, and the cluster round
+FS_AGY_EGRESS_HOSTS=(generativelanguage.googleapis.com)
+
+# The env keys an agy.env may carry. GEMINI_API_KEY is the secret;
+# GOOGLE_GEMINI_BASE_URL points agy at another endpoint (a per-run proxy, in
+# the cluster round). Anything else -- GOOGLE_APPLICATION_CREDENTIALS above
+# all -- is refused: an agy sandbox gets the API key and nothing that could be
+# the operator's own Google login.
+FS_AGY_ENV_KEYS=(GEMINI_API_KEY GOOGLE_GEMINI_BASE_URL)
+
+# fs_agy_model_slug <alias-or-slug>: the agy slug for a model value.
+fs_agy_model_slug() {
+    local m="$1"
+    printf '%s' "${FS_AGY_MODEL_SLUGS[$m]:-$m}"
+}
+
+# fs_agy_check_env_file <file>: refuse, naming the file, an agy.env that is
+# missing, has no GEMINI_API_KEY, or carries a key outside FS_AGY_ENV_KEYS.
+fs_agy_check_env_file() {
+    local f="$1" line key k ok has_key=0
+    if [[ ! -f "$f" ]]; then
+        echo "Error: $f not found. An agy run reads its Gemini API key from" >&2
+        echo "that file, one NAME=VALUE per line, and claude-sandboxed requires" >&2
+        echo "it to be mode 0600 and owned by you:" >&2
+        echo "  install -m 600 /dev/null $f" >&2
+        echo "  \$EDITOR $f   # GEMINI_API_KEY=..." >&2
+        echo "The key is an API key only; agy is never given a Google login." >&2
+        return 1
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        key="${line%%=*}"
+        key="${key#export }"
+        ok=0
+        for k in "${FS_AGY_ENV_KEYS[@]}"; do [[ "$key" == "$k" ]] && ok=1; done
+        if (( ! ok )); then
+            echo "Error: $f sets '$key', which an agy sandbox never gets." >&2
+            echo "Only ${FS_AGY_ENV_KEYS[*]} may be set there: no OAuth token," >&2
+            echo "keyring or Google credential may reach an agy run." >&2
+            return 1
+        fi
+        [[ "$key" == GEMINI_API_KEY && "${line#*=}" =~ [^[:space:]\'\"] ]] && has_key=1
+    done < "$f"
+    if (( ! has_key )); then
+        echo "Error: $f has no GEMINI_API_KEY. Put GEMINI_API_KEY=<key> in it." >&2
+        return 1
+    fi
+}
+
+# The last result object of an agy --output-format stream-json stream (the
+# {"event":"result","result":{...}} line's .result), or nothing. Malformed
+# lines are skipped. $1 is the events file.
+fs_agy_result() {
+    [[ -s "$1" ]] || return 0
+    jq -R -n -c '[inputs | fromjson? | select(type == "object" and .event == "result")]
+        | last // empty | .result' "$1" 2>/dev/null || true
+}
+
+# Why an agy leg failed, or nothing when it succeeded. agy EXITS 0 on a
+# soft-denied action and on several failures, so the exit code proves
+# nothing: success is the result's status being SUCCESS. No result at all
+# (crash, kill, a soft-denied notice only) is a failure too. One line,
+# control characters stripped, cut to 300 characters, like fs_harness_error's
+# others.
+fs_agy_error() {
+    local res
+    res="$(fs_agy_result "$1")"
+    if [[ -z "$res" ]]; then
+        printf '%s' "agy ended without a result event (its exit code is not evidence of success)"
+        return 0
+    fi
+    printf '%s' "$res" | jq -r '
+        if .status == "SUCCESS" then empty
+        else "agy status \(.status // "missing")" + (if (.error // "") != "" then ": \(.error)" else "" end) end
+        | gsub("[\u0000-\u001f\u007f]+"; " ") | .[0:300]' 2>/dev/null || true
+}
+
+# The common usage shape (see sandbox-run-log.py) from an agy stream. Counts
+# are summed over every result event; thinking_tokens is reported as
+# reasoning_output_tokens. Nothing when there is no result.
+fs_agy_usage() {
+    [[ -s "$1" ]] || return 0
+    jq -R -s -c '[split("\n")[] | fromjson? // empty
+            | select(type == "object" and .event == "result") | .result.usage // empty]
+        | if length == 0 then empty else
+            {
+              input_tokens: ([.[].input_tokens // empty] | add),
+              output_tokens: ([.[].output_tokens // empty] | add),
+              cache_read_tokens: ([.[].cache_read_tokens // empty] | add),
+              cache_write_tokens: null,
+              reasoning_output_tokens: ([.[].thinking_tokens // empty] | add),
+              total_tokens: ([.[].total_tokens // empty] | add),
+            }
+          end' "$1" 2>/dev/null || true
+}
+
+# The USD cost of an agy stream, from FS_AGY_PRICES_JSON and the model the
+# stream's own init event names; nothing (null cost) when that model has no
+# published price or there is no usage. Convention (UNVERIFIED without a key,
+# so it lives here): input_tokens includes cache_read_tokens, as the Gemini
+# API's promptTokenCount does, so the cached share is billed at the cached
+# rate and the rest at the input rate; thinking_tokens bill as output.
+# Rounded to millionths, like the other harnesses' costs.
+fs_agy_cost() {
+    [[ -s "$1" ]] || return 0
+    jq -R -n -c --argjson prices "$FS_AGY_PRICES_JSON" '
+        [inputs | fromjson? | select(type == "object")] as $ev
+        | ([$ev[] | select(.event == "init") | .init.model] | first // "") as $model
+        | ($prices[$model] // null) as $p
+        | [$ev[] | select(.event == "result") | .result.usage // empty] as $u
+        | if $p == null or ($u | length) == 0 then empty else
+            ((([$u[].input_tokens // 0] | add) - ([$u[].cache_read_tokens // 0] | add)) as $in
+             | ([$u[].cache_read_tokens // 0] | add) as $cr
+             | (([$u[].output_tokens // 0] | add) + ([$u[].thinking_tokens // 0] | add)) as $out
+             | (($in * $p.input + $cr * $p.cached_input + $out * $p.output) / 1000000)
+             | (. * 1000000 | round) / 1000000)
+          end' "$1" 2>/dev/null || true
 }
 
 # fs_leg_error_retryable <harness> <text>: is <text> -- the provider error

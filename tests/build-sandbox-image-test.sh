@@ -175,6 +175,8 @@ CLAUDE_VERSION=latest
 CODEX_VERSION=latest
 --build-arg
 PI_VERSION=latest
+--build-arg
+AGY_VERSION=latest
 $scratch/images/sandbox
 EOF
 check "plain build argv matches the pinned baseline" "$expected_argv" "$argv"
@@ -193,6 +195,8 @@ CLAUDE_VERSION=none
 CODEX_VERSION=none
 --build-arg
 PI_VERSION=1.2.3
+--build-arg
+AGY_VERSION=latest
 --no-cache
 $scratch/images/sandbox
 EOF
@@ -212,12 +216,22 @@ CLAUDE_VERSION=none
 CODEX_VERSION=1.2.3
 --build-arg
 PI_VERSION=none
+--build-arg
+AGY_VERSION=latest
 --no-cache
 --build-arg
 BASE_IMAGE=debian:trixie-slim
 $scratch/images/sandbox
 EOF
 check "sandbox --base passes image and all build options" "$expected_argv3" "$argv"
+
+printf '\n== --agy: latest or none only, never a pin ==\n'
+rm -f "$record"
+run_build --agy none --no-cache >/dev/null 2>&1
+check "--agy none reaches the build" "AGY_VERSION=none" "$(grep '^AGY_VERSION=' "$record")"
+refuses "--agy 1.2.3 is refused" "takes 'latest' or 'none'" run_build --agy 1.2.3
+refuses "--postmaster --agy refuses" "do not apply to --postmaster" \
+    run_build --postmaster --base registry.example/you/fork-sandbox:latest --agy none
 
 printf '\n=== %d ok / %d fail ===\n' "$pass" "$fail"
 (( fail == 0 ))
