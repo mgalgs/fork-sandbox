@@ -81,12 +81,16 @@
 #                        message).
 #                        Optional with --harness codex, which passes it to
 #                        `codex exec --model`.
+#                        Required with --harness agy: hydrogen, neon or
+#                        carbon, or a slug from `agy models`.
 # --model-unchecked:     send the selected model verbatim, without alias
 #                        resolution or validation. Useful before a new model
 #                        reaches a harness's local cache. Requires a model.
 #                        Governs --review-model too, when both are given.
 # --harness <name>[/<model>]:
-#                        claude (the default), pi, or codex. A model may
+#                        claude (the default), pi, codex or agy (the
+#                        Antigravity CLI, local runs only; see docs/agy.md).
+#                        A model may
 #                        follow the first slash, so a displayed harness/model
 #                        value can be pasted back in. Claude model names are
 #                        passed to its CLI, which resolves

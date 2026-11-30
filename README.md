@@ -153,6 +153,7 @@ price, same as any other run under it.
 | `claude` (default) | Claude Code | A short-lived access token |
 | `pi` | [pi](https://github.com/earendil-works/pi) against OpenRouter, or against your own endpoint under `--network sealed` | Your OpenRouter key; **none** when sealed |
 | `codex` | Codex CLI | Your ChatGPT auth |
+| `agy` | Google's Antigravity CLI, running Gemini models (`hydrogen`, `neon`, `carbon`); local runs only | A Gemini API key in `agy.env` — never a Google login. See [docs/agy.md](docs/agy.md) |
 
 **The harness is which agent binary runs; it is not what the sandbox may
 reach.** That is `--network`, and the two are chosen independently — see
@@ -378,7 +379,7 @@ nothing, or a failed leg. Unlike the review loop it has no default model —
 `--maintainer-model` is required (or the combined
 `--maintainer-harness pi/<id>` form) — because the maintainer's verdict is
 the run's last word on the branch, reported ahead of the review's. Its
-`--maintainer-harness` takes the same `claude`/`pi`/`codex`
+`--maintainer-harness` takes the same `claude`/`pi`/`codex`/`agy`
 choices as `--review-harness`, and a sealed implement leg with a
 networked maintainer harness warns by name, as `--review-harness` does.
 When the maintain step is the pipeline's last step and it approves, a

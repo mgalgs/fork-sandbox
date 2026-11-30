@@ -369,7 +369,8 @@ The spec is `-`-joined segments, `<stage><model>[<harness>][<N>]`:
 - **model** is a name from the table at the top of
   `scripts/fork-sandbox-pipeline-spec.py`, and runs on its native harness:
   `haiku`, `sonnet`, `opus`, `fable` on claude; `luna`, `terra`, `sol`,
-  `astra` on codex. A codex model there is a bare tier name, not a
+  `astra` on codex; `hydrogen`, `neon`, `carbon` on agy (see
+  [agy.md](agy.md)). A codex model there is a bare tier name, not a
   generation-pinned slug — `resolve_model` turns it into a real model id
   at launch the same way it does for any other seat (see "Model aliases
   resolve at launch" below). A new tier needs a one-line addition to
@@ -900,7 +901,8 @@ is the exact problem this design removes):
   key: per step, in order, `<stage-letter><model-token><repeat>` joined
   with `-` (`code`/`review`/`maintain` → `c`/`r`/`m`; a model id one of
   whose separator-delimited segments is a registered alias —
-  `sonnet`, `opus`, `haiku`, `fable`, `terra`, `sol`, `luna`, `astra` —
+  `sonnet`, `opus`, `haiku`, `fable`, `terra`, `sol`, `luna`, `astra`,
+  `hydrogen`, `neon`, `carbon` —
   contributes that alias spelled out; anything else slugs to the first 4
   lowercased `[a-z0-9]` characters after its last `/`, or `x` for no
   model). Actions are a closed set, so they keep single letters; models are
