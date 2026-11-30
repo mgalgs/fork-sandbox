@@ -6044,10 +6044,17 @@ agy)
     #                          agy soft-denies an unapproved action and exits
     #                          0, which is why success is the result's status,
     #                          never the exit code (fs_agy_error).
+    # env AGY_CLI_DISABLE_AUTO_UPDATE=true: agy otherwise spawns a background
+    # self-update on every start. Switched off rather than allowlisted (egress
+    # stays pinned to the Gemini API host). Only the literal "true" works; "1"
+    # and "TRUE" are ignored (observed with agy 1.5.20). Set on the command,
+    # not as a wrapper flag: claude-sandboxed has no --setenv, and agy.env is
+    # the operator's file, limited to FS_AGY_ENV_KEYS.
     # No -p: it takes its prompt as an ARGUMENT, and the prompt is a handoff
     # of any size. With a non-tty stdin agy runs in print mode and reads the
     # prompt from stdin, like every other harness here.
-    harness_cmd=("$agy_real" --settings '{"modelProvider":"gemini"}'
+    harness_cmd=(env AGY_CLI_DISABLE_AUTO_UPDATE=true
+                 "$agy_real" --settings '{"modelProvider":"gemini"}'
                  --model "$rh_model" --output-format stream-json
                  --dangerously-skip-permissions)
     # shellcheck disable=SC2034  # read by fs_build_sandbox_cmd via its own

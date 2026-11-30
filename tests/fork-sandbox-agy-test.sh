@@ -107,8 +107,9 @@ cat > "$stub/agy" <<STUB
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$agy_log"
 cat > "$agy_stdin"
-printf 'GEMINI_API_KEY=%s\nGOOGLE_APPLICATION_CREDENTIALS=%s\nGOOGLE_GEMINI_BASE_URL=%s\n' \
-    "\${GEMINI_API_KEY-}" "\${GOOGLE_APPLICATION_CREDENTIALS-}" "\${GOOGLE_GEMINI_BASE_URL-}" > "$agy_env"
+printf 'GEMINI_API_KEY=%s\nGOOGLE_APPLICATION_CREDENTIALS=%s\nGOOGLE_GEMINI_BASE_URL=%s\nAGY_CLI_DISABLE_AUTO_UPDATE=%s\n' \
+    "\${GEMINI_API_KEY-}" "\${GOOGLE_APPLICATION_CREDENTIALS-}" "\${GOOGLE_GEMINI_BASE_URL-}" \
+    "\${AGY_CLI_DISABLE_AUTO_UPDATE-}" > "$agy_env"
 model=gemini-4-neon
 while [[ \$# -gt 0 ]]; do [[ "\$1" == --model ]] && model="\$2"; shift; done
 echo '{"event":"init","conversation_id":"conv-1","init":{"model":"'"\$model"'","tools":[]}}'
@@ -200,6 +201,8 @@ if [[ -n "$run_rd" ]]; then
     contains "the prompt arrives on stdin" "AGY-BRIEF-SENTINEL-77d1" "$(cat "$agy_stdin")"
     sbx="$(cat "$argv_log")"
     contains "the key rides the harness env file" "--env-file $cfg/agy.env" "$sbx"
+    contains "agy's self-update is switched off" \
+        "AGY_CLI_DISABLE_AUTO_UPDATE=true" "$(cat "$agy_env")"
     contains "the key reaches agy as GEMINI_API_KEY" \
         "GEMINI_API_KEY=fake-gemini-key-AGY-SENTINEL" "$(cat "$agy_env")"
     # No OAuth, keyring or ADC reaches an agy sandbox.

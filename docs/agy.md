@@ -50,12 +50,17 @@ stream-json --dangerously-skip-permissions`, with the prompt on stdin (`-p`
 takes its prompt as an argument, and a handoff can be any size). The sandbox is
 the permission boundary, as for every harness.
 
+The command is prefixed with `env AGY_CLI_DISABLE_AUTO_UPDATE=true`: otherwise
+`agy` spawns a background self-update against its release server on every
+start. Only the literal `true` switches it off.
+
 Egress is the ordinary pinned mode; the local backend has no per-host list.
 With an API key `agy` needs only `generativelanguage.googleapis.com`
-(`FS_AGY_EGRESS_HOSTS`). It also tries a background update check against its
-release server, and sign-in hosts when it has no key; neither is needed and
-neither is allowed for by anything here. `agy` has no switch for either that
-could be set from outside, so the guarantee is that it does not need them.
+(`FS_AGY_EGRESS_HOSTS`): it posts to `/v1beta/models/<slug>:streamGenerateContent`
+there, or under `GOOGLE_GEMINI_BASE_URL` when that is set. It reaches for
+sign-in hosts only when it has no key, which a launch never allows. No
+telemetry switch has been found, so telemetry is not allowed for at all; the
+leg does not need it.
 
 ## Results
 
