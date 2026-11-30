@@ -1583,13 +1583,18 @@ fi
 # read from its session file above, so a pi error is already in run_error).
 # Read it here so a leg that died in seconds on a provider error says why,
 # rather than the summary saying only that the session wrote no result.
-if [[ -z "$run_error" ]]; then
+# agy reads an empty stream as a failure, so it is asked only when the
+# implement leg actually ran: in review-only mode, or a pipeline whose step 1
+# is not code, $events is still empty here and the walker's own legs report
+# for themselves.
+if [[ -z "$run_error" ]] && [[ "$harness" != agy || "$fs_impl_leg_ran_at_step1" == 1 ]]; then
     run_error="$(fs_harness_error "$harness" "$events")"
 fi
 # agy exits 0 on a soft-denied action and on several failures, so its exit
 # code is no evidence: a leg whose result is missing or not SUCCESS failed.
 # Same exit-code deferral as the pi model-error branch above.
-if [[ "$usage_source" == "agy" && -n "$run_error" && "$rc" == "0" ]]; then
+if [[ "$usage_source" == "agy" && "$fs_impl_leg_ran_at_step1" == 1 \
+    && -n "$run_error" && "$rc" == "0" ]]; then
     rc=1
     printf 'fork-sandbox: the agy session did not succeed: %s\n' "$run_error" >> "$sandbox_log"
     if [[ "$refresh_enabled" == "0" && "${composed_pipeline:-0}" != 1 \

@@ -121,6 +121,12 @@ success)
     echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE"}}'
     echo '{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"done","error":"","duration_seconds":3,"num_turns":4,"usage":{"input_tokens":1000000,"output_tokens":100000,"thinking_tokens":50000,"cache_read_tokens":400000,"total_tokens":1150000},"finished_reason":"stop"}}'
     ;;
+approve)
+    # A review leg that approves: the verdict file, then a SUCCESS result.
+    printf 'APPROVED\n\nThe reviewed range is sound.\n\n## Report\nSound.\n' \
+        > .git/review-verdict.md
+    echo '{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"done","error":"","duration_seconds":3,"num_turns":4,"usage":{"input_tokens":1000000,"output_tokens":100000,"thinking_tokens":50000,"cache_read_tokens":400000,"total_tokens":1150000},"finished_reason":"stop"}}'
+    ;;
 softdeny)
     # An action needed approval it could not get: soft-denied, notice on
     # stderr, run continues, exit 0, and NO result event.
@@ -275,6 +281,23 @@ if [[ -n "$run_rd" ]]; then
 else
     no "a neon review pipeline leaves a run directory" "$run_out"
 fi
+
+printf '== an approving agy review with no implement leg succeeds ==\n'
+# No implement leg runs here, so the implement leg's (empty) event stream
+# must not be read as an agy session that ended without a result.
+( cd "$proj" && git checkout -q -b agy-review-ref && echo more >> f \
+    && git commit -q -am more && git checkout -q main ) >/dev/null 2>&1
+for shape in "--review-only --harness agy --model neon" "--pipeline rneon"; do
+    # shellcheck disable=SC2086  # $shape is a fixed word list
+    run_agy approve "$cfg" $shape --checkout agy-review-ref
+    check "$shape: an approving review exits 0" 0 "$run_rc"
+    if [[ -n "$run_rd" ]]; then
+        check "$shape: exit_code recorded as 0, no harness error" '0 null' \
+            "$(jq -r '"\(.exit_code) \(.harness_error)"' "$run_rd/summary.json")"
+    else
+        no "$shape: leaves a run directory" "$run_out"
+    fi
+done
 
 printf '== credentials are refused before the clone ==\n'
 forks_count() { find /var/tmp/claude-scratch/forks -maxdepth 1 -name 'claude-fork-sandbox.*' 2>/dev/null | wc -l; }
