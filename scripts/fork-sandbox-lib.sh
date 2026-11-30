@@ -1713,7 +1713,8 @@ FS_AGY_PRICES_JSON='{
 # backend pins egress to the default route and has no per-host list; the
 # cluster path will). Only the Gemini API endpoint is needed with an API key
 # -- auth, updater and telemetry hosts are deliberately NOT listed: agy runs
-# without them, and its background updater just fails quietly when blocked.
+# without them, and its updater is switched off (AGY_CLI_DISABLE_AUTO_UPDATE)
+# rather than blocked.
 # shellcheck disable=SC2034  # read by tests and docs, and the cluster round
 FS_AGY_EGRESS_HOSTS=(generativelanguage.googleapis.com)
 

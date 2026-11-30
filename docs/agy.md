@@ -29,8 +29,11 @@ fresh directory with no `~/.gemini`, and the provider is chosen for the one
 session with `--settings '{"modelProvider":"gemini"}'`, which writes nothing.
 
 As with pi's OpenRouter key, **the API key is visible to the leg** on a local
-run. That is accepted; pinned egress is the mitigation. A later cluster round
-will use a per-run proxy through `GOOGLE_GEMINI_BASE_URL` instead.
+run. That is accepted, and on a local run nothing mitigates it: pinned egress
+cuts off tunnels, VPNs and bridges, but the internet and the LAN stay reachable
+(see `sandbox-backend-bwrap`), so the leg could send the key anywhere. A later
+cluster round will use a per-run proxy through `GOOGLE_GEMINI_BASE_URL`
+instead.
 
 ## Models
 

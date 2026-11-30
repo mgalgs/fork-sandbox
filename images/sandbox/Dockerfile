@@ -130,8 +130,9 @@ RUN npm cache clean --force
 # names the archive and its SHA-512 -- but into /usr/local/bin rather than a
 # home directory, and with the checksum checked here rather than trusted. Its
 # release server publishes only the current version per platform, hence
-# "latest" or "none". Auto-update has nowhere to write in a run and egress is
-# pinned, so it simply does not happen.
+# "latest" or "none". Pinned egress does not stop its self-update (the
+# default route reaches the internet), so the launcher switches it off with
+# AGY_CLI_DISABLE_AUTO_UPDATE=true on every leg.
 RUN if [ "$AGY_VERSION" != none ]; then \
         set -eu; \
         case "$(dpkg --print-architecture)" in \
