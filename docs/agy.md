@@ -17,10 +17,13 @@ that would run on a cluster) is refused with a clear error.
    ```
 
    (`fork-sandbox.sh configure` can write it; see [configure.md](configure.md).)
-   `GOOGLE_GEMINI_BASE_URL` may also be set there, to point `agy` at another
-   endpoint. Nothing else may be: the launcher refuses an `agy.env` that sets
-   any other key, and refuses a missing file or a missing key **before the
-   clone**, naming the file.
+   `GOOGLE_GEMINI_BASE_URL` may also be set there: it is the **key proxy's
+   upstream** (below), and must be `https://`. Nothing else may be: the
+   launcher refuses an `agy.env` that sets any other key, a missing file or
+   key, an `http://` base URL, and a file not owned by you at mode 0600 or
+   stricter, all **before the clone**, naming the file.
+3. The host needs `python3` (the key proxy) and, under bwrap, `socat` (the
+   bridge).
 
 **Never the operator's Google login.** Using a consumer Antigravity sign-in
 from a third-party harness can get the account suspended, so no OAuth token,
@@ -28,12 +31,46 @@ keyring entry or ADC file is ever bound or passed: the sandbox's `$HOME` is a
 fresh directory with no `~/.gemini`, and the provider is chosen for the one
 session with `--settings '{"modelProvider":"gemini"}'`, which writes nothing.
 
-As with pi's OpenRouter key, **the API key is visible to the leg** on a local
-run. That is accepted, and on a local run nothing mitigates it: pinned egress
-cuts off tunnels, VPNs and bridges, but the internet and the LAN stay reachable
-(see `sandbox-backend-bwrap`), so the leg could send the key anywhere. A later
-cluster round will use a per-run proxy through `GOOGLE_GEMINI_BASE_URL`
-instead.
+## The key never enters the sandbox
+
+The Gemini key is long-lived and billable, so an agy sandbox never holds it —
+not in its environment, its files, or any process's argv. Instead:
+
+- **One proxy per run, on the host** (`scripts/fork-sandbox-agy-proxy.py`,
+  whose header is the full description). The runner starts it before the first
+  agy leg and every agy leg of the run shares it — implement, review, fix,
+  maintain, any pipeline or preset seat. It reads the key from `agy.env`
+  itself (never from a command line), listens on a unix socket in a mode-0700
+  directory of its own under the run dir, forwards only the `/v1beta` calls
+  agy makes, drops whatever credential the client sent and adds the real key,
+  and streams responses back unbuffered. It logs method, path and status per
+  request to `agy-proxy.log` in the run dir, never a header value. A run with
+  no agy seat starts none.
+- **The sandbox half is a bridge**: the backend's `--bridge`
+  ([sandbox-backend.md](sandbox-backend.md#bridges-in-pinned-mode)) publishes
+  the proxy's socket at `127.0.0.1:48117` (`FS_AGY_BRIDGE_PORT`) inside. The
+  sandbox's env file is generated per run, mode 0600, and holds exactly
+  `GEMINI_API_KEY=` a fixed, **non-secret placeholder**
+  (`FS_AGY_PLACEHOLDER_KEY`, worth nothing if it leaks, like claude's
+  placeholder refresh token) and `GOOGLE_GEMINI_BASE_URL=` that loopback
+  address. The operator's `agy.env` is never bound or handed to a sandbox.
+- **Lifecycle**: the runner stops the proxy when the run ends, success or
+  failure, and the proxy also exits on its own when the runner is gone (a
+  killed tmux session, a `kill -9`), removing its socket. Each agy leg runs
+  under the proxy's guard: if the proxy stops answering mid-leg, the leg is
+  stopped at once and `harness_error` says the key proxy stopped, rather than
+  agy retrying into a dead socket.
+- **Backends**: bwrap and the container backend both carry a pinned bridge
+  (`pinned_bridge=1`). A pinned agy run on a backend that does not declare it
+  is refused by name before the clone; no fallback ever puts the key inside.
+
+So a leg that leaks what it holds leaks a placeholder. Pinned egress still
+reaches the internet and the LAN, as for every harness (see
+`sandbox-backend-bwrap`); what it can no longer carry out is a spendable key.
+
+**`--network sealed` works for agy**, and is its strongest posture: the
+sandbox has no network at all, and the bridge to the proxy is its only way
+out. Pinned stays the default, as for every harness.
 
 ## Models
 
@@ -57,13 +94,14 @@ The command is prefixed with `env AGY_CLI_DISABLE_AUTO_UPDATE=true`: otherwise
 `agy` spawns a background self-update against its release server on every
 start. Only the literal `true` switches it off.
 
-Egress is the ordinary pinned mode; the local backend has no per-host list.
-With an API key `agy` needs only `generativelanguage.googleapis.com`
-(`FS_AGY_EGRESS_HOSTS`): it posts to `/v1beta/models/<slug>:streamGenerateContent`
-there, or under `GOOGLE_GEMINI_BASE_URL` when that is set. It reaches for
-sign-in hosts only when it has no key, which a launch never allows. No
-telemetry switch has been found, so telemetry is not allowed for at all; the
-leg does not need it.
+Egress is pinned by default (sealed on request); the local backend has no
+per-host list. Every model call goes to the proxy over the bridge: `agy` posts
+to `/v1beta/models/<slug>:streamGenerateContent` under the
+`GOOGLE_GEMINI_BASE_URL` it is given, and the proxy forwards to
+`generativelanguage.googleapis.com` (`FS_AGY_EGRESS_HOSTS`) or the upstream
+`agy.env` names. It reaches for sign-in hosts only when it has no key, which a
+launch never allows. No telemetry switch has been found, so telemetry is not
+allowed for at all; the leg does not need it.
 
 ## Results
 
@@ -88,4 +126,4 @@ output at their own rates, with thinking never added again
 hook), `--session-state`/`--resume-session`/`--session-id` (the conversation
 store is not bound or resumable yet; a later round would use
 `--conversation <id>` with the id the summary records), `--effort`,
-`--claude-args`/`--pi-args`/`--codex-args`, `--network sealed` and `--k8s`.
+`--claude-args`/`--pi-args`/`--codex-args` and `--k8s`.
