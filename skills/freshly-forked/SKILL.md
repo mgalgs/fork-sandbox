@@ -85,6 +85,17 @@ writing a detailed handoff so nothing gets dropped.
    Only if the stash file is missing (the status line never ran) and the
    user named no model, omit `--model` and say so in the launch report.
 
+   **An agy session continues in agy.** When `CLAUDE_CODE_SESSION_ID` is
+   unset and `ANTIGRAVITY_CONVERSATION_ID` is set, this is an interactive
+   agy session: read the stash under that id instead, and add
+   `--harness agy`. `--model` is required there (a `gemini-4-*` slug from
+   the stash, or `hydrogen`/`neon`/`carbon`); with no stash and no model
+   from the user, ask rather than launch. Leave out `--permission-mode` and
+   `--claude-config-dir`, which are Claude-only:
+   ```bash
+   fork-task.sh --harness agy --hsplit --relation continuation --ack --model "$model" . <handoff-file>
+   ```
+
    **The Claude account carries over too.** fork-task.sh passes the
    caller's `$CLAUDE_CONFIG_DIR` on by default. When the user has said
    which login a chain runs on, also pass `--claude-config-dir <dir>`
