@@ -6035,6 +6035,17 @@ agy)
         echo "or container backend." >&2
         exit 1
     fi
+    # --sandbox-args reaches every seat's command, and claude-sandboxed
+    # refuses --bridge beside --unpin-egress: an unpinned sandbox's own
+    # route would make the bridge moot. Every agy leg would then exit at
+    # once with only a generic "no result event", so refuse by name here.
+    if [[ "$sandbox_args" == --unpin-egress ]]; then
+        echo "Error: --sandbox-args --unpin-egress cannot be used with an agy seat." >&2
+        echo "An agy leg reaches its key proxy through a --bridge, and the sandbox" >&2
+        echo "wrapper refuses a bridge in an unpinned sandbox. Drop the flag, or" >&2
+        echo "move every seat off agy." >&2
+        exit 1
+    fi
     if [[ "$FS_BACKEND_TOOLCHAIN" == host ]] && ! command -v socat >/dev/null 2>&1; then
         echo "Error: an agy run needs socat: the sandbox reaches its key proxy" >&2
         echo "through a bridge, which is built from it." >&2

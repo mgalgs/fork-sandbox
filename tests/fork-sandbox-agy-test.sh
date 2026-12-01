@@ -507,6 +507,23 @@ check "a world-readable agy.env is refused" 1 "$run_rc"
 contains "the refusal says 0600" "mode 0600" "$run_out"
 check "no run directory for a loose agy.env" "$before" "$after"
 
+printf '== --sandbox-args --unpin-egress is refused for any agy seat ==\n'
+# The real claude-sandboxed refuses --bridge beside --unpin-egress (the
+# stub does not), so without this check every agy leg would die after the
+# clone. It must hold for an agy review seat behind a non-agy implement too.
+for shape in "--harness agy --model neon" "--harness claude --review-loop 1 --review-harness agy --review-model neon"; do
+    : > "$agy_log"
+    before="$(forks_count)"
+    # shellcheck disable=SC2086 # $shape is a deliberate word list
+    run_agy success "$cfg" $shape --sandbox-args --unpin-egress
+    after="$(forks_count)"
+    check "$shape --unpin-egress: refused" 1 "$run_rc"
+    contains "$shape: the refusal names the flag and agy" \
+        "--unpin-egress cannot be used with an agy seat" "$run_out"
+    check "$shape: no run directory" "$before" "$after"
+    check "$shape: agy never ran" "" "$(cat "$agy_log")"
+done
+
 printf '== a backend that cannot carry a pinned bridge ==\n'
 before="$(forks_count)"
 AGY_TEST_BACKEND=fake-old run_agy success "$cfg" --harness agy --model neon
