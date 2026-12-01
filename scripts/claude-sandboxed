@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run claude in a sandbox, provisioned with a throwaway copy of its credential.
 #
-# Usage: claude-sandboxed [--unpin-egress | --seal-egress] [--bind-ro PATH]... [--bind-rw PATH]... [--bind-ro-at SRC DEST]... [--bind-rw-at SRC DEST]... [--prepend-path DIR]... [--session-state DIR] [--resume-session ID] [--claude-credentials PATH] [--env-file FILE] [--exec] [work-dir] [claude-args... | CMD ARG...]
+# Usage: claude-sandboxed [--unpin-egress | --seal-egress] [--bind-ro PATH]... [--bind-rw PATH]... [--bind-ro-at SRC DEST]... [--bind-rw-at SRC DEST]... [--prepend-path DIR]... [--session-state DIR] [--resume-session ID] [--claude-credentials PATH] [--env-file FILE] [--bridge SOCKET=PORT]... [--exec] [work-dir] [claude-args... | CMD ARG...]
 #
 # This is the Claude client of the sandbox backend. The isolation itself —
 # the mount allowlist, the network namespace, the egress pin, the seal — is
@@ -104,6 +104,17 @@
 # and execs the command. `ps` shows the shim and the path, never a value. Keys
 # named here are readable by everything inside the sandbox — that is the point
 # of passing them — so name only the ones that run has to have.
+#
+# --bridge SOCKET=PORT publishes host unix socket SOCKET at 127.0.0.1:PORT
+# inside, through the backend's own --bridge, and only with --exec. Repeat it
+# for more. With --seal-egress it is the one way in; in the default pinned
+# mode it carries a service whose host half holds what the sandbox must not
+# -- fork-sandbox.sh runs an agy leg this way, against a per-run proxy that
+# adds the real Gemini key, so the sandbox holds only a placeholder. A pinned
+# bridge needs a backend that declares pinned_bridge=1 (see
+# docs/sandbox-backend.md); one that does not is refused here, before
+# anything is created. Not with --unpin-egress. The host half is the
+# caller's to start first and to tear down.
 #
 # --session-state DIR binds DIR read-WRITE at $HOME/.claude/projects inside
 # the sandbox, which is where the claude CLI keeps its per-project
@@ -230,6 +241,7 @@ ENV_FILE=""
 SESSION_STATE=""
 RESUME_SESSION=""
 CLAUDE_CREDENTIALS=""
+BRIDGES=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --unpin-egress|--allow-tunnels) UNPIN_EGRESS=1; shift ;;
@@ -241,6 +253,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --claude-credentials)
             CLAUDE_CREDENTIALS="${2:?--claude-credentials requires a path}"
+            shift 2
+            ;;
+        --bridge)
+            BRIDGES+=("${2:?--bridge requires SOCKET=PORT}")
             shift 2
             ;;
         --bind-ro)
@@ -308,6 +324,26 @@ if (( EXEC_MODE )) && [[ -n "$CLAUDE_CREDENTIALS" ]]; then
 fi
 if [[ -n "$CLAUDE_CREDENTIALS" ]]; then
     fs_reject_unsafe_chars "$CLAUDE_CREDENTIALS"
+fi
+# A bridge is for a program run with --exec: claude itself talks to the
+# Anthropic API directly and has no use for one. Unpinned egress is a
+# one-case escape hatch the backends refuse a bridge in, so say it here.
+if (( ${#BRIDGES[@]} )); then
+    if (( ! EXEC_MODE )); then
+        echo "Error: --bridge works only with --exec." >&2
+        exit 1
+    fi
+    if (( UNPIN_EGRESS )); then
+        echo "Error: --bridge does not work with --unpin-egress." >&2
+        exit 1
+    fi
+    for b in "${BRIDGES[@]}"; do
+        if [[ "$b" != *=* ]]; then
+            echo "Error: --bridge '$b' has no port. The form is SOCKET=PORT." >&2
+            exit 1
+        fi
+        fs_reject_unsafe_chars "$b"
+    done
 fi
 
 # --session-state and --resume-session name the claude CLI's transcript store
@@ -380,6 +416,11 @@ fs_resolve_backend "$script_dir" || exit 1
 # by name. Everything else -- the credential, the synthetic ~/.claude, the
 # onboarding file -- is DATA and is identical either way.
 fs_backend_capabilities "$FS_BACKEND_BIN"
+if (( ${#BRIDGES[@]} && ! SEAL_EGRESS )) && [[ "$FS_BACKEND_PINNED_BRIDGE" != 1 ]]; then
+    echo "Error: the sandbox backend ($FS_BACKEND_BIN) does not declare" >&2
+    echo "pinned_bridge=1, so it cannot carry --bridge without --seal-egress." >&2
+    exit 1
+fi
 
 # Read the environment file before anything is created, so a bad one stops
 # the run early. Values are never printed and never reach a command line.
@@ -928,6 +969,9 @@ for i in "${!BIND_RW_AT_SRC[@]}"; do
 done
 for d in "${PREPEND_PATH[@]}"; do
     BACKEND_ARGS+=(--prepend-path "$d")
+done
+for b in "${BRIDGES[@]}"; do
+    BACKEND_ARGS+=(--bridge "$b")
 done
 
 # What the backend runs. In --exec mode with an environment file, a shim reads
