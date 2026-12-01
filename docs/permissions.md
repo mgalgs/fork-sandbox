@@ -135,7 +135,9 @@ other subcommand at a different store — the same separation that keeps this
 root from colliding with the unrelated fleet mail store. `register` and
 `unregister` write the calling session's own
 `/tmp/claude-$UID/lane-mail-lanes/<session-id>` file, named from
-`$CLAUDE_CODE_SESSION_ID`, so one session cannot touch another's registration.
+`$CLAUDE_CODE_SESSION_ID` (or `$ANTIGRAVITY_CONVERSATION_ID` in an agy
+session; Claude's wins when both are set), so one session cannot touch
+another's registration.
 The one write that is shared across sessions is a lane description:
 `register <lane> --about` and `describe <lane> "<text>"` write (or, with empty
 text, delete) `<root>/agents/<lane>/about` for any valid local lane name, with
