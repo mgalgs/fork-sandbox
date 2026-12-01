@@ -58,10 +58,11 @@ guard
   instead of retrying into a dead socket until its timeout. Before starting,
   and every couple of seconds after, it connects to --socket; when that fails
   twice running it says so on stderr, creates --dead-marker (the runner reads
-  it to give the leg a clear harness_error), and terminates COMMAND's process
-  group. COMMAND runs in its own session; TERM, HUP and INT sent to the guard
-  are passed on to it. The exit code is COMMAND's own, or 1 when the guard
-  stopped it.
+  it to give the leg a clear harness_error), and sends TERM, then KILL, to
+  COMMAND and every process under it. COMMAND stays in the caller's process
+  group, so a signal to that group (`fork-sandbox stop`) still reaches the
+  leg directly; TERM, HUP and INT sent to the guard alone are passed on to
+  COMMAND. The exit code is COMMAND's own, or 1 when the guard stopped it.
 """
 
 import argparse
@@ -428,6 +429,34 @@ def proxy_alive(path):
         s.close()
 
 
+def descendants(root):
+    """Every live descendant of root, from `ps` (Linux and macOS alike)."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="],
+                             capture_output=True, text=True, check=False).stdout
+    except OSError:
+        return []
+    children = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found, todo = [], [root]
+    while todo:
+        for c in children.get(todo.pop(), []):
+            found.append(c)
+            todo.append(c)
+    return found
+
+
+def signal_tree(root, sig):
+    for pid in [root] + descendants(root):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
 def guard(args):
     cmd = args.command
     if cmd and cmd[0] == "--":
@@ -448,11 +477,14 @@ def guard(args):
     if not proxy_alive(args.socket) and not proxy_alive(args.socket):
         proxy_gone()
         return 1
-    child = subprocess.Popen(cmd, start_new_session=True)
+    # Same process group as the runner, on purpose: `fork-sandbox stop`
+    # signals that group, and the leg must get those signals directly, as
+    # every other harness's leg does.
+    child = subprocess.Popen(cmd)
 
     def pass_on(signum, _frame):
         try:
-            os.killpg(child.pid, signum)
+            os.kill(child.pid, signum)
         except OSError:
             pass
 
@@ -468,12 +500,16 @@ def guard(args):
         misses = 0 if proxy_alive(args.socket) else misses + 1
         if misses >= 2:
             proxy_gone()
-            pass_on(signal.SIGTERM, None)
+            signal_tree(child.pid, signal.SIGTERM)
             try:
                 child.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                pass_on(signal.SIGKILL, None)
-                child.wait()
+                pass
+            signal_tree(child.pid, signal.SIGKILL)
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
             return 1
 
 
