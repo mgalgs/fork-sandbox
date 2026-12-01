@@ -1,7 +1,7 @@
 ---
 name: sandbox-coder-mode
 description: Enter a standing mode where this session stops writing code and delegates every coding and editing task to an unattended fork-sandbox run, acting as orchestrator, reviewer and integrator. Use when the user wants an expensive model to plan and review while cheap or self-hosted models do the typing, or wants unattended editing to happen somewhere that is not their own checkout. Stays on until the user ends it.
-argument-hint: [off|--preset <name>|--pipeline <spec>] — no argument turns the mode on, and the orchestrator then sizes each round and builds its pipeline up from one code leg, by size, risk and the quota left — see "Routing a round". Pass "off" (or say so in plain words) to end it. "--preset <name>" or "--pipeline <spec>" pins every round of this session to that composition instead — see "Pinning one composition for the session". "--auto-preset-router" and "--long" are accepted and change nothing.
+argument-hint: "[off|--preset <name>|--pipeline <spec>] — no argument turns the mode on, and the orchestrator then sizes each round and builds its pipeline up from one code leg, by size, risk and the quota left — see \"Routing a round\". Pass \"off\" (or say so in plain words) to end it. \"--preset <name>\" or \"--pipeline <spec>\" pins every round of this session to that composition instead — see \"Pinning one composition for the session\". \"--auto-preset-router\" and \"--long\" are accepted and change nothing."
 user-invocable: true
 ---
 

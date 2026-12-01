@@ -1,7 +1,7 @@
 ---
 name: freshly-forked
 description: Refresh the current session by forking a continuation into a split pane with a thorough handoff doc. Use when context is getting long, the user wants a fresh context window, or says "refresh", "fresh session", "new context", "hand off".
-argument-hint: [topic] [--model <model>] — optional description of what to focus on next; --model picks the model for the new session (fable, opus, sonnet)
+argument-hint: "[topic] [--model <model>] — optional description of what to focus on next; --model picks the model for the new session (fable, opus, sonnet)"
 ---
 
 # Refresh Session
