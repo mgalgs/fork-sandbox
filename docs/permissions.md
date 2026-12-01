@@ -220,7 +220,8 @@ three spellings.
 only ever reads one file under your own `/tmp/claude-$UID/context-nudge/`
 — the stash `statusline-stash.sh` writes for the session id it is given —
 and prints what it finds. A session id is either its own
-(`CLAUDE_CODE_SESSION_ID`) or one passed explicitly, but every session's
+(`CLAUDE_CODE_SESSION_ID`, or `ANTIGRAVITY_CONVERSATION_ID` in an agy
+session) or one passed explicitly, but every session's
 stash lives under that same uid-scoped directory, so this can never read
 another user's data, and it mutates nothing.
 
@@ -273,6 +274,31 @@ directory. A failed write never fails the turn.
 registered session has unread mail, so it processes its inbox before going
 idle — the interactive analog of a fleet wake. It checks `stop_hook_active`
 before blocking, so it never fires twice on the same stop and cannot loop.
+
+### The same hooks in agy sessions
+
+Interactive sessions of Antigravity's `agy` CLI use the same script in two
+modes of its own, since agy's hook input is camelCase JSON and its answers
+have a different shape. This repo provides the modes; installing them into
+agy's hook configuration is done outside it. Wire them as:
+
+| agy event       | command                          | Claude Code analogue |
+|-----------------|----------------------------------|----------------------|
+| `PreInvocation` | `lane-mail-hook.sh agy-prompt`   | `prompt`             |
+| `Stop`          | `lane-mail-hook.sh agy-stop`     | `stop`               |
+
+`agy-prompt` injects the same banner as `prompt`, but `PreInvocation` fires
+before every model call of a turn, so it speaks only on the first one
+(`invocationNum` 0). `agy-stop` answers `decision: continue` with the same
+reason as `stop`, only for a turn that ended with no tool call
+(`terminationReason` `NO_TOOL_CALL`) and never while `continuationActive`
+is set. The session id is the input's `conversationId`, under the same
+plain-id rule; the registration, last-seen and owner rules above apply
+unchanged (an `agy` process is a registration's owner the way Claude Code
+is). Both modes print exactly one JSON object and exit 0 on every path, as
+fast as the Claude Code modes, well inside agy's 30-second hook timeout.
+The input fields, the exact output shapes and the gates are spelled out in
+the header of `scripts/lane-mail-hook.sh`.
 
 **`ensure-scratch-dirs.sh`** recreates `/var/tmp/claude-scratch` (and the
 `/tmp/claude-scratch` compat symlink) on every prompt. `install.sh` already
