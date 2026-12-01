@@ -111,9 +111,12 @@
 # --dry-run:             resolve and print the harness and model, then exit
 #                        without creating a clone, run directory or session.
 # --claude-args "...":   extra arguments passed verbatim to the claude CLI
-# --effort <level>:      the claude CLI's --effort for the coding leg: low,
-#                        medium, high, xhigh or max. Only with --harness
-#                        claude. Unlike --claude-args, --k8s carries it.
+# --effort <level>:      the coding leg's --effort: low, medium, high, xhigh
+#                        or max. With --harness claude it is the claude
+#                        CLI's (and, unlike --claude-args, --k8s carries
+#                        it); with --harness agy it is agy's own --effort,
+#                        which agy may refuse for a tier that lacks the
+#                        level (docs/agy.md). Refused for pi and codex.
 # --pi-args "...":       extra arguments passed verbatim to pi, e.g.
 #                        "--thinking low". Only with --harness pi, the
 #                        harness that starts pi.
@@ -226,7 +229,7 @@
 #                        ropus-mopus-ropus, review --checkout once per
 #                        leg, each building on every earlier verdict.
 #                        Every r and m seat runs at high reasoning effort
-#                        (claude --effort high, codex -c
+#                        (claude and agy --effort high, codex -c
 #                        model_reasoning_effort=high); c seats and flag-only
 #                        runs are unchanged. See docs/presets.md.
 # --task-meta '<json>':  one JSON object of orchestrator-supplied task
@@ -1961,6 +1964,11 @@ claude_extra_args=""
 effort_arg=""
 pi_extra_args=""
 codex_extra_args=""
+# agy's per-seat arguments for the code seat. No flag sets it directly: it
+# comes from a preset agent's agy-args key or from --effort on an agy run,
+# and it only ever holds `--effort <level>` (fork-sandbox-preset-parse.py's
+# allowlist, rechecked in fs_resolve_harness's agy arm).
+agy_extra_args=""
 sandbox_args=""
 task_meta=""
 context_ro=""
@@ -2648,6 +2656,7 @@ if [[ -n "$preset_name" ]]; then
     declare -A preset_agent_cargs=()
     declare -A preset_agent_pargs=()
     declare -A preset_agent_xargs=()
+    declare -A preset_agent_yargs=()
     declare -A preset_agent_endpoint=()
     declare -A preset_agent_network=()
     # The parser's step-indexed emit format lands here first, 1-based by
@@ -2742,6 +2751,7 @@ if [[ -n "$preset_name" ]]; then
                     claude_args) preset_agent_cargs[$preset_f2]="$preset_f4" ;;
                     pi_args) preset_agent_pargs[$preset_f2]="$preset_f4" ;;
                     codex_args) preset_agent_xargs[$preset_f2]="$preset_f4" ;;
+                    agy_args) preset_agent_yargs[$preset_f2]="$preset_f4" ;;
                     endpoint) preset_agent_endpoint[$preset_f2]="$preset_f4" ;;
                     network) preset_agent_network[$preset_f2]="$preset_f4" ;;
                 esac
@@ -3003,7 +3013,7 @@ if [[ -n "$preset_name" ]]; then
     }
 
     # An agent's own extra arguments, the one of claude_args/pi_args/
-    # codex_args that matches its own harness (the parser already refused
+    # codex_args/agy_args that matches its own harness (the parser already refused
     # any other combination) -- used by the composed seat loop, its sweep
     # and --dry-run to pick a seat's value without hard-coding which
     # per-kind dict it lives in.
@@ -3013,6 +3023,7 @@ if [[ -n "$preset_name" ]]; then
             claude) printf '%s' "${preset_agent_cargs[$agent]}" ;;
             pi|pi-local) printf '%s' "${preset_agent_pargs[$agent]}" ;;
             codex) printf '%s' "${preset_agent_xargs[$agent]}" ;;
+            agy) printf '%s' "${preset_agent_yargs[$agent]}" ;;
         esac
     }
 
@@ -3024,6 +3035,7 @@ if [[ -n "$preset_name" ]]; then
             claude) printf 'claude_args' ;;
             pi|pi-local) printf 'pi_args' ;;
             codex) printf 'codex_args' ;;
+            agy) printf 'agy_args' ;;
         esac
     }
 
@@ -3120,6 +3132,11 @@ if [[ -n "$preset_name" ]]; then
             else
                 codex_extra_args="${preset_agent_xargs[$preset_impl_agent]}"
             fi
+        fi
+        # agy-args holds only --effort, so --effort is the flag that
+        # overrides it (where agy_extra_args is finalized, below).
+        if [[ "$preset_impl_seat_phantom" != true && -n "${preset_agent_yargs[$preset_impl_agent]}" ]]; then
+            agy_extra_args="${preset_agent_yargs[$preset_impl_agent]}"
         fi
     fi
 
@@ -3454,9 +3471,9 @@ if [[ "$k8s_mode" == true && "$harness_given" != true ]]; then
     harness="pi"
 fi
 
-if [[ -n "$effort_arg" && "$harness" != claude ]]; then
-    echo "Error: --effort sets the claude CLI's effort, which a $harness run" >&2
-    echo "never starts. Drop it, or use --harness claude." >&2
+if [[ -n "$effort_arg" && "$harness" != claude && "$harness" != agy ]]; then
+    echo "Error: --effort sets the claude CLI's or agy's effort, which a $harness" >&2
+    echo "run never starts. Drop it, or use --harness claude or agy." >&2
     exit 1
 fi
 
@@ -3935,7 +3952,8 @@ if [[ -n "$preset_name" && "$preset_is_legacy_shaped" != true ]]; then
     fi
     if [[ -n "$effort_arg" ]]; then
         echo "Error: --effort cannot be combined with preset '$preset_name':" >&2
-        echo "composed pipeline; give the agent its own claude-args key instead." >&2
+        echo "composed pipeline; give the agent its own claude-args or agy-args key" >&2
+        echo "instead." >&2
         exit 1
     fi
     if [[ -n "$pi_extra_args" ]]; then
@@ -5500,7 +5518,14 @@ pi_run_session_dir=""
 # each other's state -- see fs_resolve_harness just above its case
 # statement for how.
 
-if [[ -n "$effort_arg" ]]; then
+if [[ -n "$effort_arg" && "$harness" == agy ]]; then
+    # agy-args holds nothing but --effort, so the flag replaces the code
+    # seat's value outright rather than appending a second --effort.
+    if [[ -n "$agy_extra_args" ]]; then
+        echo "fork-sandbox: --effort overrides the code seat's agy-args" >&2
+    fi
+    agy_extra_args="--effort $effort_arg"
+elif [[ -n "$effort_arg" ]]; then
     claude_extra_args="${claude_extra_args:+$claude_extra_args }--effort $effort_arg"
 fi
 
@@ -6108,6 +6133,22 @@ agy)
                  "$agy_real" --settings '{"modelProvider":"gemini"}'
                  --model "$rh_model" --output-format stream-json
                  --dangerously-skip-permissions)
+    # The seat's own agy-args (or --effort on an agy code seat): only ever
+    # `--effort <level>`. The preset parser holds agy-args to that already;
+    # this second check is the one every route to an agy leg passes, since
+    # some agy flags (--remote-agent, --add-dir, --log-file, ...) would undo
+    # the sandbox's guarantees. A bare tier slug plus --effort is how agy
+    # composes a suffixed model (gemini-4-neon + low runs gemini-4-neon-low).
+    if (( ${#rh_extra_argv[@]} )); then
+        if (( ${#rh_extra_argv[@]} != 2 )) \
+            || [[ "${rh_extra_argv[0]}" != --effort ]] \
+            || ! fs_effort_ok "${rh_extra_argv[1]}"; then
+            echo "Error: an agy seat's arguments may only be '--effort <level>'" >&2
+            echo "($FS_EFFORT_LEVELS), not '$rh_extra_args'." >&2
+            exit 1
+        fi
+        harness_cmd+=("${rh_extra_argv[@]}")
+    fi
     # shellcheck disable=SC2034  # read by fs_build_sandbox_cmd via its own
     # nameref -- see fs_resolve_harness's declarations, above.
     harness_exec=1
@@ -6292,6 +6333,7 @@ else
         claude) impl_extra_args_in="$claude_extra_args" ;;
         pi) impl_extra_args_in="$pi_extra_args" ;;
         codex) impl_extra_args_in="$codex_extra_args" ;;
+        agy) impl_extra_args_in="$agy_extra_args" ;;
     esac
     fs_resolve_harness "$harness" "$model" impl "$network" "$impl_extra_args_in"
 fi

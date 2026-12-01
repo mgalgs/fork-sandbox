@@ -26,6 +26,7 @@ ordered step list:
     agent <name> claude_args <value>
     agent <name> pi_args <value>
     agent <name> codex_args <value>
+    agent <name> agy_args <value>
     agent <name> endpoint <value>       (empty value when unset)
     agent <name> network <value>        (empty value when unset)
     pipeline steps <n>                  (the number of pipeline steps)
@@ -80,15 +81,44 @@ except ImportError:
 
 HARNESSES = ("claude", "pi", "pi-local", "codex", "agy")
 
-# Which agent property carries a harness's own extra-argument flag. agy has no
-# settable key this round: its flags (model, effort, output format,
-# permissions) are fixed by the launcher, so every *-args key is refused on an
-# agy seat, and "agy_args" is a placeholder that is always empty.
+# Which agent property carries a harness's own extra-argument flag.
 ARGS_KEY_FOR_HARNESS = {"claude": "claude_args", "pi": "pi_args",
                         "pi-local": "pi_args", "codex": "codex_args",
                         "agy": "agy_args"}
 
 STEP_ACTIONS = ("code", "review", "maintain", "plan")
+
+# agy's --effort levels. agy-args is an ALLOWLIST: it takes exactly
+# `--effort <level>` and nothing else. The launcher fixes every other agy flag
+# (--settings, --model, --output-format, --dangerously-skip-permissions), and
+# some agy flags would break the sandbox's guarantees (--remote-agent,
+# --remote-control, --project, --add-dir, --sandbox, --log-file), so a
+# denylist would only ever be as good as its last update. Not every tier takes
+# every level (agy refuses an unsupported one itself); the same five levels
+# are FS_EFFORT_LEVELS in fork-sandbox-lib.sh.
+AGY_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+def agy_args(value, path):
+    """An agy-args value, held to `--effort <level>`; anything else is
+    refused, naming the first token that is not allowed."""
+    tokens = value.split()
+    i = 0
+    seen_effort = False
+    while i < len(tokens):
+        token = tokens[i]
+        if token != "--effort":
+            fail(f"{path}: agy-args takes only '--effort <level>', not "
+                 f"'{token}' -- the launcher sets every other agy flag")
+        if seen_effort:
+            fail(f"{path}: agy-args gives '--effort' more than once")
+        seen_effort = True
+        level = tokens[i + 1] if i + 1 < len(tokens) else ""
+        if level not in AGY_EFFORT_LEVELS:
+            fail(f"{path}: agy-args '--effort' takes one of "
+                 f"{', '.join(AGY_EFFORT_LEVELS)}, not '{level}'")
+        i += 2
+    return " ".join(tokens)
 
 
 class DupKeyLoader(yaml.SafeLoader):
@@ -202,6 +232,8 @@ def main():
                 agent["model"] = value
             elif prop in ("claude-args", "pi-args", "codex-args"):
                 agent[prop.replace("-", "_")] = scalar(value, path)
+            elif prop == "agy-args":
+                agent["agy_args"] = agy_args(scalar(value, path), path)
             elif prop == "repeat":
                 # Every coding leg this agent runs becomes this many passes,
                 # deliberately without an early exit -- see docs/presets.md.
@@ -232,8 +264,9 @@ def main():
                 agent["network"] = value
             else:
                 fail(f"{path}: unknown agent property; agents take 'harness', "
-                     f"'model', 'claude-args', 'pi-args', 'codex-args', 'repeat', "
-                     f"'refresh-at', 'refresh-max', 'endpoint' and 'network'")
+                     f"'model', 'claude-args', 'pi-args', 'codex-args', "
+                     f"'agy-args', 'repeat', 'refresh-at', 'refresh-max', "
+                     f"'endpoint' and 'network'")
         if not agent["harness"]:
             fail(f"agents.{name}: has no harness")
         agents[name] = agent
@@ -452,11 +485,14 @@ def main():
         if agent["codex_args"] and ARGS_KEY_FOR_HARNESS[agent["harness"]] != "codex_args":
             fail(f"agents.{name}: codex-args passes flags to codex exec, "
                  f"which a '{agent['harness']}' seat never starts")
+        if agent["agy_args"] and ARGS_KEY_FOR_HARNESS[agent["harness"]] != "agy_args":
+            fail(f"agents.{name}: agy-args passes flags to agy, which a "
+                 f"'{agent['harness']}' seat never starts")
         if name not in seated and (agent["claude_args"] or agent["pi_args"]
-                                   or agent["codex_args"]):
+                                   or agent["codex_args"] or agent["agy_args"]):
             fail(f"agents.{name}: has extra arguments but sits no seat in "
-                 f"the pipeline; claude-args/pi-args/codex-args reach a leg "
-                 f"only when the agent runs one")
+                 f"the pipeline; claude-args/pi-args/codex-args/agy-args "
+                 f"reach a leg only when the agent runs one")
         if name != first_code_agent and (agent["refresh_at"] or agent["refresh_max"]):
             fail(f"agents.{name}: has refresh keys but does not sit the "
                  f"first code seat; there is no per-seat refresh plumbing "
@@ -493,7 +529,7 @@ def main():
     out = []
     for name, agent in agents.items():
         for prop in ("harness", "model", "claude_args", "pi_args", "codex_args",
-                    "endpoint", "network"):
+                     "agy_args", "endpoint", "network"):
             out.append(f"agent\t{name}\t{prop}\t{agent[prop]}")
     out.append(f"pipeline\tsteps\t{len(steps)}")
     if read_only:

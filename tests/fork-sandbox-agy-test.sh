@@ -29,6 +29,10 @@
 #     backend that cannot carry a pinned bridge is refused before the clone;
 #   - a missing or keyless agy.env is refused BEFORE the clone and the message
 #     names the file;
+#   - effort: review and maintain seats a --pipeline spec compiles run agy at
+#     --effort high, code seats at agy's default; --effort reaches an agy
+#     code leg and is validated before the clone; a preset's agy-args takes
+#     only `--effort <level>`;
 #   - --k8s, --refresh-at and --session-state are refused for agy.
 
 set -uo pipefail
@@ -287,12 +291,27 @@ printf '%s\n' '{"event":"init","init":{"model":"gemini-4-neon"}}' \
     '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":10,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":1000000,"total_tokens":10}}}' \
     > "$cost_ev"
 check "cache reads larger than input never make a cost negative" 0.15003 "$(fs_agy_cost "$cost_ev")"
+# A leg run with --effort may name the suffixed model; it costs the tier's.
+printf '%s\n' '{"event":"init","init":{"model":"gemini-4-neon-high"}}' \
+    '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":18691,"output_tokens":1045,"thinking_tokens":650,"cache_read_tokens":29341,"total_tokens":19736}}}' \
+    > "$cost_ev"
+check "an effort-suffixed neon model costs neon's price" 0.076149 "$(fs_agy_cost "$cost_ev")"
+printf '%s\n' '{"event":"init","init":{"model":"gemini-4-carbon-high"}}' \
+    '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":10,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":10}}}' \
+    > "$cost_ev"
+check "an effort-suffixed unpriced model still costs null" "" "$(fs_agy_cost "$cost_ev")"
 
 printf '== pipeline spec ==\n'
 check "the agy tiers rank weakest first" $'agy 1 hydrogen\nagy 2 neon\nagy 3 carbon' \
     "$(python3 "$spec" --models | grep '^agy ')"
 out="$(python3 "$spec" cneon-rcarbon)"
 contains "a pipeline seats neon on agy" $'harness: agy\n    model: neon' "$out"
+out="$(python3 "$spec" phydrogen-cneon-rcarbon-mneon)"
+contains "the agy reviewer runs at high effort" \
+    $'  reviewer:\n    harness: agy\n    model: carbon\n    agy-args: --effort high' "$out"
+contains "the agy maintainer runs at high effort" \
+    $'  maintainer:\n    harness: agy\n    model: neon\n    agy-args: --effort high' "$out"
+check "the agy code and plan seats carry no arguments" 2 "$(grep -c 'agy-args' <<<"$out")"
 
 printf '== launch flags ==\n'
 run_agy success "$cfg" --harness agy --model neon
@@ -406,6 +425,8 @@ if [[ -n "$run_rd" ]]; then
     # The stub writes no verdict, so the review ends in a harness error --
     # but the leg itself ran, was counted, and carried neon's slug.
     check "the review leg ran agy too (two invocations)" 2 "$(wc -l < "$agy_log" | tr -d ' ')"
+    lacks "the code leg runs at agy's default effort" "--effort" "$(sed -n 1p "$agy_log")"
+    contains "the review leg runs at --effort high" "--effort high" "$(sed -n 2p "$agy_log")"
     check "the review leg's usage and cost were read from its stream" '1150000 4.56' \
         "$(jq -r '.iterations[0] | "\(.review_usage.total_tokens) \((.review_cost_usd | tonumber) + 0)"' "$run_rd/review-loop.json")"
     # One proxy served both legs: both calls reached upstream with the key.
@@ -444,8 +465,80 @@ for shape in "--review-only --harness agy --model neon" "--pipeline rneon"; do
     fi
 done
 
-printf '== credentials are refused before the clone ==\n'
+printf '== effort ==\n'
 forks_count() { find /var/tmp/claude-scratch/forks -maxdepth 1 -name 'claude-fork-sandbox.*' 2>/dev/null | wc -l; }
+: > "$scratch/agy-commit"
+run_agy success "$cfg" --pipeline cneon-mneon
+rm -f "$scratch/agy-commit"
+check "a neon maintain pipeline ran agy twice" 2 "$(wc -l < "$agy_log" | tr -d ' ')"
+lacks "...its code leg at agy's default effort" "--effort" "$(sed -n 1p "$agy_log")"
+contains "...its maintain leg at --effort high" "--effort high" "$(sed -n 2p "$agy_log")"
+run_agy success "$cfg" --harness agy --model neon --effort max
+check "--effort max on an agy run succeeds" 0 "$run_rc"
+contains "--effort max reaches agy beside the bare slug" \
+    "--model gemini-4-neon --output-format stream-json --dangerously-skip-permissions --effort max" \
+    "$(cat "$agy_log")"
+before="$(forks_count)"
+run_agy success "$cfg" --harness agy --model neon --effort bogus
+check "--effort bogus is refused" 1 "$run_rc"
+contains "...naming the levels" "--effort must be one of" "$run_out"
+check "...before the clone" "$before" "$(forks_count)"
+check "...and agy never ran" "" "$(cat "$agy_log")"
+
+presets="$cfg/presets"; mkdir -p "$presets"
+cat > "$presets/agy-effort.yaml" <<'EOF'
+agents:
+  coder:
+    harness: agy
+    model: neon
+    agy-args: --effort low
+pipeline:
+  - action: code
+    agent: coder
+EOF
+run_agy success "$cfg" --preset agy-effort
+check "a preset agy seat with agy-args runs" 0 "$run_rc"
+contains "...and its --effort reaches agy" "--effort low" "$(cat "$agy_log")"
+run_agy success "$cfg" --preset agy-effort --effort xhigh
+contains "--effort overrides the code seat's agy-args" "--effort xhigh" "$(cat "$agy_log")"
+lacks "...replacing it, not adding a second" "--effort low" "$(cat "$agy_log")"
+for bad_args in "--remote-agent" "--model x" "--log-file /x" "--effort high --add-dir /" \
+        "--effort bogus" "--effort"; do
+    cat > "$presets/agy-bad.yaml" <<EOF
+agents:
+  coder:
+    harness: agy
+    model: neon
+    agy-args: $bad_args
+pipeline:
+  - action: code
+    agent: coder
+EOF
+    before="$(forks_count)"
+    run_agy success "$cfg" --preset agy-bad
+    check "agy-args '$bad_args' is refused" 1 "$run_rc"
+    case "$bad_args" in
+        "--effort high "*) contains "...naming the token" "not '--add-dir'" "$run_out" ;;
+        --effort*) contains "...naming what is wrong" "agents.coder.agy-args: agy-args '--effort' takes one of" "$run_out" ;;
+        *) contains "...naming the token" "not '${bad_args%% *}'" "$run_out" ;;
+    esac
+    check "...before the clone" "$before" "$(forks_count)"
+done
+check "agy never ran for a refused agy-args" "" "$(cat "$agy_log")"
+cat > "$presets/agy-cross.yaml" <<'EOF'
+agents:
+  coder:
+    harness: claude
+    agy-args: --effort high
+pipeline:
+  - action: code
+    agent: coder
+EOF
+run_agy success "$cfg" --preset agy-cross
+check "agy-args on a claude seat is refused" 1 "$run_rc"
+contains "...saying claude never starts agy" "agy-args passes flags to agy" "$run_out"
+
+printf '== credentials are refused before the clone ==\n'
 empty_cfg="$scratch/empty-cfg"; mkdir -p "$empty_cfg"
 before="$(forks_count)"
 run_agy success "$empty_cfg" --harness agy --model neon
@@ -572,7 +665,7 @@ check "--refresh-at is refused" 1 "$run_rc"
 contains "the --refresh-at refusal names the harness limit" "--refresh-at only works with --harness claude" "$run_out"
 run_agy success "$cfg" --harness agy --model neon --session-state "$scratch/state"
 check "--session-state is refused" 1 "$run_rc"
-for flag in "--effort high" "--pi-args x" "--claude-args x" "--codex-args x"; do
+for flag in "--pi-args x" "--claude-args x" "--codex-args x"; do
     # shellcheck disable=SC2086  # the flag and its value are two words on purpose
     run_agy success "$cfg" --harness agy --model neon $flag
     check "$flag is refused" 1 "$run_rc"

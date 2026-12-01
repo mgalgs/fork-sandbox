@@ -82,11 +82,41 @@ Gemini 4 tier. Any other value is passed to `agy` verbatim, and `agy` exits
 non-zero on a slug it does not know. The alias-to-slug map and the price table
 are both in `fork-sandbox-lib.sh` (`FS_AGY_MODEL_SLUGS`, `FS_AGY_PRICES_JSON`),
 and an `aliases.conf` line (`agy neon <slug>`) overrides the former.
+`gemini-4-argon` is in no table (its place among the tiers and its price are
+unknown); it still runs as a verbatim slug.
+
+## Effort
+
+The tier aliases map to **bare** slugs, while `agy models` lists only
+effort-suffixed ones (`gemini-4-neon-low` … `-xhigh`, `gemini-4-carbon-low` …
+`-high`, `gemini-4-hydrogen-low` … `-xhigh`). `agy` accepts the bare slug and
+composes it with its own `--effort`: `--model gemini-4-neon --effort low` runs
+as `gemini-4-neon-low` (checked with agy 1.5.21). Without `--effort`, `agy`
+uses the tier's default. Not every tier offers every level (Carbon has no
+`xhigh`); the level is passed through and `agy` refuses one its tier lacks.
+Cost is the tier's per-token price whatever the effort.
+
+An agy leg's effort comes from one of two places:
+
+- **`--effort <level>`** (`low`, `medium`, `high`, `xhigh`, `max`) on an agy
+  run: passed to the code leg as `--effort <level>`, with the same reach as
+  `--effort` on claude (a review or maintain leg that shares the code seat's
+  command shares it too). A value outside those five is refused before the
+  clone. Over a preset, it replaces the code seat's `agy-args`.
+- **A preset agent's `agy-args` key**, which takes only `--effort <level>`
+  ([presets.md](presets.md#agents)). A `--pipeline` spec gives every agy
+  review and maintain seat `agy-args: --effort high`, as it gives claude and
+  codex seats their high effort; agy code and plan seats run at the default.
+
+Every other `agy` flag is fixed by the launcher, so an agy seat's arguments
+are checked once more when its command is built: anything but
+`--effort <level>` stops the launch before the clone.
 
 ## What a leg runs
 
 `agy --settings '{"modelProvider":"gemini"}' --model <slug> --output-format
-stream-json --dangerously-skip-permissions`, with the prompt on stdin (`-p`
+stream-json --dangerously-skip-permissions [--effort <level>]`, with the
+prompt on stdin (`-p`
 takes its prompt as an argument, and a handoff can be any size). The sandbox is
 the permission boundary, as for every harness.
 
@@ -125,5 +155,5 @@ output at their own rates, with thinking never added again
 `--refresh-at`/`--refresh-max` (claude-only: the threshold is measured by a
 hook), `--session-state`/`--resume-session`/`--session-id` (the conversation
 store is not bound or resumable yet; a later round would use
-`--conversation <id>` with the id the summary records), `--effort`,
+`--conversation <id>` with the id the summary records),
 `--claude-args`/`--pi-args`/`--codex-args` and `--k8s`.

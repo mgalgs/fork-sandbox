@@ -34,11 +34,12 @@ numbers it from there ("reviewer2", "reviewer3", ...) -- deterministic on
 the spec's own segment order, not on the model or harness a segment names.
 
 Review and maintain seats reason harder than the rest: every r and m
-segment's agent carries `claude-args: --effort high` on claude and
+segment's agent carries `claude-args: --effort high` on claude,
 `codex-args: -c model_reasoning_effort=high` on codex (codex parses a -c
-value as TOML and falls back to a plain string, so it needs no quoting).
-Those arguments reach that agent's own legs only. A pi or agy seat gets none, and
-code and plan seats get none. The effort is not selectable in the spec.
+value as TOML and falls back to a plain string, so it needs no quoting) and
+`agy-args: --effort high` on agy. Those arguments reach that agent's own
+legs only. A pi seat gets none, and code and plan seats get none. The
+effort is not selectable in the spec.
 
 Fix legs ride the last code seat: no step names a fix_agent, so the
 preset parser's default (the last code step's agent) applies. Anything the
@@ -99,10 +100,11 @@ STAGES = {"c": "code", "r": "review", "m": "maintain", "p": "plan"}
 AGENT_NAMES = {"c": "coder", "r": "reviewer", "m": "maintainer", "p": "planner"}
 
 # Review and maintain seats run at high reasoning effort: harness -> the
-# preset key and value that asks for it. A harness not listed (pi, agy) gets none.
+# preset key and value that asks for it. A harness not listed (pi) gets none.
 HIGH_EFFORT = {
     "claude": ("claude-args", "--effort high"),
     "codex": ("codex-args", "-c model_reasoning_effort=high"),
+    "agy": ("agy-args", "--effort high"),
 }
 
 

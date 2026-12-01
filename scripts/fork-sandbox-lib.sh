@@ -1860,12 +1860,17 @@ fs_agy_usage() {
 # rate, cache reads at the cached rate and output at the output rate, with
 # thinking never added again -- every term is non-negative, so no cost can
 # come out below zero. Rounded to millionths, like the other harnesses'.
+# A leg run with --effort may name the effort-suffixed model
+# (gemini-4-neon-high); its tokens cost the bare tier's per-token price, so a
+# name with no price of its own falls back to the name less one effort suffix.
 fs_agy_cost() {
     [[ -s "$1" ]] || return 0
     jq -R -n -c --argjson prices "$FS_AGY_PRICES_JSON" '
         [inputs | fromjson? | select(type == "object")] as $ev
         | ([$ev[] | select(.event == "init") | .init.model] | first // "") as $model
-        | ($prices[$model] // null) as $p
+        | ($prices[$model]
+           // $prices[$model | sub("-(low|medium|high|xhigh|max)$"; "")]
+           // null) as $p
         | [$ev[] | select(.event == "result") | .result.usage // empty] as $u
         | if $p == null or ($u | length) == 0 then empty else
             (([$u[].input_tokens // 0] | add) as $in

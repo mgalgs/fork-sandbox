@@ -102,6 +102,7 @@ An agent is a named seat: who types, on what, and how. Names match
 | `claude-args` | extra arguments for the claude CLI — e.g. `--effort high`. Reaches every leg this agent sits, in a legacy-shaped or a composed pipeline (see "Composed runs" below): a review step's agent's reach that step's review legs, a maintain step's agent's its maintainer legs. |
 | `pi-args` | extra arguments for pi — e.g. `--thinking low`. Same reach as `claude-args`. |
 | `codex-args` | extra arguments for `codex exec` — e.g. `-c model_reasoning_effort="high"`. Same reach as `claude-args`. |
+| `agy-args` | `--effort <level>` for agy (`low`, `medium`, `high`, `xhigh` or `max`) and **nothing else**: any other token is refused at load time, naming it — the launcher fixes every other agy flag, and some would undo the sandbox's guarantees. Same reach as `claude-args`. See [agy.md](agy.md#effort). |
 | `repeat` | run every coding leg this agent sits — a code step, or a loop's fix legs — as N passes on the same prompt. See "Repeat passes" below. A code step may set its own `repeat` (below) to override this agent-level default for that step only. |
 | `refresh-at` / `refresh-max` | context refresh for this agent's coding, same values and claude-only rule as the flags of these names. |
 | `endpoint` | which named `K8S_PROXY_ENDPOINTS` entry the seat talks to on a `--k8s` run, passed on to `fork-sandbox-k8s.sh run`, which resolves it against the registered endpoints. Refused on an agent that does not sit the first code step in pipeline order — the run has one proxy base URL for the whole run — and refused without `--k8s`: it names a cluster proxy path and means nothing locally. |
@@ -119,14 +120,14 @@ code step in pipeline order (the run has one proxy base URL for the whole
 run) and without `--k8s` (it names a cluster proxy path and means nothing
 there).
 
-`claude-args`/`pi-args`/`codex-args` reach every leg the agent sits, in a
+`claude-args`/`pi-args`/`codex-args`/`agy-args` reach every leg the agent sits, in a
 legacy-shaped or a composed pipeline (see "Composed runs" below): the code
 seat's reach its code and fix legs, a review step's agent's reach that
 step's review legs, a maintain step's agent's reach its maintainer legs,
 and none leak from one seat's agent to another's. A `--review-harness` or
 `--maintainer-harness` flag replaces its seat, so the preset agent's
 arguments are not applied to it. The key must match the agent's own harness (`claude-args` on a `claude` seat,
-`pi-args` on `pi`/`pi-local`, `codex-args` on `codex`); a mismatch, or an
+`pi-args` on `pi`/`pi-local`, `codex-args` on `codex`, `agy-args` on `agy`); a mismatch, or an
 agent that carries arguments but sits no seat at all, is refused at load
 time rather than silently dropped.
 
@@ -304,7 +305,7 @@ each step has its own seat and its own files in the run directory
 the seat-override flags (`--model`, `--harness`, `--review-*`,
 `--maintainer-*`, `--review-loop`, `--maintainer-loop`, `--claude-args`,
 `--pi-args`, `--codex-args`) are refused. Edit the pipeline instead — a
-preset's own per-agent `claude-args`/`pi-args`/`codex-args` key is the
+preset's own per-agent `claude-args`/`pi-args`/`codex-args`/`agy-args` key is the
 route onto one of these steps, same as a composed pipeline with a code
 step.
 
@@ -398,8 +399,9 @@ names.
 
 Review and maintain seats run at high reasoning effort by default: every
 `r` and `m` segment's agent carries `claude-args: --effort high` on a
-claude harness and `codex-args: -c model_reasoning_effort=high` on a codex
-one, reaching that agent's own legs only. Code and plan seats, and any pi
+claude harness, `codex-args: -c model_reasoning_effort=high` on a codex
+one and `agy-args: --effort high` on an agy one, reaching that agent's own
+legs only. Code and plan seats, and any pi
 seat, get no arguments, and the spec has no syntax for choosing the
 effort — a preset file does.
 
@@ -566,7 +568,7 @@ edges are the flags' own — plus the edges of the two preset-only knobs:
   cache) says `sol` means on the day of the run.
 - **Validation messages speak flag vocabulary** where a flag exists. The
   mapping is one-to-one: code seat ⇢ `--harness`/`--model`/
-`--claude-args`/`--pi-args`/`--codex-args`/`--endpoint`, the review step ⇢ `--review-harness`/
+`--claude-args`/`--pi-args`/`--codex-args`/`--effort` (for `agy-args`)/`--endpoint`, the review step ⇢ `--review-harness`/
   `--review-model`/`--review-loop`, the maintain step ⇢ the maintainer
   trio, refresh keys ⇢ `--refresh-at`/`--refresh-max`.
 

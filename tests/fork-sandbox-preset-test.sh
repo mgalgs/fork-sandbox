@@ -2048,6 +2048,58 @@ contains "the reviewer's arguments sit on the reviewer agent" \
     "$(grep -A3 '^  reviewer:' <<< "$spec_yaml")" "claude-args: --effort high"
 contains "the maintainer's arguments sit on the maintainer agent" \
     "$(grep -A3 '^  maintainer:' <<< "$spec_yaml")" "codex-args: -c model_reasoning_effort=high"
+# agy seats: agy-args is an allowlist of exactly `--effort <level>`.
+python3 "$repo_dir/scripts/fork-sandbox-pipeline-spec.py" cneon-rcarbon-mhydrogen | \
+    parses "an agy spec's review and maintain seats carry agy-args" \
+        "agent	reviewer	agy_args	--effort high" \
+        "agent	maintainer	agy_args	--effort high" \
+        $'agent\tcoder\tagy_args\t\n' \
+        $'step\t2\tfix_args\t\n'
+parses "an agy seat with agy-args parses" \
+    "agent	coder	agy_args	--effort max" <<'EOF'
+agents:
+  coder:
+    harness: agy
+    model: neon
+    agy-args: --effort max
+pipeline:
+  - action: code
+    agent: coder
+EOF
+for agy_bad in "--remote-agent" "--model x" "--log-file /x" "--remote-control" \
+        "--project p" "--add-dir /" "--sandbox" "--effort high --sandbox" \
+        "--effort high --effort low" "--effort=high" "--effort nope"; do
+    case "$agy_bad" in
+        "--effort high --effort low") agy_needle="gives '--effort' more than once" ;;
+        "--effort nope") agy_needle="takes one of low, medium, high, xhigh, max, not 'nope'" ;;
+        "--effort high "*) agy_needle="not '${agy_bad##* }'" ;;
+        *) agy_needle="agy-args takes only '--effort <level>', not '${agy_bad%% *}'" ;;
+    esac
+    parse_refuses "agy-args '$agy_bad' is refused, naming the token" \
+        "$agy_needle" <<EOF
+agents:
+  coder:
+    harness: agy
+    model: neon
+    agy-args: $agy_bad
+pipeline:
+  - action: code
+    agent: coder
+EOF
+done
+parse_refuses "agy-args on a codex seat is refused" \
+    "agy-args passes flags to agy, which a 'codex' seat never starts" <<'EOF'
+agents:
+  coder:
+    harness: codex
+    agy-args: --effort high
+pipeline:
+  - action: code
+    agent: coder
+EOF
+out="$(run --pipeline cneon-rcarbon-rneon 2>/dev/null)"
+contains "--dry-run lists an agy review seat's high effort" "$out" \
+    "s2_agy_args=--effort high"
 # A codeless spec compiles to a read-only pipeline: any number of review
 # and maintain stages in any order, each run once.
 for ro_spec in r-r r-r-m r-m-r m-m; do
