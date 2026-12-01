@@ -1685,15 +1685,23 @@ fs_harness_error() {
 # ---------------------------------------------------------------- agy --
 # The Antigravity CLI (`agy`), Google's own agent harness for Gemini models.
 #
-# THE ONE PLACE to correct once the slugs and prices are checked against a
-# live key. Both tables are keyed by what `agy models` calls a model.
+# THE ONE PLACE to edit the agy tiers and their prices.
 #
 # FS_AGY_MODEL_SLUGS: pipeline token / --model alias -> agy --model slug,
 # weakest first (Google's own positioning: hydrogen fast, neon middle, carbon
-# deep reasoning). The slugs are the ones compiled into agy 1.5.20 itself; an
-# alias in aliases.conf ("agy neon <slug>") still wins over this table, and a
-# value that is not a key here goes to agy verbatim, which exits non-zero on a
-# slug it does not know rather than fall back.
+# deep reasoning). The slugs are BARE tier slugs, not what `agy models`
+# lists: that lists only effort-suffixed names (gemini-4-neon-low ...
+# -xhigh, and so on). agy accepts the bare slug and composes it with its
+# own --effort -- `--model gemini-4-neon --effort low` runs as
+# gemini-4-neon-low (checked with agy 1.5.21) -- which is how an agy seat's
+# effort is set (agy-args, --effort; docs/agy.md). Without --effort agy
+# picks the tier's default level. Not every tier lists every level (carbon
+# has no xhigh); agy refuses an unsupported one, so there is no per-tier
+# matrix here. An alias in aliases.conf ("agy neon <slug>") still wins over
+# this table, and a value that is not a key here goes to agy verbatim, which
+# exits non-zero on a slug it does not know rather than fall back.
+# gemini-4-argon is deliberately absent: its place in the order and its
+# price are unknown. It still runs as a verbatim slug.
 declare -A FS_AGY_MODEL_SLUGS=(
     [hydrogen]=gemini-4-hydrogen
     [neon]=gemini-4-neon
