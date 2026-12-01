@@ -76,8 +76,11 @@ The result's usage feeds `usage`/`usage_source: agy` in `summary.json`, the
 run log and per-leg records, and `agy: {status, num_turns, conversation_id}` is
 added to `summary.json`. Cost is computed from the model's published price:
 Neon, $3 / M input, $0.15 / M cached input, $15 / M output; Hydrogen and Carbon
-have no price set, so their cost is null until one is known. Cached input is
-taken to be part of `input_tokens` and thinking tokens to bill as output.
+have no price set, so their cost is null until one is known. Measured against
+a live key, `input_tokens` excludes `cache_read_tokens` and `output_tokens`
+already includes `thinking_tokens`, so the cost is input, cache reads and
+output at their own rates, with thinking never added again
+(`fs_agy_cost`).
 
 ## Refused, not degraded
 

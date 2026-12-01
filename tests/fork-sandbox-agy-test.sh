@@ -185,6 +185,22 @@ check "Neon's price is \$3 in, \$0.15 cached, \$15 out" '3 0.15 15' \
 check "the Gemini API host is the one pinned egress host" generativelanguage.googleapis.com \
     "${FS_AGY_EGRESS_HOSTS[*]}"
 
+printf '== cost: the measured usage convention ==\n'
+# A real agy result: input EXCLUDES cache reads (cache_read > input) and
+# output INCLUDES thinking (total = input + output). Neon's price:
+# 18691*3 + 29341*0.15 + 1045*15 per million = 0.07614915 -> 0.076149.
+cost_ev="$scratch/cost-events.jsonl"
+
+printf '%s\n' '{"event":"init","init":{"model":"gemini-4-neon"}}' \
+    '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":18691,"output_tokens":1045,"thinking_tokens":650,"cache_read_tokens":29341,"total_tokens":19736}}}' \
+    > "$cost_ev"
+check "the measured result costs 0.076149 USD" 0.076149 "$(fs_agy_cost "$cost_ev")"
+# The old formula subtracted cache reads from input and went negative here.
+printf '%s\n' '{"event":"init","init":{"model":"gemini-4-neon"}}' \
+    '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":10,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":1000000,"total_tokens":10}}}' \
+    > "$cost_ev"
+check "cache reads larger than input never make a cost negative" 0.15003 "$(fs_agy_cost "$cost_ev")"
+
 printf '== pipeline spec ==\n'
 check "the agy tiers rank weakest first" $'agy 1 hydrogen\nagy 2 neon\nagy 3 carbon' \
     "$(python3 "$spec" --models | grep '^agy ')"
@@ -226,7 +242,7 @@ if [[ -n "$run_rd" ]]; then
     check "input tokens" 1000000 "$(jq -r .usage.input_tokens "$s")"
     check "cache read tokens" 400000 "$(jq -r .usage.cache_read_tokens "$s")"
     check "thinking tokens become reasoning tokens" 50000 "$(jq -r .usage.reasoning_output_tokens "$s")"
-    check "cost from Neon's price: 600k*3 + 400k*0.15 + 150k*15 per million" 4.11 "$(jq -r "(.cost_usd | tonumber) + 0" "$s")"
+    check "cost from Neon's price: 1M*3 + 400k*0.15 + 100k*15 per million" 4.56 "$(jq -r "(.cost_usd | tonumber) + 0" "$s")"
     check "no harness error" null "$(jq -r .harness_error "$s")"
     check "the conversation id and turns are recorded" 'conv-1 4 SUCCESS' \
         "$(jq -r '.agy | "\(.conversation_id) \(.num_turns) \(.status)"' "$s")"
@@ -276,7 +292,7 @@ if [[ -n "$run_rd" ]]; then
     # The stub writes no verdict, so the review ends in a harness error --
     # but the leg itself ran, was counted, and carried neon's slug.
     check "the review leg ran agy too (two invocations)" 2 "$(wc -l < "$agy_log" | tr -d ' ')"
-    check "the review leg's usage and cost were read from its stream" '1150000 4.11' \
+    check "the review leg's usage and cost were read from its stream" '1150000 4.56' \
         "$(jq -r '.iterations[0] | "\(.review_usage.total_tokens) \((.review_cost_usd | tonumber) + 0)"' "$run_rd/review-loop.json")"
 else
     no "a neon review pipeline leaves a run directory" "$run_out"

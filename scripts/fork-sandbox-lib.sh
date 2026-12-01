@@ -1795,7 +1795,9 @@ fs_agy_error() {
 
 # The common usage shape (see sandbox-run-log.py) from an agy stream. Counts
 # are summed over every result event; thinking_tokens is reported as
-# reasoning_output_tokens. Nothing when there is no result.
+# reasoning_output_tokens, a share of output_tokens rather than an addition
+# to it (see fs_agy_cost for the measured convention). Nothing when there is
+# no result.
 fs_agy_usage() {
     [[ -s "$1" ]] || return 0
     jq -R -s -c '[split("\n")[] | fromjson? // empty
@@ -1814,11 +1816,14 @@ fs_agy_usage() {
 
 # The USD cost of an agy stream, from FS_AGY_PRICES_JSON and the model the
 # stream's own init event names; nothing (null cost) when that model has no
-# published price or there is no usage. Convention (UNVERIFIED without a key,
-# so it lives here): input_tokens includes cache_read_tokens, as the Gemini
-# API's promptTokenCount does, so the cached share is billed at the cached
-# rate and the rest at the input rate; thinking_tokens bill as output.
-# Rounded to millionths, like the other harnesses' costs.
+# published price or there is no usage. Convention, measured against a live
+# key: input_tokens EXCLUDES cache_read_tokens (a real result had cache reads
+# larger than its input), and output_tokens already INCLUDES thinking_tokens
+# (total_tokens = input_tokens + output_tokens; a one-word reply showed
+# output 30 = thinking 28 + the word). So the cost is input at the input
+# rate, cache reads at the cached rate and output at the output rate, with
+# thinking never added again -- every term is non-negative, so no cost can
+# come out below zero. Rounded to millionths, like the other harnesses'.
 fs_agy_cost() {
     [[ -s "$1" ]] || return 0
     jq -R -n -c --argjson prices "$FS_AGY_PRICES_JSON" '
@@ -1827,9 +1832,9 @@ fs_agy_cost() {
         | ($prices[$model] // null) as $p
         | [$ev[] | select(.event == "result") | .result.usage // empty] as $u
         | if $p == null or ($u | length) == 0 then empty else
-            ((([$u[].input_tokens // 0] | add) - ([$u[].cache_read_tokens // 0] | add)) as $in
+            (([$u[].input_tokens // 0] | add) as $in
              | ([$u[].cache_read_tokens // 0] | add) as $cr
-             | (([$u[].output_tokens // 0] | add) + ([$u[].thinking_tokens // 0] | add)) as $out
+             | ([$u[].output_tokens // 0] | add) as $out
              | (($in * $p.input + $cr * $p.cached_input + $out * $p.output) / 1000000)
              | (. * 1000000 | round) / 1000000)
           end' "$1" 2>/dev/null || true
