@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # fork-task-test.sh — Exercise fork-task.sh's --sol shorthand, which reads
-# its model id from aliases.conf rather than a hardcoded slug, and its
-# session-lineage recording in the agent registry (session_id,
-# parent_session_id, relation).
+# its model id from aliases.conf rather than a hardcoded slug, its
+# --harness agy launch and refusals, and its session-lineage recording in
+# the agent registry (session_id, parent_session_id, relation).
 #
 # Usage: tests/fork-task-test.sh
 #
@@ -478,6 +478,121 @@ elif [[ -s "$tmux_log" ]] || ! grep -q -- '--ack' "$err"; then
 else
     ok "--ack --sandboxed is refused"
 fi
+
+printf '\n== fork-task.sh --harness agy ==\n'
+
+# The agy stub records its argv NUL-separated, since the -i prompt is
+# multi-line.
+agy_argv_log="$tmp/agy-argv.log"
+cat > "$stub_bin/agy" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\0' "$@" > "${AGY_STUB_LOG:?AGY_STUB_LOG must be set}"
+exit 0
+STUB
+chmod +x "$stub_bin/agy"
+export AGY_STUB_LOG="$agy_argv_log"
+agy_argv=()
+read_agy_argv() { agy_argv=(); [[ -s "$agy_argv_log" ]] && mapfile -d '' -t agy_argv < "$agy_argv_log"; }
+
+# A handoff full of shell metacharacters must reach agy byte for byte.
+agy_handoff="$tmp/agy-handoff.md"
+cat > "$agy_handoff" <<'DOC'
+# Handoff with "double" and 'single' quotes
+$HOME `uname` $(echo nope) \backslash; & | > <
+DOC
+reg="$tmp/registry-agy.jsonl"
+: > "$agy_argv_log"
+if ! out="$(FORK_TASK_REGISTRY="$reg" "$launcher" --harness agy --model neon \
+        "$lineage_project" "$agy_handoff" 2>&1)"; then
+    no "--harness agy --model neon launches" "$out"
+else
+    read_agy_argv
+    if [[ "${#agy_argv[@]}" == 4 && "${agy_argv[0]}" == --model \
+        && "${agy_argv[1]}" == gemini-4-neon && "${agy_argv[2]}" == -i ]]; then
+        ok "--harness agy --model neon runs agy --model gemini-4-neon -i <prompt>"
+    else
+        no "--harness agy --model neon runs agy --model gemini-4-neon -i <prompt>" \
+            "argv: $(tr '\0' '|' < "$agy_argv_log")"
+    fi
+    prompt="${agy_argv[3]:-}"
+    if [[ "$prompt" == "Your handoff doc is below, and it lives at $agy_handoff"* \
+        && "$prompt" == *"$(cat "$agy_handoff")" ]]; then
+        ok "agy's -i prompt is the header plus the handoff, verbatim"
+    else
+        no "agy's -i prompt is the header plus the handoff, verbatim" "$prompt"
+    fi
+    if ! grep -qF 'single' "$tmux_log"; then
+        ok "the handoff text is not part of the tmux command"
+    else
+        no "the handoff text is not part of the tmux command" "$(tail -1 "$tmux_log")"
+    fi
+    if [[ "$(jq -r '"\(.harness) \(.session_id)"' "$reg" 2>/dev/null)" == "agy null" ]]; then
+        ok "an agy launch is recorded with harness agy and session_id null"
+    else
+        no "an agy launch is recorded with harness agy and session_id null" "$(cat "$reg")"
+    fi
+fi
+
+for tier in hydrogen carbon gemini-4-custom; do
+    : > "$agy_argv_log"
+    FORK_TASK_REGISTRY="$tmp/registry-agy-tier.jsonl" "$launcher" --harness agy \
+        --model "$tier" "$lineage_project" "$lineage_handoff" >/dev/null 2>"$err"
+    read_agy_argv
+    want="$tier"; [[ "$tier" == gemini-* ]] || want="gemini-4-$tier"
+    if [[ "${agy_argv[1]:-}" == "$want" ]]; then
+        ok "--model $tier reaches agy as $want"
+    else
+        no "--model $tier reaches agy as $want" "argv: $(tr '\0' '|' < "$agy_argv_log") $(cat "$err")"
+    fi
+done
+
+reg="$tmp/registry-claude-harness.jsonl"
+FORK_TASK_REGISTRY="$reg" "$launcher" "$lineage_project" "$lineage_handoff" >/dev/null 2>"$err"
+if [[ "$(jq -r .harness "$reg" 2>/dev/null)" == claude ]]; then
+    ok "a claude launch is recorded with harness claude"
+else
+    no "a claude launch is recorded with harness claude" "$(cat "$reg") $(cat "$err")"
+fi
+
+reg="$tmp/registry-agy-parent.jsonl"
+env -u CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID=conv-parent FORK_TASK_REGISTRY="$reg" \
+    "$launcher" --harness agy --model neon "$lineage_project" "$lineage_handoff" >/dev/null 2>"$err"
+if [[ "$(jq -r .parent_session_id "$reg" 2>/dev/null)" == conv-parent ]]; then
+    ok "an agy launcher's ANTIGRAVITY_CONVERSATION_ID is the parent_session_id"
+else
+    no "an agy launcher's ANTIGRAVITY_CONVERSATION_ID is the parent_session_id" "$(cat "$reg") $(cat "$err")"
+fi
+
+# refused <name> <expected stderr glob> <args...>: refused before any pane.
+refused() {
+    local name="$1" want="$2"
+    shift 2
+    : > "$tmux_log"
+    # shellcheck disable=SC2053  # $want is a glob on purpose
+    if FORK_TASK_REGISTRY="$tmp/registry-refused.jsonl" "$launcher" "$@" >/dev/null 2>"$err"; then
+        no "$name" "launched"
+    elif [[ -s "$tmux_log" ]]; then
+        no "$name" "a pane was opened: $(cat "$err")"
+    elif [[ "$(cat "$err")" != $want ]]; then
+        no "$name" "$(cat "$err")"
+    else
+        ok "$name"
+    fi
+}
+refused "--harness agy without --model is refused" "*requires --model*" \
+    --harness agy "$lineage_project" "$lineage_handoff"
+refused "--harness agy --sandboxed is refused" "*--sandboxed*agy*" \
+    --harness agy --model neon --sandboxed "$lineage_project" "$lineage_handoff"
+refused "--harness agy --claude-args is refused" "*--claude-args requires --harness claude*" \
+    --harness agy --model neon --claude-args "--verbose" "$lineage_project" "$lineage_handoff"
+refused "--harness agy --codex-args is refused" "*--codex-args requires --harness codex*" \
+    --harness agy --model neon --codex-args "--full-auto" "$lineage_project" "$lineage_handoff"
+refused "--harness agy --permission-mode is refused" "*--permission-mode requires --harness claude*" \
+    --harness agy --model neon --permission-mode auto "$lineage_project" "$lineage_handoff"
+big_handoff="$tmp/agy-big.md"
+head -c 140000 /dev/zero | tr '\0' 'x' > "$big_handoff"
+refused "a handoff too large for one argument is refused for agy" "*too large*" \
+    --harness agy --model neon "$lineage_project" "$big_handoff"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

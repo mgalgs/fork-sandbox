@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fork-task.sh — Launch a Claude Code or Codex session in tmux.
+# fork-task.sh — Launch a Claude Code, Codex or agy session in tmux.
 #
 # Usage: fork-task.sh [options] <project-path> <handoff-file>
 #
@@ -15,7 +15,12 @@
 #                         before launching.  The hook receives <name> plus any
 #                         --worktree-args, prints the worktree path to stdout.
 # --worktree-args "...":  extra arguments forwarded to fork-worktree.sh
-# --harness <name>:        agent to launch: claude (default) or codex
+# --harness <name>:        agent to launch: claude (default), codex or agy
+#                         (Antigravity's CLI, run as `agy --model <slug> -i
+#                         <prompt>`: an interactive session that starts on
+#                         the handoff). agy needs --model, and takes neither
+#                         --sandboxed nor --claude-args/--codex-args; it runs
+#                         on the operator's own agy setup in the pane.
 # --sol:                  shorthand for --harness codex --model <whatever
 #                         a "codex sol <model-id>" line in aliases.conf
 #                         maps to>. Reads $FORK_SANDBOX_CONFIG_DIR/aliases.conf
@@ -23,7 +28,11 @@
 #                         refuses by naming that file and the line to add
 #                         when it has none.
 # --model <model>:        model for the new session (e.g. fable, opus, sonnet,
-#                         a Codex model id)
+#                         a Codex model id). Required with --harness agy: a
+#                         tier name (hydrogen, neon, carbon -- mapped to its
+#                         gemini-4-* slug by FS_AGY_MODEL_SLUGS in
+#                         fork-sandbox-lib.sh) or an agy slug, since agy's
+#                         own default is not a Gemini 4 tier.
 # --claude-args "...":    extra arguments passed verbatim to the claude CLI
 # --permission-mode <m>:  permission mode the new claude session starts in
 #                         (e.g. auto, acceptEdits, plan). Claude harness only;
@@ -118,11 +127,15 @@
 #   purpose            -- the --purpose slug (default: project basename)
 #   session_name       -- tmux/SendMessage session name, "" if none
 #   claude_config_dir  -- --claude-config-dir value, "" if unset
+#   harness            -- claude, codex or agy
 #   session_id         -- the child's Claude session UUID, or null (a codex
-#                         launch, or a caller-supplied --resume/--continue
-#                         inside --claude-args, always records null)
-#   parent_session_id  -- $CLAUDE_CODE_SESSION_ID of the launching session,
-#                         or null if that was unset or empty
+#                         or agy launch, or a caller-supplied --resume/
+#                         --continue inside --claude-args, always records
+#                         null)
+#   parent_session_id  -- $CLAUDE_CODE_SESSION_ID of the launching session
+#                         ($ANTIGRAVITY_CONVERSATION_ID when that is unset:
+#                         an agy launcher), or null if both are unset or
+#                         empty
 #   relation           -- "continuation" or "delegation", see --relation
 # session_id/parent_session_id let a reader walk the tree of sessions this
 # one launched, and which of those launched sessions in turn -- a
@@ -245,9 +258,9 @@ while [[ "${1:-}" == -* ]]; do
         --harness|--agent)
             harness="${2:?--harness requires a value}"
             case "$harness" in
-                claude|codex) ;;
+                claude|codex|agy) ;;
                 *)
-                    echo "Error: --harness must be claude or codex, got '$harness'" >&2
+                    echo "Error: --harness must be claude, codex or agy, got '$harness'" >&2
                     exit 1
                     ;;
             esac
@@ -342,6 +355,12 @@ if $ack && $sandboxed; then
     exit 1
 fi
 
+if [[ "$harness" == "agy" && "$sandboxed" == true ]]; then
+    echo "Error: --sandboxed runs claude-sandboxed and cannot host agy; use" >&2
+    echo "fork-sandbox.sh for a sandboxed agy run, or omit --sandboxed for an" >&2
+    echo "interactive agy pane." >&2
+    exit 1
+fi
 if ! $sandboxed && [[ -n "$sandbox_args" || -n "$branch" ]]; then
     echo "Error: --sandbox-args and --branch require --sandboxed" >&2
     exit 1
@@ -393,8 +412,12 @@ if [[ "$harness" == "claude" && -n "$codex_extra_args" ]]; then
     echo "Error: --codex-args requires --harness codex" >&2
     exit 1
 fi
-if [[ "$harness" == "codex" && -n "$claude_extra_args" ]]; then
+if [[ "$harness" != "claude" && -n "$claude_extra_args" ]]; then
     echo "Error: --claude-args requires --harness claude" >&2
+    exit 1
+fi
+if [[ "$harness" == "agy" && -n "$codex_extra_args" ]]; then
+    echo "Error: --codex-args requires --harness codex" >&2
     exit 1
 fi
 
@@ -402,6 +425,15 @@ if [[ "$harness" == "codex" && "$sandboxed" == true ]]; then
     echo "Error: --sandboxed already provides Claude's sandbox; use fork-sandbox.sh" >&2
     echo "for an unattended Codex fork, or omit --sandboxed for an interactive Codex pane." >&2
     exit 1
+fi
+# agy's own default model is not a Gemini 4 tier, so the tier is always named.
+if [[ "$harness" == "agy" ]]; then
+    if [[ -z "$model" ]]; then
+        echo "Error: --harness agy requires --model: hydrogen, neon, carbon or an" >&2
+        echo "agy model slug." >&2
+        exit 1
+    fi
+    model="$(fs_agy_model_slug "$model")"
 fi
 
 if [[ -n "$permission_mode" && "$harness" != "claude" ]]; then
@@ -625,6 +657,11 @@ if [[ "$harness" == "codex" ]]; then
     [[ -n "$model" ]] && prog_argv+=(--model "$model")
     prog_argv+=("${codex_extra_argv[@]}")
 fi
+if [[ "$harness" == "agy" ]]; then
+    # -i runs the initial prompt and stays interactive; the prompt itself is
+    # appended below. The pane's cwd is already the project.
+    prog_argv=(agy --model "$model" -i)
+fi
 
 printf -v prog '%q ' "${prog_argv[@]}"
 prog="${prog% }"
@@ -680,7 +717,25 @@ fi
 # Re-checked because prompt_file is a path this script has just built.
 fs_reject_unsafe_chars "$prompt_file"
 
-if [[ "$harness" == "codex" ]]; then
+if [[ "$harness" == "agy" ]]; then
+    # agy takes its initial prompt as the argument of -i. It is read from
+    # the prompt file by a small bash in the pane at launch, so the text is
+    # never part of the tmux command or any shell's quoting -- only one
+    # argv string, which the kernel caps at MAX_ARG_STRLEN (128 KiB, NUL
+    # included). Refused here, before a pane opens, when it would not fit.
+    # stdin stays attached to the pane, so the session remains interactive.
+    if (( $(wc -c < "$prompt_file") >= 131072 )); then
+        echo "Error: the handoff is too large for agy's -i argument (128 KiB" >&2
+        echo "at most, with the header fork-task adds); shorten it." >&2
+        rm -f -- "$prompt_file"
+        [[ -z "$ack_token" ]] || rm -f -- "$ack_dir/$ack_token"
+        exit 1
+    fi
+    # shellcheck disable=SC2016  # expanded by the inner bash
+    prog_argv=(bash -c 'p="$(cat -- "$0")" && exec "$@" "$p"' "$prompt_file" "${prog_argv[@]}")
+    printf -v prog '%q ' "${prog_argv[@]}"
+    inner_cmd="${prog% }"
+elif [[ "$harness" == "codex" ]]; then
     # Codex takes its initial prompt as an argument. Keep stdin attached to the
     # pane so the TUI remains interactive after consuming that prompt.
     prompt_text="$(< "$prompt_file")"
@@ -723,10 +778,11 @@ if ! $sandboxed && [[ -n "${new_pane:-}" ]]; then
         --arg purpose "$purpose" \
         --arg session_name "$session_name" \
         --arg claude_config_dir "$claude_config_dir" \
+        --arg harness "$harness" \
         --arg session_id "$child_session_id" \
-        --arg parent_session_id "${CLAUDE_CODE_SESSION_ID:-}" \
+        --arg parent_session_id "${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}" \
         --arg relation "$relation" \
-        '{ts: $ts, pane: $pane, project: $project, handoff: $handoff, purpose: $purpose, session_name: $session_name, claude_config_dir: $claude_config_dir, session_id: (if $session_id == "" then null else $session_id end), parent_session_id: (if $parent_session_id == "" then null else $parent_session_id end), relation: $relation}' \
+        '{ts: $ts, pane: $pane, project: $project, handoff: $handoff, purpose: $purpose, session_name: $session_name, claude_config_dir: $claude_config_dir, harness: $harness, session_id: (if $session_id == "" then null else $session_id end), parent_session_id: (if $parent_session_id == "" then null else $parent_session_id end), relation: $relation}' \
         >> "$registry"
     echo "Session name: $session_name (use SendMessage to reach it)"
     echo "Pane: $new_pane"
