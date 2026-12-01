@@ -2048,19 +2048,22 @@ contains "the reviewer's arguments sit on the reviewer agent" \
     "$(grep -A3 '^  reviewer:' <<< "$spec_yaml")" "claude-args: --effort high"
 contains "the maintainer's arguments sit on the maintainer agent" \
     "$(grep -A3 '^  maintainer:' <<< "$spec_yaml")" "codex-args: -c model_reasoning_effort=high"
-# agy seats: agy-args is an allowlist of exactly `--effort <level>`.
+# agy seats: agy-args is an allowlist of exactly `--effort <level>`, and an
+# agy seat may be sealed (its key proxy rides the bridge); claude and codex
+# still may not.
 python3 "$repo_dir/scripts/fork-sandbox-pipeline-spec.py" cneon-rcarbon-mhydrogen | \
     parses "an agy spec's review and maintain seats carry agy-args" \
         "agent	reviewer	agy_args	--effort high" \
         "agent	maintainer	agy_args	--effort high" \
         $'agent\tcoder\tagy_args\t\n' \
         $'step\t2\tfix_args\t\n'
-parses "an agy seat with agy-args parses" \
-    "agent	coder	agy_args	--effort max" <<'EOF'
+parses "a sealed agy seat with agy-args parses" \
+    "agent	coder	network	sealed" "agent	coder	agy_args	--effort max" <<'EOF'
 agents:
   coder:
     harness: agy
     model: neon
+    network: sealed
     agy-args: --effort max
 pipeline:
   - action: code
@@ -2093,6 +2096,16 @@ agents:
   coder:
     harness: codex
     agy-args: --effort high
+pipeline:
+  - action: code
+    agent: coder
+EOF
+parse_refuses "a sealed codex seat is still refused" \
+    "agents.coder: network 'sealed' requires harness 'pi' (or 'pi-local') or 'agy'" <<'EOF'
+agents:
+  coder:
+    harness: codex
+    network: sealed
 pipeline:
   - action: code
     agent: coder

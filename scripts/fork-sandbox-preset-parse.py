@@ -255,8 +255,8 @@ def main():
             elif prop == "network":
                 # An axis independent of harness in the pinned case (see
                 # docs/presets.md), but 'sealed' still requires harness 'pi'
-                # (or 'pi-local') -- checked once every agent's harness is
-                # known, below.
+                # (or 'pi-local') or 'agy' -- checked once every agent's
+                # harness is known, below.
                 value = scalar(value, path)
                 if value not in ("pinned", "sealed"):
                     fail(f"{path}: takes 'pinned' or 'sealed', not "
@@ -517,11 +517,14 @@ def main():
             fail(f"agents.{name}: harness 'pi-local' is already sealed; "
                  f"its 'network' key can only be 'sealed' or omitted, not "
                  f"'{agent['network']}'")
+        # agy seals too: its sandbox reaches the per-run Gemini key proxy
+        # through a bridge, which a sealed sandbox still carries (see
+        # docs/agy.md). claude and codex have no such path.
         if agent["network"] == "sealed" and agent["harness"] not in (
-                "pi", "pi-local"):
+                "pi", "pi-local", "agy"):
             fail(f"agents.{name}: network 'sealed' requires harness 'pi' "
-                 f"(or 'pi-local'); '{agent['harness']}' has no "
-                 f"self-hosted-endpoint path")
+                 f"(or 'pi-local') or 'agy'; '{agent['harness']}' has no "
+                 f"self-hosted-endpoint or key-proxy path")
         if name not in seated:
             warns.append(f"agent '{name}' is defined but sits no seat")
 

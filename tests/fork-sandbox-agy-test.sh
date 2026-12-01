@@ -32,7 +32,7 @@
 #   - effort: review and maintain seats a --pipeline spec compiles run agy at
 #     --effort high, code seats at agy's default; --effort reaches an agy
 #     code leg and is validated before the clone; a preset's agy-args takes
-#     only `--effort <level>`;
+#     only `--effort <level>`; a preset agy seat may be network: sealed;
 #   - --k8s, --refresh-at and --session-state are refused for agy.
 
 set -uo pipefail
@@ -537,6 +537,24 @@ EOF
 run_agy success "$cfg" --preset agy-cross
 check "agy-args on a claude seat is refused" 1 "$run_rc"
 contains "...saying claude never starts agy" "agy-args passes flags to agy" "$run_out"
+
+printf '== a preset agy seat may be sealed ==\n'
+cat > "$presets/agy-sealed.yaml" <<'EOF'
+agents:
+  coder:
+    harness: agy
+    model: neon
+    network: sealed
+pipeline:
+  - action: code
+    agent: coder
+EOF
+AGY_TEST_BACKEND=fake-old run_agy success "$cfg" --preset agy-sealed
+check "a sealed preset agy seat runs" 0 "$run_rc"
+contains "...sealed" "--seal-egress" "$(cat "$argv_log")"
+contains "...through the bridge" "--bridge $run_rd/agy-proxy/proxy.sock=" "$(cat "$argv_log")"
+check "...and reaches upstream with the real key" "$REAL_KEY" \
+    "$(tail -1 "$upstream_log" | jq -r '.headers["x-goog-api-key"]')"
 
 printf '== credentials are refused before the clone ==\n'
 empty_cfg="$scratch/empty-cfg"; mkdir -p "$empty_cfg"

@@ -70,7 +70,9 @@ reaches the internet and the LAN, as for every harness (see
 
 **`--network sealed` works for agy**, and is its strongest posture: the
 sandbox has no network at all, and the bridge to the proxy is its only way
-out. Pinned stays the default, as for every harness.
+out. Pinned stays the default, as for every harness. A preset or pipeline
+agent on agy may say `network: sealed` the same way, and gets the same
+bridge; for claude and codex seats that key is still refused.
 
 ## Models
 
