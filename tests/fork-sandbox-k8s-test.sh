@@ -19077,7 +19077,7 @@ check "--k8s --effort renders a CLAUDE_EFFORT env" 1 \
 check "--k8s --effort renders byte-for-byte the same as a direct run --dry-run" \
     "$(cat "$effort_direct_out")" "$(cat "$effort_dispatch_out")"
 refuses "fork-sandbox.sh --effort on a pi run is refused" \
-    "sets the claude CLI's effort, which a pi run" \
+    "sets the claude CLI's or agy's effort, which a pi" \
     env FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
     --harness pi --branch fs-k8s-flag-test-effort-bad --model moonshotai/kimi-k3 --effort high \
     "$k8s_flag_proj" "$k8s_flag_handoff"
