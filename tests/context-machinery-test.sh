@@ -136,6 +136,20 @@ else
     no "context-usage.sh prints <pct>% of <window> (<model>)" "rc=$rc7 out=$out7"
 fi
 
+echo "== context-usage.sh falls back to ANTIGRAVITY_CONVERSATION_ID =="
+out7a="$(env -u CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID=sid-7 CONTEXT_NUDGE_DIR="$dir7" "$usage" 2>&1)"; rc7a=$?
+if (( rc7a == 0 )) && [[ "$out7a" == "33.3% of 200000 (claude-sonnet-5)" ]]; then
+    ok "context-usage.sh finds an agy session's stash"
+else
+    no "context-usage.sh finds an agy session's stash" "rc=$rc7a out=$out7a"
+fi
+out7b="$(CLAUDE_CODE_SESSION_ID=sid-7 ANTIGRAVITY_CONVERSATION_ID=sid-none CONTEXT_NUDGE_DIR="$dir7" "$usage" 2>&1)"; rc7b=$?
+if (( rc7b == 0 )) && [[ "$out7b" == "33.3% of 200000 (claude-sonnet-5)" ]]; then
+    ok "context-usage.sh prefers CLAUDE_CODE_SESSION_ID when both are set"
+else
+    no "context-usage.sh prefers CLAUDE_CODE_SESSION_ID when both are set" "rc=$rc7b out=$out7b"
+fi
+
 echo "== context-usage.sh with no reading exits 1 with a note =="
 dir8="$(new_dir)"
 out8="$(CONTEXT_NUDGE_DIR="$dir8" "$usage" sid-does-not-exist 2>&1)"; rc8=$?

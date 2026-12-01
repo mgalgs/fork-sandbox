@@ -7,7 +7,9 @@
 # percentage by Claude Code and stashes them per session under
 # /tmp/claude-<uid>/context-nudge/ctx-<session-id>.json (context-nudge.py
 # reads the same file). This prints that reading for the CURRENT session --
-# the Bash tool exports CLAUDE_CODE_SESSION_ID -- so a session can check
+# the Bash tool exports CLAUDE_CODE_SESSION_ID; an agy session's commands
+# get ANTIGRAVITY_CONVERSATION_ID instead, used when Claude's is unset, and
+# agy's statusLine JSON has the same fields -- so a session can check
 # itself before deciding whether to hand off (/freshly-forked), instead of
 # guessing from its transcript's size. Pass a session id to read another's.
 #
@@ -20,9 +22,9 @@
 # on where to look.
 set -euo pipefail
 
-sid="${1:-${CLAUDE_CODE_SESSION_ID:-}}"
+sid="${1:-${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}}"
 if [[ -z "$sid" ]]; then
-    echo "context-usage: no session id (CLAUDE_CODE_SESSION_ID is unset; pass one)" >&2
+    echo "context-usage: no session id (CLAUDE_CODE_SESSION_ID and ANTIGRAVITY_CONVERSATION_ID are unset; pass one)" >&2
     exit 1
 fi
 dir="${CONTEXT_NUDGE_DIR:-/tmp/claude-$(id -u)/context-nudge}"

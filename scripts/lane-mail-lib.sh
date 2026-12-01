@@ -91,6 +91,16 @@ lane_mail_peer_dest() {
 
 # --- Session registrations and their liveness ------------------------------
 #
+# The session id names a registration. Claude Code exports it to the
+# commands it runs as CLAUDE_CODE_SESSION_ID; Antigravity's `agy` CLI
+# exports ANTIGRAVITY_CONVERSATION_ID instead. Claude's wins when both are
+# set.
+
+# Prints the calling session's id (empty when neither variable is set).
+lane_mail_session_id() {
+    printf '%s' "${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"
+}
+#
 # A registration (`lane-mail.sh register`, one file per Claude Code session
 # in the per-user registry directory) holds the lane name on its first line;
 # every reader takes that line and nothing else, so a file written before

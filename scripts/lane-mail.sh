@@ -187,12 +187,13 @@
 # unread-mail hook see the message in that host's own store. `inbox` and
 # `seen` are always this host's; nothing reads a remote inbox.
 #
-# `register` maps the calling Claude Code session to its lane mailbox in
-# /tmp/claude-$UID/lane-mail-lanes/<session-id>; the unread-mail hooks
+# `register` maps the calling Claude Code or agy session to its lane mailbox
+# in /tmp/claude-$UID/lane-mail-lanes/<session-id> (session id: see
+# lane_mail_session_id in lane-mail-lib.sh); the unread-mail hooks
 # (lane-mail-hook.sh) read that mapping to surface inbox state between
 # turns. Sessions that never register are invisible to the hooks. The file
-# also records the session's Claude Code process (the nearest ancestor that
-# is the CLI: its pid and start time, plus $TMUX_PANE when set), which is
+# also records the session's Claude Code or agy process (the nearest
+# ancestor that is the CLI: its pid and start time, plus $TMUX_PANE when set), which is
 # what `live` means; the hook refreshes its last-seen time every turn and
 # re-records the process when it changed. Format and rules: "Session
 # registrations" in lane-mail-lib.sh. `registration` prints the lane alone.
@@ -651,7 +652,11 @@ case "$cmd" in
             echo "lane-mail: --dir must be an absolute path (got '$dir')" >&2
             exit 2
         fi
-        sid="${CLAUDE_CODE_SESSION_ID:?lane-mail: CLAUDE_CODE_SESSION_ID is not set; run from inside a Claude Code session}"
+        sid="$(lane_mail_session_id)"
+        if [[ -z "$sid" ]]; then
+            echo "lane-mail: neither CLAUDE_CODE_SESSION_ID nor ANTIGRAVITY_CONVERSATION_ID is set; run from inside a Claude Code or agy session" >&2
+            exit 1
+        fi
         # Validate the description before registering, so a refusal changes nothing.
         if (( have_about )) && [[ "$about" == - ]]; then
             read_description_stdin || exit 2
@@ -679,7 +684,7 @@ case "$cmd" in
         lanes_json_get "$2"
         ;;
     registration)
-        sid="${CLAUDE_CODE_SESSION_ID:-}"
+        sid="$(lane_mail_session_id)"
         if [[ -n "$sid" && -f "$LANES_DIR/$sid" ]] && lane_mail_reg_read "$LANES_DIR/$sid"; then
             # shellcheck disable=SC2154  # set by lane_mail_reg_read (lane-mail-lib.sh)
             printf '%s\n' "$lm_reg_lane"
@@ -693,7 +698,7 @@ case "$cmd" in
         # while registered, its Stop hook demands inbox-zero and would
         # have it mark seen -- i.e. steal -- mail meant for the next
         # session. Deregistering silences the hooks; the mail waits.
-        sid="${CLAUDE_CODE_SESSION_ID:-}"
+        sid="$(lane_mail_session_id)"
         if [[ -n "$sid" && -f "$LANES_DIR/$sid" ]]; then
             lane_mail_reg_read "$LANES_DIR/$sid" || true
             # shellcheck disable=SC2154  # set by lane_mail_reg_read (lane-mail-lib.sh)

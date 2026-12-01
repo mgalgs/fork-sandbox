@@ -92,6 +92,42 @@ else
     ok "a lane name with a leading @ is refused"
 fi
 
+printf '== agy session id ==\n'
+
+# agy exports ANTIGRAVITY_CONVERSATION_ID, not CLAUDE_CODE_SESSION_ID.
+agy_sid="$sid-agy"
+dir_sids+=("$agy_sid")
+agy() { env -u CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID="$agy_sid" "$lane_mail" "$@"; }
+out="$(agy register agylane 2>&1)"; rc=$?
+if (( rc == 0 )) && [[ "$(head -n1 "/tmp/claude-$(id -u)/lane-mail-lanes/$agy_sid" 2>/dev/null)" == agylane ]]; then
+    ok "register uses ANTIGRAVITY_CONVERSATION_ID when CLAUDE_CODE_SESSION_ID is unset"
+else
+    no "register uses ANTIGRAVITY_CONVERSATION_ID when CLAUDE_CODE_SESSION_ID is unset" "rc=$rc: $out"
+fi
+if [[ "$(agy registration 2>&1)" == agylane ]]; then
+    ok "registration uses ANTIGRAVITY_CONVERSATION_ID"
+else
+    no "registration uses ANTIGRAVITY_CONVERSATION_ID"
+fi
+reg="$(CLAUDE_CODE_SESSION_ID="$sid" ANTIGRAVITY_CONVERSATION_ID="$agy_sid" "$lane_mail" registration 2>&1)"
+if [[ "$reg" == testlane ]]; then
+    ok "with both ids set, the Claude Code one wins"
+else
+    no "with both ids set, the Claude Code one wins" "$reg"
+fi
+out="$(agy unregister 2>&1)"; rc=$?
+if (( rc == 0 )) && [[ "$out" == *"unregistered from @agylane" && ! -e "/tmp/claude-$(id -u)/lane-mail-lanes/$agy_sid" ]]; then
+    ok "unregister uses ANTIGRAVITY_CONVERSATION_ID"
+else
+    no "unregister uses ANTIGRAVITY_CONVERSATION_ID" "rc=$rc: $out"
+fi
+out="$(env -u CLAUDE_CODE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID "$lane_mail" register nolane 2>&1)"; rc=$?
+if (( rc != 0 )) && [[ "$out" == *ANTIGRAVITY_CONVERSATION_ID* ]]; then
+    ok "register with neither id set is refused"
+else
+    no "register with neither id set is refused" "rc=$rc: $out"
+fi
+
 printf '== lanes ==\n'
 
 # The registration above is still in place, so the lister must show it.
