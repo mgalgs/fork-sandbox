@@ -80,7 +80,7 @@ except ImportError:
 
 HARNESSES = ("claude", "pi", "pi-local", "codex", "agy")
 
-# Which agent property carries a harness's own extra-argument flag. agy has
+# Which agent property carries a harness's own extra-argument flag. agy has no
 # settable key this round: its flags (model, effort, output format,
 # permissions) are fixed by the launcher, so every *-args key is refused on an
 # agy seat, and "agy_args" is a placeholder that is always empty.

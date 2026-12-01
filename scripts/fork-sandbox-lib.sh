@@ -1746,8 +1746,9 @@ fs_agy_check_env_file() {
     fi
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        # No `export ` stripping: claude-sandboxed's --env-file refuses that
+        # prefix, so accepting it here would only move the failure past the clone.
         key="${line%%=*}"
-        key="${key#export }"
         ok=0
         for k in "${FS_AGY_ENV_KEYS[@]}"; do [[ "$key" == "$k" ]] && ok=1; done
         if (( ! ok )); then

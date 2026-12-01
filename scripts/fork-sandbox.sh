@@ -5998,7 +5998,7 @@ agy)
     # Google's Antigravity CLI, the harness Gemini models run best in. A
     # local-only harness this round (--k8s refuses it above). The key is a
     # Gemini API key in agy.env, the pi precedent: visible to the leg, which
-    # is the accepted risk, with egress pinning as the mitigation. NEVER the
+    # is the accepted risk (pinned egress does not contain it; docs/agy.md). NEVER the
     # operator's Google login: agy's own sign-in state (~/.gemini, a keyring,
     # ADC) is not bound or passed, and agy.env may carry only the two keys in
     # FS_AGY_ENV_KEYS. Checked before anything is cloned.
@@ -6045,8 +6045,8 @@ agy)
     #                          0, which is why success is the result's status,
     #                          never the exit code (fs_agy_error).
     # env AGY_CLI_DISABLE_AUTO_UPDATE=true: agy otherwise spawns a background
-    # self-update on every start. Switched off rather than allowlisted (egress
-    # stays pinned to the Gemini API host). Only the literal "true" works; "1"
+    # self-update on every start, which pinned egress does not block. Only
+    # the literal "true" works; "1"
     # and "TRUE" are ignored (observed with agy 1.5.20). Set on the command,
     # not as a wrapper flag: claude-sandboxed has no --setenv, and agy.env is
     # the operator's file, limited to FS_AGY_ENV_KEYS.

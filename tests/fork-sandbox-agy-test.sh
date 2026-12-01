@@ -331,6 +331,16 @@ check "agy.env carrying ADC is refused" 1 "$run_rc"
 contains "the refusal names the key and the file" "$adc_cfg/agy.env sets 'GOOGLE_APPLICATION_CREDENTIALS'" "$run_out"
 check "no run directory for an ADC agy.env" "$before" "$after"
 
+export_cfg="$scratch/export-cfg"; mkdir -p "$export_cfg"
+install -m 600 /dev/null "$export_cfg/agy.env"
+printf 'export GEMINI_API_KEY=k\n' > "$export_cfg/agy.env"
+before="$(forks_count)"
+run_agy success "$export_cfg" --harness agy --model neon
+after="$(forks_count)"
+check "an 'export ' line is refused before the clone" 1 "$run_rc"
+contains "the refusal names the export line" "sets 'export GEMINI_API_KEY'" "$run_out"
+check "no run directory for an export-style agy.env" "$before" "$after"
+
 base_cfg="$scratch/base-cfg"; mkdir -p "$base_cfg"
 install -m 600 /dev/null "$base_cfg/agy.env"
 printf 'GEMINI_API_KEY=k\nGOOGLE_GEMINI_BASE_URL=http://127.0.0.1:9/proxy\n' > "$base_cfg/agy.env"
