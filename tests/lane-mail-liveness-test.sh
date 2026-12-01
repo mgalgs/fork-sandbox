@@ -263,6 +263,44 @@ release live-z2 "$pid_z2"
 printf 'legacy\n' > "$reg_dir/sess-old"
 check "lanes reads a legacy file (stale: no owner recorded)" stale "$(row legacy | cut -f1)"
 
+printf '== agy sessions own registrations too ==\n'
+
+# An interactive agy runs a command as its direct child, so a process
+# named `agy` is the owner, the same way `claude` is.
+for n in agy agyfoo notagy; do cp "$claude" "$scratch/fake/$n"; done
+claude="$scratch/fake/agy" held live-agy env -u CLAUDE_CODE_SESSION_ID \
+    ANTIGRAVITY_CONVERSATION_ID=conv-agy "$sc" register agylane \
+    || no "fake agy came up" "$(cat "$scratch/live-agy.out")"
+pid_agy=$held_pid
+check "an agy process is recorded as the owner" "$pid_agy" "$(reg_value "$reg_dir/conv-agy" owner_pid)"
+check "a lane registered by a running agy session is live" live "$(row agylane | cut -f1)"
+release live-agy "$pid_agy"
+check "and goes stale when the agy session ends" stale "$(row agylane | cut -f1)"
+
+# is_owner <pid>: the library's verdict on one process.
+is_owner() {
+    # shellcheck disable=SC2016  # expanded by the inner bash
+    bash -c 'source "$1"; lane_mail_is_claude "$2"' _ "$scratch/scripts/lane-mail-lib.sh" "$1"
+}
+for n in agyfoo notagy; do
+    : > "$scratch/$n.hold"
+    HOLD="$scratch/$n.hold" "$scratch/fake/$n" true &
+    p=$!
+    for (( i = 0; i < 200; i++ )); do [[ -e "$scratch/$n.hold.ready" ]] && break; sleep 0.05; done
+    if [[ ! -d "/proc/$p" ]]; then no "fake $n came up"; fi
+    if is_owner "$p"; then no "a process named $n is not an owner"; else ok "a process named $n is not an owner"; fi
+    rm -f "$scratch/$n.hold"; wait "$p" 2>/dev/null
+done
+# argv[0] alone (comm is the real binary's name) counts when exactly agy.
+bash -c 'exec -a agy sleep 30' & p=$!
+for (( i = 0; i < 100; i++ )); do [[ "$(cat "/proc/$p/comm" 2>/dev/null)" == sleep ]] && break; sleep 0.05; done
+if is_owner "$p"; then ok "a process whose argv[0] is agy is an owner"; else no "a process whose argv[0] is agy is an owner"; fi
+kill "$p"; wait "$p" 2>/dev/null
+bash -c 'exec -a /opt/bin/agyfoo sleep 30' & p=$!
+for (( i = 0; i < 100; i++ )); do [[ "$(cat "/proc/$p/comm" 2>/dev/null)" == sleep ]] && break; sleep 0.05; done
+if is_owner "$p"; then no "a process whose argv[0] is agyfoo is not an owner"; else ok "a process whose argv[0] is agyfoo is not an owner"; fi
+kill "$p"; wait "$p" 2>/dev/null
+
 printf '== send and reply warn about stale lanes ==\n'
 
 # theta: registered, its process gone. zeta: registered, alive. omega: a

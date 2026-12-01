@@ -95,19 +95,15 @@ lane_mail_peer_dest() {
 # commands it runs as CLAUDE_CODE_SESSION_ID; Antigravity's `agy` CLI
 # exports ANTIGRAVITY_CONVERSATION_ID instead. Claude's wins when both are
 # set.
-
-# Prints the calling session's id (empty when neither variable is set).
-lane_mail_session_id() {
-    printf '%s' "${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"
-}
 #
-# A registration (`lane-mail.sh register`, one file per Claude Code session
-# in the per-user registry directory) holds the lane name on its first line;
-# every reader takes that line and nothing else, so a file written before
-# liveness existed (the lane name alone) reads the same. After it come
+# A registration (`lane-mail.sh register`, one file per Claude Code or agy
+# session in the per-user registry directory) holds the lane name on its
+# first line; every reader takes that line and nothing else, so a file
+# written before liveness existed (the lane name alone) reads the same. After it come
 # `key=value` lines naming the session's owning process:
 #
-#   owner_pid=    the pid of the Claude Code CLI process that registered
+#   owner_pid=    the pid of the Claude Code (or agy) CLI process that
+#                 registered
 #   owner_start=  that process's start time (field 22 of /proc/<pid>/stat),
 #                 so a pid reused by another process does not read as alive
 #   tmux_pane=    $TMUX_PANE at the time, when set; information only (a pane
@@ -117,6 +113,11 @@ lane_mail_session_id() {
 # one with no owner recorded is not live. Its last-seen time is the file's
 # mtime: the registration time, refreshed by the lane-mail hook on every turn
 # of the session (lane-mail-hook.sh). Linux-only: liveness reads /proc.
+
+# Prints the calling session's id (empty when neither variable is set).
+lane_mail_session_id() {
+    printf '%s' "${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"
+}
 
 # Sets lm_stat_ppid and lm_stat_start from /proc/<pid $1>/stat; returns 1
 # when there is no such process. No subprocess: the hook runs every turn.
@@ -131,21 +132,25 @@ lane_mail_proc_stat() {
     [[ -n "$lm_stat_start" ]]
 }
 
-# True when pid $1 is the Claude Code CLI: the pid Claude Code exports to
-# its children as CLAUDE_PID, a process named `claude`, the native binary
-# (.../claude/versions/<version>), or node running the claude-code package.
+# True when pid $1 is a session CLI that can own a registration. Claude
+# Code: the pid it exports to its children as CLAUDE_PID, a process named
+# `claude`, the native binary (.../claude/versions/<version>), or node
+# running the claude-code package. Antigravity: a process whose name or
+# argv[0] basename is exactly `agy` (the interactive CLI runs the commands
+# it is asked to as its direct children). Exact, never a substring match.
 lane_mail_is_claude() {
     local pid="$1" comm="" a0="" a1=""
     [[ -n "${CLAUDE_PID:-}" && "$pid" == "$CLAUDE_PID" ]] && return 0
     { IFS= read -r comm < "/proc/$pid/comm"; } 2>/dev/null || return 1
-    [[ "$comm" == claude ]] && return 0
+    [[ "$comm" == claude || "$comm" == agy ]] && return 0
     { IFS= read -r -d '' a0; IFS= read -r -d '' a1; } 2>/dev/null < "/proc/$pid/cmdline" || true
-    [[ "${a0##*/}" == claude || "$a0" == */claude/versions/* ]] && return 0
+    [[ "${a0##*/}" == claude || "${a0##*/}" == agy || "$a0" == */claude/versions/* ]] && return 0
     [[ "$a1" == *claude-code/cli* ]]
 }
 
 # Sets lm_owner_pid and lm_owner_start to the nearest ancestor of this shell
-# that is the Claude Code CLI; returns 1 when there is none. Pid 1 is a
+# that is a session CLI (lane_mail_is_claude: Claude Code or agy); returns
+# 1 when there is none. Pid 1 is a
 # candidate too (a container or `bwrap --as-pid-1` can run claude as pid 1);
 # the walk ends at its parent, pid 0.
 lane_mail_claude_owner() {
@@ -187,7 +192,7 @@ lane_mail_reg_live() {
 }
 
 # Writes registration file $1 for lane $2, owned by the nearest Claude Code
-# ancestor of this shell (no owner lines when there is none), atomically: a
+# or agy ancestor of this shell (no owner lines when there is none), atomically: a
 # reader never sees a half-written file. With $3 = existing, only a file
 # that is still there is replaced (the hook must not resurrect a
 # registration removed under it).
