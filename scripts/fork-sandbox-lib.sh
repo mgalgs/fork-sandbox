@@ -1718,12 +1718,24 @@ FS_AGY_PRICES_JSON='{
 # shellcheck disable=SC2034  # read by tests and docs, and the cluster round
 FS_AGY_EGRESS_HOSTS=(generativelanguage.googleapis.com)
 
-# The env keys an agy.env may carry. GEMINI_API_KEY is the secret;
-# GOOGLE_GEMINI_BASE_URL points agy at another endpoint (a per-run proxy, in
-# the cluster round). Anything else -- GOOGLE_APPLICATION_CREDENTIALS above
-# all -- is refused: an agy sandbox gets the API key and nothing that could be
-# the operator's own Google login.
+# The env keys an agy.env may carry. GEMINI_API_KEY is the secret, and it
+# never enters a sandbox: the per-run key proxy (fork-sandbox-agy-proxy.py)
+# reads it from agy.env on the host. GOOGLE_GEMINI_BASE_URL, when set, is the
+# PROXY's upstream, and must be https. Anything else --
+# GOOGLE_APPLICATION_CREDENTIALS above all -- is refused: nothing that could
+# be the operator's own Google login goes near an agy run.
 FS_AGY_ENV_KEYS=(GEMINI_API_KEY GOOGLE_GEMINI_BASE_URL)
+
+# What an agy sandbox gets instead of the key. A fixed, NON-SECRET
+# placeholder, like claude's placeholder refresh token: it only has to be
+# present, because agy will not start without some key, and the proxy
+# throws it away and adds the real one. Leaking it costs nothing.
+# shellcheck disable=SC2034  # read by fork-sandbox.sh
+FS_AGY_PLACEHOLDER_KEY=fork-sandbox-agy-placeholder-not-a-key
+# The in-sandbox loopback port the proxy's socket is bridged to. Fixed: an
+# agy sandbox carries no other bridge, and the port is the sandbox's own.
+# shellcheck disable=SC2034  # read by fork-sandbox.sh
+FS_AGY_BRIDGE_PORT=48117
 
 # fs_agy_model_slug <alias-or-slug>: the agy slug for a model value.
 fs_agy_model_slug() {
@@ -1758,6 +1770,13 @@ fs_agy_check_env_file() {
             return 1
         fi
         [[ "$key" == GEMINI_API_KEY && "${line#*=}" =~ [^[:space:]\'\"] ]] && has_key=1
+        if [[ "$key" == GOOGLE_GEMINI_BASE_URL && -n "${line#*=}" \
+            && "${line#*=}" != https://?* ]]; then
+            echo "Error: $f sets GOOGLE_GEMINI_BASE_URL to something other than an" >&2
+            echo "https:// URL. It is the upstream of the per-run key proxy, which" >&2
+            echo "sends the real key there, so it must be https." >&2
+            return 1
+        fi
     done < "$f"
     if (( ! has_key )); then
         echo "Error: $f has no GEMINI_API_KEY. Put GEMINI_API_KEY=<key> in it." >&2
@@ -1780,9 +1799,18 @@ fs_agy_result() {
 # (crash, kill, a soft-denied notice only) is a failure too. One line,
 # control characters stripped, cut to 300 characters, like fs_harness_error's
 # others.
+#
+# When the per-run key proxy died (FS_AGY_PROXY_DEAD_MARKER, set by the
+# runner, names a file the leg guard creates), that is the cause, and it is
+# what the error says rather than whatever agy managed to report.
 fs_agy_error() {
     local res
     res="$(fs_agy_result "$1")"
+    if [[ -n "${FS_AGY_PROXY_DEAD_MARKER:-}" && -e "$FS_AGY_PROXY_DEAD_MARKER" ]] \
+        && ! printf '%s' "$res" | jq -e '.status == "SUCCESS"' >/dev/null 2>&1; then
+        printf '%s' "the per-run Gemini key proxy stopped answering, so agy could not reach the API (see agy-proxy.log in the run dir)"
+        return 0
+    fi
     if [[ -z "$res" ]]; then
         printf '%s' "agy ended without a result event (its exit code is not evidence of success)"
         return 0

@@ -102,9 +102,12 @@
 #                        the ordinary internet. sealed drops all network
 #                        access for the implement leg and requires a
 #                        self-hosted endpoint, which today only --harness pi
-#                        can talk to -- claude and codex are refused with
-#                        sealed. Chosen independently of --harness: it is a
-#                        separate flag, not derived from the harness name.
+#                        can talk to -- or, for --harness agy, the per-run
+#                        Gemini key proxy, bridged in as the sandbox's only
+#                        way out (docs/agy.md). claude and codex are refused
+#                        with sealed. Chosen independently of --harness: it
+#                        is a separate flag, not derived from the harness
+#                        name.
 # --dry-run:             resolve and print the harness and model, then exit
 #                        without creating a clone, run directory or session.
 # --claude-args "...":   extra arguments passed verbatim to the claude CLI
@@ -3749,12 +3752,9 @@ if [[ "$harness" == "claude" && "$network" == "sealed" ]]; then
     echo "self-hosted endpoint only." >&2
     exit 1
 fi
-if [[ "$harness" == "agy" && "$network" == "sealed" ]]; then
-    echo "Error: --network sealed is not supported with --harness agy: it" >&2
-    echo "talks to the Gemini API, and no self-hosted-endpoint path exists for" >&2
-    echo "it." >&2
-    exit 1
-fi
+# agy is the exception among the vendor harnesses: with --network sealed its
+# sandbox reaches the per-run key proxy through a bridge and nothing else,
+# the strongest posture it has (see the agy arm of fs_resolve_harness).
 if [[ "$harness" == "codex" && "$network" == "sealed" ]]; then
     echo "Error: --network sealed is not supported with --harness codex," >&2
     echo "for the same reason as claude: no self-hosted-endpoint path" >&2
@@ -3770,7 +3770,7 @@ fi
 # without this check it was accepted silently (see §2 in the review that
 # found it).
 if [[ "$review_harness_given" == true && "${review_network:-}" == "sealed" \
-    && "$review_harness" != "pi" ]]; then
+    && "$review_harness" != "pi" && "$review_harness" != "agy" ]]; then
     echo "Error: network 'sealed' is not supported on the review seat with" >&2
     echo "--review-harness $review_harness. Sealed means a self-hosted" >&2
     echo "endpoint, and no such path exists for $review_harness yet --" >&2
@@ -3778,14 +3778,14 @@ if [[ "$review_harness_given" == true && "${review_network:-}" == "sealed" \
     exit 1
 fi
 if [[ -n "$fix_harness" && "${fix_network:-}" == "sealed" \
-    && "$fix_harness" != "pi" ]]; then
+    && "$fix_harness" != "pi" && "$fix_harness" != "agy" ]]; then
     echo "Error: network 'sealed' is not supported on the review fix seat" >&2
     echo "with harness $fix_harness. Sealed means a self-hosted endpoint," >&2
     echo "and no such path exists for $fix_harness yet -- only pi has one." >&2
     exit 1
 fi
 if [[ -n "$mntfix_harness" && "${mntfix_network:-}" == "sealed" \
-    && "$mntfix_harness" != "pi" ]]; then
+    && "$mntfix_harness" != "pi" && "$mntfix_harness" != "agy" ]]; then
     echo "Error: network 'sealed' is not supported on the maintain fix seat" >&2
     echo "with harness $mntfix_harness. Sealed means a self-hosted endpoint," >&2
     echo "and no such path exists for $mntfix_harness yet -- only pi has" >&2
@@ -3794,7 +3794,7 @@ if [[ -n "$mntfix_harness" && "${mntfix_network:-}" == "sealed" \
 fi
 if [[ "$maintainer_harness_given" == true \
     && "${maintainer_network:-}" == "sealed" \
-    && "$maintainer_harness" != "pi" ]]; then
+    && "$maintainer_harness" != "pi" && "$maintainer_harness" != "agy" ]]; then
     echo "Error: network 'sealed' is not supported on the maintainer seat" >&2
     echo "with --maintainer-harness $maintainer_harness. Sealed means a" >&2
     echo "self-hosted endpoint, and no such path exists for" >&2
@@ -5997,13 +5997,53 @@ codex)
 agy)
     # Google's Antigravity CLI, the harness Gemini models run best in. A
     # local-only harness this round (--k8s refuses it above). The key is a
-    # Gemini API key in agy.env, the pi precedent: visible to the leg, which
-    # is the accepted risk (pinned egress does not contain it; docs/agy.md). NEVER the
-    # operator's Google login: agy's own sign-in state (~/.gemini, a keyring,
-    # ADC) is not bound or passed, and agy.env may carry only the two keys in
-    # FS_AGY_ENV_KEYS. Checked before anything is cloned.
-    harness_env_file="$config_dir/agy.env"
-    fs_agy_check_env_file "$harness_env_file" || exit 1
+    # Gemini API key in agy.env, and it NEVER enters the sandbox: one proxy
+    # per run (fork-sandbox-agy-proxy.py, started by the runner) reads it on
+    # the host and adds it to every request, and the sandbox gets a fixed
+    # placeholder key and a base URL on the bridged loopback port (see
+    # fs_build_sandbox_cmd and docs/agy.md). NEVER the operator's Google
+    # login either: agy's own sign-in state (~/.gemini, a keyring, ADC) is
+    # not bound or passed, and agy.env may carry only the two keys in
+    # FS_AGY_ENV_KEYS. All of it checked before anything is cloned.
+    agy_env_src="$config_dir/agy.env"
+    fs_agy_check_env_file "$agy_env_src" || exit 1
+    # The proxy reads agy.env itself and holds it to claude-sandboxed's old
+    # --env-file rules; say so here, before the clone, rather than in a log.
+    if [[ -L "$agy_env_src" ]] \
+        || [[ "$("$FS_STAT" -c '%u' -- "$agy_env_src")" != "$(id -u)" ]] \
+        || (( 8#$("$FS_STAT" -c '%a' -- "$agy_env_src") & 0077 )); then
+        echo "Error: $agy_env_src must be a regular file owned by you, mode 0600" >&2
+        echo "or stricter: it holds the Gemini API key. Run: chmod 600 '$agy_env_src'" >&2
+        exit 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "Error: an agy run needs python3 on this host: the per-run proxy that" >&2
+        echo "keeps the Gemini key out of the sandbox is a Python script." >&2
+        exit 1
+    fi
+    # The sandbox reaches the proxy through a --bridge. Sealed, that is part
+    # of every backend's contract; pinned, only a backend declaring
+    # pinned_bridge=1 carries one. Without it the key would have to go in,
+    # which no agy leg is allowed, so refuse by name.
+    if [[ "$rh_network" == sealed ]]; then
+        harness_flags+=(--seal-egress)
+    elif [[ "$FS_BACKEND_PINNED_BRIDGE" != 1 ]]; then
+        echo "Error: --harness agy needs a sandbox backend that carries --bridge in" >&2
+        echo "pinned mode, and $FS_BACKEND_BIN does not declare pinned_bridge=1." >&2
+        echo "An agy leg reaches its key proxy only through a bridge; the key" >&2
+        echo "itself never enters the sandbox. Use --network sealed, or the bwrap" >&2
+        echo "or container backend." >&2
+        exit 1
+    fi
+    if [[ "$FS_BACKEND_TOOLCHAIN" == host ]] && ! command -v socat >/dev/null 2>&1; then
+        echo "Error: an agy run needs socat: the sandbox reaches its key proxy" >&2
+        echo "through a bridge, which is built from it." >&2
+        exit 1
+    fi
+    agy_seat_present=true
+    # Set by fs_build_sandbox_cmd once the run dir exists: the generated env
+    # file holding the placeholder key and the bridged base URL.
+    harness_env_file=""
     if [[ -z "$rh_model" ]]; then
         echo "Error: an agy run needs --model (hydrogen, neon, carbon, or a slug" >&2
         echo "from \`agy models\`). Without one agy would pick its own default" >&2
@@ -6048,8 +6088,8 @@ agy)
     # self-update on every start, which pinned egress does not block. Only
     # the literal "true" works; "1"
     # and "TRUE" are ignored (observed with agy 1.5.20). Set on the command,
-    # not as a wrapper flag: claude-sandboxed has no --setenv, and agy.env is
-    # the operator's file, limited to FS_AGY_ENV_KEYS.
+    # not as a wrapper flag: claude-sandboxed has no --setenv, and the env
+    # file holds exactly the placeholder key and the base URL.
     # No -p: it takes its prompt as an ARGUMENT, and the prompt is a handoff
     # of any size. With a non-tty stdin agy runs in print mode and reads the
     # prompt from stdin, like every other harness here.
@@ -6062,7 +6102,7 @@ agy)
     harness_exec=1
     # agy's NDJSON is not claude's stream-json; the log keeps it raw.
     run_formatter=""
-    fs_reject_unsafe_chars "$harness_env_file" "$agy_real"
+    fs_reject_unsafe_chars "$agy_env_src" "$agy_real"
     ;;
     esac
 
@@ -6204,6 +6244,11 @@ fi
 # The generated runner deletes all of them when it ends (run_cleanup) --
 # see the codex arm of fs_resolve_harness for why the list and not one.
 codex_auth_dirs=()
+# Whether any seat this run resolves is agy, and where its key lives. The
+# runner starts one key proxy for the whole run when it is (and none when it
+# is not); see the agy arm of fs_resolve_harness.
+agy_seat_present=false
+agy_env_src=""
 if [[ "$impl_seat_is_phantom" == true ]]; then
     # No leg runs on the implement role for this shape (see
     # impl_seat_is_phantom above) -- initialize its resolved state the same
@@ -6640,6 +6685,25 @@ fi
 # whole stay out of its reach.
 run_dir="$(mktemp -d /var/tmp/claude-scratch/forks/claude-fork-sandbox.XXXXXX)"
 fs_reject_unsafe_chars "$run_dir"
+
+# An agy run's key proxy, laid out now that the run dir exists (the runner
+# starts it). The socket gets a mode-0700 directory of its own, because a
+# bridge binds the socket's whole directory into the sandbox (read-only): it
+# must hold nothing but the socket. The sandbox's env file is generated
+# here and holds exactly the non-secret placeholder key and the bridged base
+# URL -- the operator's agy.env is never bound or handed to a sandbox.
+agy_proxy_dir=""
+agy_proxy_sock=""
+agy_sandbox_env=""
+if [[ "$agy_seat_present" == true ]]; then
+    agy_proxy_dir="$run_dir/agy-proxy"
+    agy_proxy_sock="$agy_proxy_dir/proxy.sock"
+    agy_sandbox_env="$run_dir/agy-sandbox.env"
+    mkdir -m 700 "$agy_proxy_dir"
+    install -m 600 /dev/null "$agy_sandbox_env"
+    printf 'GEMINI_API_KEY=%s\nGOOGLE_GEMINI_BASE_URL=http://127.0.0.1:%s\n' \
+        "$FS_AGY_PLACEHOLDER_KEY" "$FS_AGY_BRIDGE_PORT" > "$agy_sandbox_env"
+fi
 
 # runner_script_dir is where run.sh's own preamble points $script_dir at
 # (fs_emit_run_sh_preamble, far below). A local run points it at its own
@@ -8870,11 +8934,28 @@ fs_build_sandbox_cmd() {
                 codex-auth-shim "${harness_cmd[@]}")
             ;;
         esac
+        if [[ "$b_harness" == agy ]]; then
+            # The key proxy's socket, on the loopback port the env file's
+            # base URL names. The env file is this run's generated one:
+            # placeholder key, bridged base URL, nothing else.
+            out+=(--bridge "$agy_proxy_sock=$FS_AGY_BRIDGE_PORT")
+        fi
         out+=(--exec)
-        if [[ -n "$b_harness_env_file" ]]; then
+        if [[ "$b_harness" == agy ]]; then
+            out+=(--env-file "$agy_sandbox_env")
+        elif [[ -n "$b_harness_env_file" ]]; then
             out+=(--env-file "$b_harness_env_file")
         fi
         out+=("$clone_dir" "${harness_cmd[@]}")
+        if [[ "$b_harness" == agy ]]; then
+            # The whole leg runs under the proxy's guard, on the host: if the
+            # proxy stops answering mid-leg, the guard stops the leg and
+            # leaves the marker fs_agy_error turns into a clear
+            # harness_error, rather than agy retrying into a dead socket.
+            out=("$(fs_snapshot_path "$script_dir/fork-sandbox-agy-proxy.py")" guard
+                 --socket "$agy_proxy_sock" --dead-marker "$run_dir/agy-proxy.dead"
+                 -- "${out[@]}")
+        fi
     elif [[ "$b_harness" == "pi-local" ]]; then
         # pi's own flags, in the position claude's go. The session dir is
         # the same trick as the pi harness above: $HOME is ephemeral scratch
@@ -9813,6 +9894,11 @@ fs_emit_run_sh_preamble() {
         printf '%q ' "${codex_auth_dirs[@]}"
     fi
     printf ')\n'
+    # The agy key proxy: PATHS only. The key stays in agy.env, which the
+    # proxy reads itself; nothing secret is ever written into run.sh.
+    printf 'agy_proxy_dir=%q\n' "${agy_proxy_dir:-}"
+    printf 'agy_proxy_sock=%q\n' "${agy_proxy_sock:-}"
+    printf 'agy_env_src=%q\n' "${agy_env_src:-}"
     # The end-of-run uncommitted-work check (below, in fork-sandbox-runner.sh)
     # runs its own one-off backend invocation rather than reusing
     # sandbox_cmd -- it needs no harness binds, only the clone itself -- but
@@ -10517,9 +10603,24 @@ The sandbox carries a live Codex access token so it can reach the model, but
 its refresh token is replaced with a placeholder. It has no GitHub token or
 other service credential and cannot rotate the host's Codex sign-in.
 EOF
+elif [[ "$harness" == "agy" ]]; then
+    if [[ "$network" == "sealed" ]]; then
+        agy_reach="It has no network: the bridge to that proxy is its only way out."
+    else
+        agy_reach="Pinned egress still reaches the internet, but no key leaves with it."
+    fi
+    cat <<EOF
+The sandbox holds only a fixed placeholder Gemini key, which is worth
+nothing. The real key stays on this host, in a per-run proxy that adds it
+to each request the sandbox makes through its bridge and stops when the
+run ends. $agy_reach
+No Google login of any kind is inside.
+EOF
 else
     cat <<EOF
-It carries no API tokens.
+The sandbox carries a short-lived Claude access token so it can reach the
+model; its refresh token is replaced with a placeholder, so it cannot mint
+another. It has no other API key or service credential.
 EOF
 fi
 

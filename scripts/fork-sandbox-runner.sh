@@ -876,6 +876,7 @@ printf '\nHeadless. Nothing here needs a keypress; the session exits on its own.
 run_cleanup() {
     [[ -n "${_cleanup_done:-}" ]] && return 0
     _cleanup_done=1
+    fs_stop_agy_proxy
     if [[ "${#codex_auth_dirs[@]}" -gt 0 ]]; then
         for codex_auth_dir in "${codex_auth_dirs[@]}"; do
             rm -rf "$codex_auth_dir"
@@ -975,7 +976,51 @@ fs_signal_leg_shutdown() {
     [[ -n "${FORK_SANDBOX_LEG_HANDOFF_DIR:-}" ]] || return 0
     touch "$run_dir/.leg-shutdown" 2>/dev/null || true
 }
+# The agy key proxy: one per run, shared by every agy leg, started here
+# before the first leg and stopped by run_cleanup after the last -- on every
+# path that reaches it. A runner killed outright never does, so the proxy
+# also watches this process and exits on its own when it is gone, and it
+# runs in a session of its own, so a signal to this process group (`stop`)
+# cannot take it down while a leg is still finishing. It reads the key from
+# agy.env itself: this script never holds it. Runs with no agy seat have no
+# agy_proxy_dir and start nothing.
+agy_proxy_pid=""
+FS_AGY_PROXY_DEAD_MARKER=""
+fs_stop_agy_proxy() {
+    [[ -n "${agy_proxy_dir:-}" ]] || return 0
+    if [[ -n "$agy_proxy_pid" ]] && kill -0 "$agy_proxy_pid" 2>/dev/null; then
+        kill -TERM "$agy_proxy_pid" 2>/dev/null || true
+        local waited=0
+        while kill -0 "$agy_proxy_pid" 2>/dev/null && (( waited < 50 )); do
+            sleep 0.1; waited=$(( waited + 1 ))
+        done
+        kill -KILL "$agy_proxy_pid" 2>/dev/null || true
+    fi
+    rm -f -- "$agy_proxy_sock"
+    rmdir -- "$agy_proxy_dir" 2>/dev/null || true
+}
 trap 'fs_signal_leg_shutdown; run_cleanup; release_clone_lock' EXIT
+if [[ -n "${agy_proxy_dir:-}" ]]; then
+    FS_AGY_PROXY_DEAD_MARKER="$run_dir/agy-proxy.dead"
+    rm -f -- "$FS_AGY_PROXY_DEAD_MARKER"
+    "$script_dir/fork-sandbox-agy-proxy.py" serve --env-file "$agy_env_src" \
+        --socket "$agy_proxy_sock" --log "$run_dir/agy-proxy.log" \
+        --watch-pid "$$" </dev/null >> "$sandbox_log" 2>&1 &
+    agy_proxy_pid=$!
+    for _ in $(seq 1 100); do
+        [[ -S "$agy_proxy_sock" ]] && break
+        kill -0 "$agy_proxy_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if [[ -S "$agy_proxy_sock" ]]; then
+        printf 'agy:     Gemini key proxy running (pid %s); the key stays on this host\n' "$agy_proxy_pid"
+    else
+        # Every agy leg's guard finds no proxy and fails with a harness_error
+        # that says so; the reason is in sandbox.log.
+        printf 'fork-sandbox: the agy key proxy did not start; see %s\n' "$sandbox_log" >&2
+        : > "$FS_AGY_PROXY_DEAD_MARKER"
+    fi
+fi
 # Every codex seat's credential file, written once here instead of the
 # three copy-pasted blocks this replaced (one each for the implement,
 # review and maintainer seats, none of which could reach a composed

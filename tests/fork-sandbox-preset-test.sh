@@ -2595,6 +2595,16 @@ if [[ -n "${rd_runner_src:-}" ]]; then
 else
     no "run.sh's tail is fork-sandbox-runner.sh's exact bytes" "run_stubbed found no run dir"
 fi
+# A run with no agy seat starts no Gemini key proxy and lays out nothing
+# for one (docs/agy.md).
+if [[ -n "${rd_runner_src:-}" ]]; then
+    check "a claude run's run.sh names no agy key proxy" "agy_proxy_dir=''" \
+        "$(grep '^agy_proxy_dir=' "$rd_runner_src/run.sh")"
+    check "a claude run has no agy proxy files" "" \
+        "$(find "$rd_runner_src" -maxdepth 1 -name 'agy-*')"
+    check "a claude run's legs run unguarded" 0 \
+        "$(grep -c 'agy-proxy.py guard' "$rd_runner_src/run.sh")"
+fi
 
 # The generated command must leave '-' last: codex uses it to read the prompt
 # from stdin. Image toolchain mode avoids relying on a host codex binary.

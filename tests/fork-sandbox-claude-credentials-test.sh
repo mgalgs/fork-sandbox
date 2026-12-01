@@ -213,6 +213,21 @@ run_real() {
 # forwarded.
 none_cfg="$(mktemp -d)"; tmpdirs+=("$none_cfg")
 rd_none="$(run_real "$none_cfg" --harness claude)"
+
+# What the launcher tells the operator a claude sandbox carries: the
+# short-lived access token, never "no API tokens", which it is not.
+claude_text_out="$(HOME="$launcher_home" PATH="$real_stub:$PATH" FORK_SANDBOX_CONFIG_DIR="$none_cfg" \
+    FORK_SANDBOX_BACKEND=fake-image \
+    timeout 60 "$launcher" --foreground --harness claude "$proj" "$handoff" 2>&1)"
+contains "the launcher says a claude sandbox holds a short-lived access token" \
+    "short-lived Claude access token" "$claude_text_out"
+contains "...whose refresh token is a placeholder" "refresh token is replaced with a placeholder" \
+    "$claude_text_out"
+if [[ "$claude_text_out" == *"no API tokens"* ]]; then
+    no "...and never that it carries no API tokens" "$claude_text_out"
+else
+    ok "...and never that it carries no API tokens"
+fi
 if [[ -n "$rd_none" ]]; then
     tmpdirs+=("$rd_none")
     lacks "no override: sandbox_cmd carries no --claude-credentials" \

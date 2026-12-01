@@ -16,6 +16,17 @@
 #   - no OAuth, keyring or ADC material reaches the sandbox: nothing from the
 #     operator's own ~/.gemini or gcloud is bound, and agy.env may carry only
 #     the API key and the base-URL override;
+#   - the real key never enters the sandbox: agy sees a placeholder key and a
+#     base URL on the bridged loopback port, its requests reach a stub https
+#     upstream through the real per-run key proxy carrying ONLY the real key,
+#     and after an implement and a review leg on agy the key string appears
+#     nowhere in the run dir, run.sh, any argv, the proxy log, summary.json
+#     or the run log;
+#   - the proxy is gone, socket and all, after every run, failed ones too; a
+#     proxy that dies mid-leg fails the leg promptly with a harness_error
+#     that says so;
+#   - --network sealed works for agy (the bridge is its only way out), and a
+#     backend that cannot carry a pinned bridge is refused before the clone;
 #   - a missing or keyless agy.env is refused BEFORE the clone and the message
 #     names the file;
 #   - --k8s, --refresh-at and --session-state are refused for agy.
@@ -41,8 +52,10 @@ tmpdirs=()
 fs_by_session_scratch="$(mktemp -d)"; tmpdirs+=("$fs_by_session_scratch")
 export FORK_SANDBOX_BY_SESSION_DIR="$fs_by_session_scratch"
 
+upstream_pid=""
 cleanup() {
     local d
+    [[ -n "$upstream_pid" ]] && kill "$upstream_pid" 2>/dev/null
     for d in "${tmpdirs[@]-}"; do
         [[ -n "$d" && -d "$d" ]] && rm -rf -- "$d"
     done
@@ -78,15 +91,55 @@ argv_log="$scratch/sandbox-argv"
 agy_log="$scratch/agy-argv"
 agy_stdin="$scratch/agy-stdin"
 agy_env="$scratch/agy-env"
+REAL_KEY=fake-gemini-key-AGY-SENTINEL
+
+# The stub upstream the proxy talks to: https on loopback with a throwaway
+# certificate, trusted through SSL_CERT_FILE so verification stays on. It
+# records every request it gets (headers included) as one JSON line.
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+    -addext 'subjectAltName=DNS:localhost' \
+    -keyout "$scratch/tls.key" -out "$scratch/tls.crt" >/dev/null 2>&1
+upstream_log="$scratch/upstream.jsonl"; : > "$upstream_log"
+cat > "$scratch/upstream.py" <<'PY'
+import http.server, json, ssl, sys
+log, portfile, cert, key = sys.argv[1:5]
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0")); self.rfile.read(n)
+        with open(log, "a") as fh:
+            fh.write(json.dumps({"path": self.path, "headers":
+                {k.lower(): v for k, v in self.headers.items()}}) + "\n")
+        body = b"data: {\"candidates\": []}\r\n\r\n"
+        self.send_response(200); self.send_header("Content-Length", str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(cert, key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+open(portfile, "w").write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+python3 -I "$scratch/upstream.py" "$upstream_log" "$scratch/upstream-port" \
+    "$scratch/tls.crt" "$scratch/tls.key" &
+upstream_pid=$!
+for _ in {1..100}; do [[ -s "$scratch/upstream-port" ]] && break; sleep .05; done
+upstream_port="$(cat "$scratch/upstream-port")"
 
 # The sandbox wrapper: records its argv, then does what the real one does with
 # --exec -- run the command in the clone dir with the env file's values and
-# nothing else secret -- so the stub agy below really runs.
+# nothing else secret -- so the stub agy below really runs. A --bridge is
+# handed on as the socket path (STUB_BRIDGE_SOCK), which the stub agy talks
+# to directly in place of the in-sandbox loopback relay the real backend
+# would stand up.
 cat > "$stub/claude-sandboxed" <<STUB
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$argv_log"
-args=("\$@"); i=0
-while (( i < \${#args[@]} )) && [[ "\${args[\$i]}" != --exec ]]; do i=\$((i+1)); done
+args=("\$@"); i=0; bridge=""
+while (( i < \${#args[@]} )) && [[ "\${args[\$i]}" != --exec ]]; do
+    [[ "\${args[\$i]}" == --bridge ]] && bridge="\${args[\$((i+1))]%=*}"
+    i=\$((i+1))
+done
 i=\$((i+1))
 # Like the real wrapper: a clean environment holding the env file's values
 # and nothing else secret -- the launcher's own variables do not cross.
@@ -95,9 +148,15 @@ if [[ "\${args[\$i]}" == --env-file ]]; then
     while IFS= read -r l; do [[ "\$l" =~ ^[A-Z_]+= ]] && envv+=("\$l"); done < "\${args[\$((i+1))]}"
     i=\$((i+2))
 fi
-cd "\${args[\$i]}" && exec env -i PATH="\$PATH" HOME="\$HOME" "\${envv[@]}" "\${args[@]:\$((i+1))}"
+cd "\${args[\$i]}" && exec env -i PATH="\$PATH" HOME="\$HOME" STUB_BRIDGE_SOCK="\$bridge" "\${envv[@]}" "\${args[@]:\$((i+1))}"
 STUB
 cat > "$stub/sandbox-backend-fake-image" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--capabilities" ]]; then printf 'toolchain=image\npinned_bridge=1\n'; fi
+exit 0
+STUB
+# A backend that predates pinned bridges: sealed only.
+cat > "$stub/sandbox-backend-fake-old" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "--capabilities" ]]; then printf 'toolchain=image\n'; fi
 exit 0
@@ -113,8 +172,23 @@ printf 'GEMINI_API_KEY=%s\nGOOGLE_APPLICATION_CREDENTIALS=%s\nGOOGLE_GEMINI_BASE
 model=gemini-4-neon
 while [[ \$# -gt 0 ]]; do [[ "\$1" == --model ]] && model="\$2"; shift; done
 echo '{"event":"init","conversation_id":"conv-1","init":{"model":"'"\$model"'","tools":[]}}'
+# One model call through the bridge, as agy makes it: the key it holds in a
+# header AND a query parameter, to the base URL it was given.
+call_api() {
+    [[ -n "\${STUB_BRIDGE_SOCK:-}" ]] || return 0
+    curl -s --max-time 20 --unix-socket "\$STUB_BRIDGE_SOCK" \\
+        -H "x-goog-api-key: \$GEMINI_API_KEY" --data '{}' \\
+        "\$GOOGLE_GEMINI_BASE_URL/v1beta/models/\$model:streamGenerateContent?alt=sse&key=\$GEMINI_API_KEY" \\
+        >> "$scratch/agy-api-replies" 2>&1
+}
 case "\$(cat "$mode_file")" in
+killproxy)
+    # The proxy dies mid-leg; agy, left alone, would hang on.
+    pkill -KILL -f "serve .*--socket \$STUB_BRIDGE_SOCK" 
+    sleep 60
+    ;;
 success)
+    call_api
     # A leg that did work leaves a commit, so a review step has a range.
     [[ -e "$scratch/agy-commit" ]] && git -c user.name=agy -c user.email=agy@example.invalid \\
         commit -q --allow-empty -m "agy: work \$RANDOM"
@@ -123,6 +197,7 @@ success)
     ;;
 approve)
     # A review leg that approves: the verdict file, then a SUCCESS result.
+    call_api
     printf 'APPROVED\n\nThe reviewed range is sound.\n\n## Report\nSound.\n' \
         > .git/review-verdict.md
     echo '{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"done","error":"","duration_seconds":3,"num_turns":4,"usage":{"input_tokens":1000000,"output_tokens":100000,"thinking_tokens":50000,"cache_read_tokens":400000,"total_tokens":1150000},"finished_reason":"stop"}}'
@@ -145,7 +220,8 @@ chmod +x "$stub"/*
 
 cfg="$scratch/cfg"; mkdir -p "$cfg"
 install -m 600 /dev/null "$cfg/agy.env"
-printf 'GEMINI_API_KEY=fake-gemini-key-AGY-SENTINEL\n' > "$cfg/agy.env"
+printf 'GEMINI_API_KEY=%s\nGOOGLE_GEMINI_BASE_URL=https://localhost:%s\n' \
+    "$REAL_KEY" "$upstream_port" > "$cfg/agy.env"
 
 new_project() {
     local d
@@ -164,13 +240,24 @@ run_agy() {
     local mode="$1" cdir="$2"; shift 2
     printf '%s' "$mode" > "$mode_file"
     : > "$argv_log"; : > "$agy_log"; rm -f "$agy_stdin" "$agy_env"
+    : > "$upstream_log"; : > "$scratch/agy-api-replies"
     run_out="$(HOME="$launcher_home" PATH="$stub:$PATH" FORK_SANDBOX_CONFIG_DIR="$cdir" \
-        FORK_SANDBOX_BACKEND=fake-image \
+        FORK_SANDBOX_BACKEND="${AGY_TEST_BACKEND:-fake-image}" SSL_CERT_FILE="$scratch/tls.crt" \
         GOOGLE_APPLICATION_CREDENTIALS="$launcher_home/.config/gcloud/application_default_credentials.json" \
         timeout 90 "$launcher" --foreground "$@" "$proj" "$handoff" 2>&1)"
     run_rc=$?
     run_rd="$(printf '%s\n' "$run_out" | sed -n 's/^  run dir:  *//p' | head -1)"
     [[ -n "$run_rd" ]] && tmpdirs+=("$run_rd")
+    return 0
+}
+
+# proxy_gone <run dir>: "gone" when no key proxy for that run is running and
+# its socket is gone too; otherwise what is left.
+proxy_gone() {
+    local left=""
+    pgrep -f "serve .*--socket $1/agy-proxy/proxy.sock" >/dev/null && left+="process "
+    [[ -e "$1/agy-proxy/proxy.sock" ]] && left+="socket "
+    printf '%s' "${left:-gone}"
 }
 
 printf '== lib: tier tokens, prices, result reading ==\n'
@@ -222,11 +309,32 @@ if [[ -n "$run_rd" ]]; then
     lacks "no --print either" "--print" "$agy_argv"
     contains "the prompt arrives on stdin" "AGY-BRIEF-SENTINEL-77d1" "$(cat "$agy_stdin")"
     sbx="$(cat "$argv_log")"
-    contains "the key rides the harness env file" "--env-file $cfg/agy.env" "$sbx"
+    contains "the sandbox gets the run's generated env file" "--env-file $run_rd/agy-sandbox.env" "$sbx"
+    lacks "the operator's agy.env is not handed to the sandbox" "$cfg/agy.env" "$sbx"
+    check "the generated env file is mode 0600" 600 "$(stat -c %a "$run_rd/agy-sandbox.env")"
+    check "the generated env file holds exactly the placeholder and the bridged URL" \
+        "GEMINI_API_KEY=$FS_AGY_PLACEHOLDER_KEY GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:$FS_AGY_BRIDGE_PORT" \
+        "$(tr '\n' ' ' < "$run_rd/agy-sandbox.env" | sed 's/ $//')"
+    contains "the proxy socket is bridged to the loopback port" \
+        "--bridge $run_rd/agy-proxy/proxy.sock=$FS_AGY_BRIDGE_PORT" "$sbx"
+    lacks "pinned is the default: no --seal-egress" "--seal-egress" "$sbx"
     contains "agy's self-update is switched off" \
         "AGY_CLI_DISABLE_AUTO_UPDATE=true" "$(cat "$agy_env")"
-    contains "the key reaches agy as GEMINI_API_KEY" \
-        "GEMINI_API_KEY=fake-gemini-key-AGY-SENTINEL" "$(cat "$agy_env")"
+    check "agy sees the placeholder key, not the real one" \
+        "GEMINI_API_KEY=$FS_AGY_PLACEHOLDER_KEY" "$(grep '^GEMINI_API_KEY=' "$agy_env")"
+    check "agy's base URL is the loopback bridge" \
+        "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:$FS_AGY_BRIDGE_PORT" "$(grep '^GOOGLE_GEMINI_BASE_URL=' "$agy_env")"
+    # The call agy made through the bridge reached the stub upstream, with
+    # ONLY the real key: the placeholder, sent as header and query, did not.
+    up="$(tail -1 "$upstream_log")"
+    check "agy's request reached upstream through the proxy" \
+        "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse" "$(jq -r .path <<<"$up")"
+    check "upstream got the real key" "$REAL_KEY" "$(jq -r '.headers["x-goog-api-key"]' <<<"$up")"
+    lacks "upstream never saw the placeholder" "$FS_AGY_PLACEHOLDER_KEY" "$(cat "$upstream_log")"
+    contains "agy got upstream's answer" "candidates" "$(cat "$scratch/agy-api-replies")"
+    contains "the proxy log names the call" "POST /v1beta/models/gemini-4-neon:streamGenerateContent 200" \
+        "$(cat "$run_rd/agy-proxy.log")"
+    check "the proxy is gone after the run" gone "$(proxy_gone "$run_rd")"
     # No OAuth, keyring or ADC reaches an agy sandbox.
     lacks "nothing of the operator's ~/.gemini is bound" ".gemini" "$sbx"
     lacks "no gcloud/ADC path is bound" "gcloud" "$sbx"
@@ -234,6 +342,11 @@ if [[ -n "$run_rd" ]]; then
     lacks "no OAuth credential file in the command" "oauth" "$sbx"
     lacks "no Claude credential is passed to an agy leg" "--claude-credentials" "$sbx"
     lacks "no secret on any command line" "AGY-SENTINEL" "$sbx $agy_argv"
+    lacks "run.sh does not hold the key" "AGY-SENTINEL" "$(cat "$run_rd/run.sh")"
+    contains "the launcher says the sandbox holds only a placeholder key" \
+        "only a fixed placeholder Gemini key" "$run_out"
+    contains "...and where the real key is" "The real key stays on this host" "$run_out"
+    lacks "...and never that it carries no tokens" "no API tokens" "$run_out"
     check "GOOGLE_APPLICATION_CREDENTIALS is not in agy's environment" \
         "GOOGLE_APPLICATION_CREDENTIALS=" "$(grep '^GOOGLE_APPLICATION_CREDENTIALS=' "$agy_env")"
     # Results.
@@ -257,6 +370,7 @@ for mode in softdeny error canceled; do
     if [[ -n "$run_rd" ]]; then
         s="$run_rd/summary.json"
         check "$mode: exit_code recorded as 1" 1 "$(jq -r .exit_code "$s")"
+        check "$mode: the proxy is gone after a failed leg" gone "$(proxy_gone "$run_rd")"
         case "$mode" in
             softdeny) contains "$mode: the error says there was no result" \
                 "without a result" "$(jq -r '.harness_error // ""' "$s")" ;;
@@ -294,6 +408,21 @@ if [[ -n "$run_rd" ]]; then
     check "the review leg ran agy too (two invocations)" 2 "$(wc -l < "$agy_log" | tr -d ' ')"
     check "the review leg's usage and cost were read from its stream" '1150000 4.56' \
         "$(jq -r '.iterations[0] | "\(.review_usage.total_tokens) \((.review_cost_usd | tonumber) + 0)"' "$run_rd/review-loop.json")"
+    # One proxy served both legs: both calls reached upstream with the key.
+    check "both legs' calls went through the one proxy" 2 \
+        "$(grep -c 'streamGenerateContent 200' "$run_rd/agy-proxy.log")"
+    check "the proxy was started once for the run" 1 "$(grep -c listening "$run_rd/agy-proxy.log")"
+    check "the proxy is gone after the run" gone "$(proxy_gone "$run_rd")"
+    # Acceptance: after an implement leg and a review leg on agy, the real
+    # key appears nowhere but in agy.env itself (and in what the stub
+    # upstream recorded receiving, which is the point).
+    leaks="$(grep -rl -- "$REAL_KEY" "$run_rd" "$launcher_home" "$argv_log" "$agy_log" \
+        "$agy_env" "$agy_stdin" "$scratch/agy-api-replies" 2>/dev/null)"
+    check "the real key is nowhere in the run dir, run log, argv or sandbox env" "" "$leaks"
+    check "...and that grep does find the key where it is (agy.env)" "$cfg/agy.env" \
+        "$(grep -rl -- "$REAL_KEY" "$cfg")"
+    check "the run log was written (so the grep above covered it)" 1 \
+        "$(find "$launcher_home/.claude" -name 'sandbox-runs.jsonl' 2>/dev/null | wc -l | tr -d ' ')"
 else
     no "a neon review pipeline leaves a run directory" "$run_out"
 fi
@@ -360,10 +489,58 @@ check "no run directory for an export-style agy.env" "$before" "$after"
 base_cfg="$scratch/base-cfg"; mkdir -p "$base_cfg"
 install -m 600 /dev/null "$base_cfg/agy.env"
 printf 'GEMINI_API_KEY=k\nGOOGLE_GEMINI_BASE_URL=http://127.0.0.1:9/proxy\n' > "$base_cfg/agy.env"
+before="$(forks_count)"
 run_agy success "$base_cfg" --harness agy --model neon
-check "a base-URL override is allowed" 0 "$run_rc"
-contains "GOOGLE_GEMINI_BASE_URL passes through" \
-    "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:9/proxy" "$(cat "$agy_env")"
+after="$(forks_count)"
+check "a non-https base URL (the proxy's upstream) is refused" 1 "$run_rc"
+contains "the refusal says it must be https" "must be https" "$run_out"
+check "no run directory for an http upstream" "$before" "$after"
+# $cfg itself sets an https upstream (the stub); the launch-flags checks
+# above show the sandbox still sees only the loopback bridge.
+
+loose_cfg="$scratch/loose-cfg"; mkdir -p "$loose_cfg"
+printf 'GEMINI_API_KEY=k\n' > "$loose_cfg/agy.env"; chmod 644 "$loose_cfg/agy.env"
+before="$(forks_count)"
+run_agy success "$loose_cfg" --harness agy --model neon
+after="$(forks_count)"
+check "a world-readable agy.env is refused" 1 "$run_rc"
+contains "the refusal says 0600" "mode 0600" "$run_out"
+check "no run directory for a loose agy.env" "$before" "$after"
+
+printf '== a backend that cannot carry a pinned bridge ==\n'
+before="$(forks_count)"
+AGY_TEST_BACKEND=fake-old run_agy success "$cfg" --harness agy --model neon
+after="$(forks_count)"
+check "pinned agy on such a backend is refused" 1 "$run_rc"
+contains "the refusal names the capability" "pinned_bridge=1" "$run_out"
+check "no run directory for it" "$before" "$after"
+check "agy never ran on it" "" "$(cat "$agy_log")"
+
+printf '== --network sealed: the bridge is the only way out ==\n'
+for be in fake-image fake-old; do
+    AGY_TEST_BACKEND=$be run_agy success "$cfg" --harness agy --model neon --network sealed
+    check "sealed agy on $be succeeds" 0 "$run_rc"
+    contains "sealed agy on $be is sealed" "--seal-egress" "$(cat "$argv_log")"
+    contains "the launcher says the bridge is a sealed leg's only way out" \
+        "its only way out" "$run_out"
+    contains "sealed agy on $be still bridges the proxy" "--bridge $run_rd/agy-proxy/proxy.sock=" "$(cat "$argv_log")"
+    check "sealed agy on $be reached upstream with the real key" "$REAL_KEY" \
+        "$(tail -1 "$upstream_log" | jq -r '.headers["x-goog-api-key"]')"
+done
+
+printf '== the proxy dies mid-leg ==\n'
+start="$(date +%s)"
+run_agy killproxy "$cfg" --harness agy --model neon
+took=$(( $(date +%s) - start ))
+check "the leg fails" 1 "$run_rc"
+if (( took < 45 )); then ok "...promptly, not after agy's own wait (${took}s)"; else no "...promptly" "${took}s"; fi
+if [[ -n "$run_rd" ]]; then
+    contains "...with a harness_error that names the proxy" "key proxy stopped answering" \
+        "$(jq -r '.harness_error // ""' "$run_rd/summary.json")"
+    check "...and nothing of the proxy is left" gone "$(proxy_gone "$run_rd")"
+else
+    no "a proxy-death run leaves a run directory" "$run_out"
+fi
 
 run_agy success "$cfg" --harness agy
 check "agy without a model is refused" 1 "$run_rc"
@@ -378,7 +555,7 @@ check "--refresh-at is refused" 1 "$run_rc"
 contains "the --refresh-at refusal names the harness limit" "--refresh-at only works with --harness claude" "$run_out"
 run_agy success "$cfg" --harness agy --model neon --session-state "$scratch/state"
 check "--session-state is refused" 1 "$run_rc"
-for flag in "--network sealed" "--effort high" "--pi-args x" "--claude-args x" "--codex-args x"; do
+for flag in "--effort high" "--pi-args x" "--claude-args x" "--codex-args x"; do
     # shellcheck disable=SC2086  # the flag and its value are two words on purpose
     run_agy success "$cfg" --harness agy --model neon $flag
     check "$flag is refused" 1 "$run_rc"
