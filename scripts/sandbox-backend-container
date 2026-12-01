@@ -17,8 +17,11 @@
 # --net has no default: sealed has loopback only; pinned reaches public
 # internet and the LAN but blackholes host, tunnel and bridge destinations;
 # unpinned is an extension with unrestricted bridge egress and a warning.
-# --bridge SOCKET=PORT works only sealed and relays a read-only-mounted host
-# unix socket to container loopback. A bridge proves that a listener exists
+# --bridge SOCKET=PORT works sealed or pinned (not unpinned) and relays a
+# read-only-mounted host unix socket to container loopback. Sealed, it is the
+# one way in; pinned, it carries a service whose host half holds what the
+# sandbox must not -- a per-run credential proxy, say -- and the relay starts
+# only after the pin gate below has passed. A bridge proves that a listener exists
 # on the port, not that the endpoint behind it is alive: the readiness probe
 # is a TCP connect, which the relay satisfies as soon as it binds, whether or
 # not its target unix socket has anything listening. A dead peer surfaces
@@ -122,6 +125,9 @@ if [[ "${1-}" == --capabilities ]]; then
     # that declared run_dir=1 for it would then hand it an option it
     # rejects; see docs/sandbox-backend.md's capabilities table.
     echo "run_dir=1"
+    # --bridge works with --net pinned as well as sealed; see --bridge above
+    # and docs/sandbox-backend.md.
+    echo "pinned_bridge=1"
     exit 0
 fi
 
@@ -268,7 +274,7 @@ for hostname in "${HOSTS_ALIASES[@]}"; do
     for seen_hostname in "${HOSTS_ALIASES_UNIQUE[@]}"; do [[ "$seen_hostname" == "$hostname" ]] && { hostname_seen=1; break; }; done
     (( hostname_seen )) || HOSTS_ALIASES_UNIQUE+=("$hostname")
 done
-if (( ${#BRIDGE_SOCKETS[@]} )) && [[ "$NET_MODE" != sealed ]]; then echo "Error: --bridge works only with --net sealed." >&2; exit 1; fi
+if (( ${#BRIDGE_SOCKETS[@]} )) && [[ "$NET_MODE" == unpinned ]]; then echo "Error: --bridge works with --net sealed or pinned, not unpinned." >&2; exit 1; fi
 for i in "${!BRIDGE_SOCKETS[@]}"; do
     s="${BRIDGE_SOCKETS[$i]}"; p="${BRIDGE_PORTS[$i]}"
     [[ -S "$s" ]] || { echo "Error: --bridge source '$s' is not a unix socket." >&2; exit 1; }

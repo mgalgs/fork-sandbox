@@ -2012,7 +2012,8 @@ fs_resolve_backend() {
 # exactly as it does today rather than silently changing.
 #
 # Takes FS_BACKEND_BIN, or any backend path. Fills FS_BACKEND_TOOLCHAIN,
-# FS_BACKEND_HOSTS_ALIAS and FS_BACKEND_RUN_DIR.
+# FS_BACKEND_HOSTS_ALIAS, FS_BACKEND_RUN_DIR, FS_BACKEND_PINNED_BRIDGE and
+# FS_BACKEND_CHROMIUM_OWN_SANDBOX.
 # shellcheck disable=SC2034  # written here, read by the sourcing scripts
 FS_BACKEND_TOOLCHAIN=host
 # shellcheck disable=SC2034  # written here, read by the sourcing scripts
@@ -2028,6 +2029,11 @@ FS_BACKEND_RUN_DIR=0
 # docs/sandbox-backend.md's capabilities table.
 # shellcheck disable=SC2034  # written here, read by the sourcing scripts
 FS_BACKEND_CHROMIUM_OWN_SANDBOX=1
+# Whether --bridge also works with --net pinned. A backend that predates it
+# refuses a pinned bridge, so a caller that needs one (an agy leg's key
+# proxy) asks first and refuses before the clone. See docs/sandbox-backend.md.
+# shellcheck disable=SC2034  # written here, read by the sourcing scripts
+FS_BACKEND_PINNED_BRIDGE=0
 
 fs_backend_capabilities() {
     local bin="$1" out line key value chromium_own_sandbox_seen=0
@@ -2035,6 +2041,7 @@ fs_backend_capabilities() {
     FS_BACKEND_HOSTS_ALIAS=0
     FS_BACKEND_RUN_DIR=0
     FS_BACKEND_CHROMIUM_OWN_SANDBOX=1
+    FS_BACKEND_PINNED_BRIDGE=0
     # Parse only a clean exit. A backend that refuses the option may still
     # print its usage, and a usage line can hold an '=' -- reading that as a
     # capability would be inventing an answer out of an error message.
@@ -2064,6 +2071,10 @@ fs_backend_capabilities() {
         run_dir)
             # shellcheck disable=SC2034  # read by scripts sourcing this library
             [[ "$value" == 1 ]] && FS_BACKEND_RUN_DIR=1
+            ;;
+        pinned_bridge)
+            # shellcheck disable=SC2034  # read by scripts sourcing this library
+            [[ "$value" == 1 ]] && FS_BACKEND_PINNED_BRIDGE=1
             ;;
         chromium_own_sandbox)
             case "$value" in

@@ -43,7 +43,7 @@ sandbox-backend-<name> [options] -- COMMAND [ARG...]
 | `--bind-ro-at SRC DEST` | Mount SRC read-only at a *different* path inside. Repeatable. |
 | `--bind-rw-at SRC DEST` | Mount SRC read-write at a *different* path inside. Repeatable. Carries `--bind-rw`'s risk, so SRC is refused on the same list as `--workdir`. A client that synthesizes state on the host cannot work without it: `claude-sandboxed` builds a throwaway `~/.claude` in its own state dir and has to mount it at `$HOME/.claude`. |
 | `--net pinned\|sealed` | The network mode. Required — there is no default, because the default would be the one nobody chose. |
-| `--bridge SOCKET=PORT` | Sealed mode only: make host unix socket SOCKET reachable at `127.0.0.1:PORT` inside. Repeatable. PORT must be ≥1024. |
+| `--bridge SOCKET=PORT` | Make host unix socket SOCKET reachable at `127.0.0.1:PORT` inside. Repeatable. PORT must be ≥1024. Sealed mode always; pinned mode only on a backend that declares `pinned_bridge=1` (see [Bridges in pinned mode](#bridges-in-pinned-mode)). |
 | `--hosts-alias NAME` | Map a validated DNS hostname to `127.0.0.1` inside. Repeatable. This lets a bridged Host-routed endpoint retain the hostname its ingress expects while connecting only to the loopback relay. |
 | `--setenv K=V` | Set one variable inside. Repeatable. The environment is otherwise empty. |
 | `--prepend-path DIR` | Prepend DIR to the sandbox `PATH`. Repeatable. |
@@ -55,6 +55,17 @@ Backends may add their own options — a container backend needs an image, and
 a hypothetical VM backend would need a disk and a machine type. Those are
 declared by the backend and must not be required for the contract above to
 work.
+
+### Bridges in pinned mode
+
+In sealed mode a bridge is the only way to reach anything. In pinned mode a
+route out already exists, so a bridge there is not about reachability: it
+carries a service whose host half holds something the sandbox must not. The
+case it exists for is a per-run credential proxy: the sandbox holds a
+placeholder key and talks to the bridge, and the host half adds the real key on
+the way out (the agy harness does this; see [agy.md](agy.md)). Nothing about
+pinned egress changes: the relay's port is the sandbox's own loopback, and the
+host's loopback stays unreachable. Sealed bridges behave exactly as before.
 
 ### Mount order
 
@@ -96,6 +107,7 @@ defined:
 | `toolchain` | `host` \| `image` | Whether the sandbox inherits the host's userland. |
 | `hosts_alias` | `1` | Whether the backend supports `--hosts-alias`. Callers needing an endpoint hostname must refuse when it is absent. |
 | `run_dir` | `1` | Whether the backend supports `--run-dir`. Absent means the backend predates the option and would reject it like any other unknown flag, so a caller passes `--run-dir` only when this is `1` and otherwise leaves the backend to its own scratch location — costless, since `--run-dir` only chooses where scratch lives and has no effect on isolation. |
+| `pinned_bridge` | `1` | Whether `--bridge` also works with `--net pinned`. Absent means sealed-only bridges, as before; a caller that needs a pinned bridge refuses to start rather than pass one. |
 | `chromium_own_sandbox` | `0` \| `1` | Whether chromium's own inner sandbox (nested user namespaces) works under this backend, so a caller never has to discover it by trying `--no-sandbox`. Absent defaults by toolchain: `1` for `host`, `0` for `image`. See [visual-browser.md](visual-browser.md). |
 
 `host` means the backend mounts the host's `/usr`, so a binary bound in from
@@ -182,7 +194,7 @@ not. A backend documents, in its own header:
 ### `bwrap` — Linux, today
 
 `sandbox-backend-bwrap`. bubblewrap for filesystem and process isolation, pasta
-for pinned egress, a socat pair per bridge in sealed mode — the backend runs the
+for pinned egress, a socat pair per bridge (sealed or pinned) — the backend runs the
 sandbox half of each bridge, the caller runs the host half and owns tearing it
 down. Strength: shared-kernel namespaces, no seccomp. Its own header states the
 limits above in full.

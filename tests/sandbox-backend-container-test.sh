@@ -38,7 +38,11 @@ long_alias="$(printf 'a%.0s' {1..254})"
 refuses "hosts alias rejects overlong name" "DNS hostname" "$backend" --workdir "$w" --net sealed --image "$image" --hosts-alias "$long_alias" -- true
 refuses "bridge requires port" "no port" "$backend" --workdir "$w" --net sealed --image "$image" --bridge /tmp/x -- true
 refuses "bridge rejects missing socket" "not a unix socket" "$backend" --workdir "$w" --net sealed --image "$image" --bridge /definitely/missing=3000 -- true
-refuses "bridge only sealed" "only with" "$backend" --workdir "$w" --net pinned --image "$image" --bridge /definitely/missing=3000 -- true
+refuses "bridge refused unpinned" "not unpinned" "$backend" --workdir "$w" --net unpinned --image "$image" --bridge /definitely/missing=3000 -- true
+# Pinned bridges are allowed (a per-run credential proxy rides one), so a
+# pinned bridge gets as far as the same socket check a sealed one does.
+refuses "pinned bridge checks its socket" "not a unix socket" "$backend" --workdir "$w" --net pinned --image "$image" --bridge /definitely/missing=3000 -- true
+check "capabilities declare pinned bridges" 1 "$("$backend" --capabilities | sed -n 's/^pinned_bridge=//p')"
 refuses "requires command" "no command" "$backend" --workdir "$w" --net sealed --image "$image" --
 refuses "rejects unknown option" unknown "$backend" --wat -- true
 refuses "requires image" image env -u FORK_SANDBOX_CONTAINER_IMAGE "$backend" --workdir "$w" --net sealed -- true
@@ -54,6 +58,7 @@ PY
 pids+=("$!")
 for _ in {1..50}; do [[ -S "$sock" ]] && break; sleep .02; done
 refuses "bridge rejects privileged port" privileged "$backend" --workdir "$w" --net sealed --image "$image" --bridge "$sock=80" -- true
+refuses "pinned bridge rejects privileged port" privileged "$backend" --workdir "$w" --net pinned --image "$image" --bridge "$sock=80" -- true
 refuses "bridge rejects duplicate port" "two --bridge" "$backend" --workdir "$w" --net sealed --image "$image" --bridge "$sock=3000" --bridge "$sock=3000" -- true
 comma_sockdir="$(newdir),comma"; mv "${comma_sockdir%,comma}" "$comma_sockdir"; tmpdirs+=("$comma_sockdir"); comma_sock="$comma_sockdir/service.sock"
 python3 - "$comma_sock" <<'PY' &
@@ -551,6 +556,8 @@ else
         usock="$sockdir/bridge.sock"; rm -f "$usock"; socat "UNIX-LISTEN:$usock,fork" SYSTEM:'printf bridged' & pids+=("$!"); for _ in {1..50}; do [[ -S "$usock" ]] && break; sleep .02; done
         out="$(run --workdir "$rw" --net sealed --bridge "$usock=23456" -- bash -c 'exec 3<>/dev/tcp/127.0.0.1/23456; cat <&3')"
         check "sealed unix-socket bridge" bridged "$out"
+        out="$(run --workdir "$rw" --net pinned --bridge "$usock=23459" -- bash -c 'exec 3<>/dev/tcp/127.0.0.1/23459; cat <&3')"
+        check "pinned unix-socket bridge" bridged "$out"
 
         # What gets mounted is the socket's REAL directory, so the path the
         # generated bootstrap connects to and watches has to be canonical

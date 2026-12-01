@@ -155,6 +155,10 @@ watchdog observe disappearance. The single generated bootstrap handles the
 pinned gate, bridge readiness, socket-vanish watchdogs, then `exec`s the real
 command without consuming stdin.
 
+Bridges work in pinned mode too (never unpinned), with the relay started only
+after the pin gate has passed. What a pinned bridge is for, and why it is
+allowed, is in [sandbox-backend.md](sandbox-backend.md#bridges-in-pinned-mode).
+
 ## Exit status and cleanup
 
 The backend uses create, attached start, and `docker wait` rather than
