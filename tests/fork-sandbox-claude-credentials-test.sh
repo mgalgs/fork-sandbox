@@ -642,6 +642,59 @@ fi
 contains "the launcher says which credential is cooled down, and until when" \
     "Claude credential $pool_a is cooled down until ${want_limit#*$'\t'}" "$limit_out"
 
+printf '\n== usage-limit cooldown: later launches route around the cooled-down credential ==\n'
+# The next launch, with the healthy stub: the hook never sees pool_a.
+rm -f -- "$limit_args"
+old_path="$PATH"
+export PATH="$hook_dir_limit:$PATH"
+rd_next="$(run_real "$limit_cfg" --harness claude)"
+export PATH="$old_path"
+[[ -n "$rd_next" ]] && tmpdirs+=("$rd_next")
+check_args="$(cat "$limit_args" 2>/dev/null)"
+if [[ "$check_args" == "$pool_b" ]]; then
+    ok "the next launch calls the hook without the cooled-down candidate"
+else
+    no "the next launch calls the hook without the cooled-down candidate" "hook argv: '$check_args'"
+fi
+if [[ -n "$rd_next" ]]; then
+    contains "the next launch runs on the remaining credential" \
+        "claude_credentials_source=$pool_b" "$(cat "$rd_next/run.env")"
+fi
+
+# Pinned to the cooled-down credential: one warning, and it launches.
+pin_out="$(HOME="$launcher_home" PATH="$hook_dir_limit:$real_stub:$PATH" \
+    FORK_SANDBOX_CONFIG_DIR="$limit_cfg" FORK_SANDBOX_BACKEND=fake-image \
+    timeout 60 "$launcher" --foreground --harness claude --claude-credentials "$pool_a" \
+    "$proj" "$handoff" 2>&1)"; pin_rc=$?
+rd_pin="$(printf '%s\n' "$pin_out" | sed -n 's/^  run dir:  *//p' | head -1)"
+[[ -n "$rd_pin" ]] && tmpdirs+=("$rd_pin")
+if (( pin_rc == 0 )) && [[ -n "$rd_pin" ]]; then
+    ok "a pinned, cooled-down credential still launches"
+else
+    no "a pinned, cooled-down credential still launches" "rc=$pin_rc: $pin_out"
+fi
+contains "a pinned, cooled-down credential gets a warning with its expiry" \
+    "Warning: Claude credential $(realpath -m "$pool_a") (cooling down until ${want_limit#*$'\t'})" "$pin_out"
+
+# Every pool candidate cooling down: refused before anything is created,
+# and the hook is never called.
+# shellcheck disable=SC1091
+(source "$repo_dir/scripts/fork-sandbox-lib.sh" \
+    && fs_claude_cooldown_record "$pool_b" "You've hit your 5-hour limit" >/dev/null)
+rm -f -- "$limit_args"
+all_out="$(HOME="$launcher_home" PATH="$hook_dir_limit:$real_stub:$PATH" \
+    FORK_SANDBOX_CONFIG_DIR="$limit_cfg" FORK_SANDBOX_BACKEND=fake-image \
+    timeout 60 "$launcher" --foreground --harness claude "$proj" "$handoff" 2>&1)"; all_rc=$?
+if (( all_rc != 0 )) && [[ ! -e "$limit_args" ]]; then
+    ok "every pool credential cooling down: the launch is refused without calling the hook"
+else
+    no "every pool credential cooling down: the launch is refused without calling the hook" \
+        "rc=$all_rc hook argv='$(cat "$limit_args" 2>/dev/null)': $all_out"
+fi
+contains "the all-cooled refusal names the --claude-credentials override" \
+    "Pin one by hand with --claude-credentials" "$all_out"
+rm -f -- "$cooldown_file"
+
 printf '\n== fixture runs leave no handoff archives in the operator home ==\n'
 # Own-run-ids shape, not a before/after snapshot diff: a snapshot diff would
 # also catch a concurrent real run or another suite's fixtures archiving

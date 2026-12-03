@@ -3092,6 +3092,13 @@ fs_balance_claude_credential() {
         return 1
     fi
 
+    # Drop candidates cooling down after a usage-limit failure (see
+    # "Claude credential cooldowns" below) before the hook is asked: its
+    # own reading may be minutes stale. The hook gets the rest, in pool
+    # order; none left is the same hard error as the hook's exit 2.
+    _fs_claude_cooldown_filter_pool "${pool[@]}" || return 1
+    pool=("${_FS_COOLDOWN_KEPT[@]}")
+
     local ask_rc=0 choice=""
     _fs_headroom_ask choice "$hook_bin" "${pool[@]}" || ask_rc=$?
     if (( ask_rc == 0 )); then
@@ -3423,6 +3430,67 @@ fs_claude_cooldown_record() {
         return 1
     fi
     printf '%s\n' "$out"
+}
+
+# _fs_claude_cooldown_split <candidate>...: sorts candidates into
+# _FS_COOLDOWN_KEPT (no live cooldown; pool order kept) and
+# _FS_COOLDOWN_DROPPED ("<candidate> (cooling down until <iso>)" each).
+# Never fails: unreadable state is no cooldowns.
+_FS_COOLDOWN_KEPT=()
+_FS_COOLDOWN_DROPPED=()
+_fs_claude_cooldown_split() {
+    local -a keys=() cands=("$@")
+    local c idx iso
+    local -A hot=()
+    _FS_COOLDOWN_KEPT=()
+    _FS_COOLDOWN_DROPPED=()
+    for c in "${cands[@]}"; do keys+=("$(_fs_claude_cooldown_key "$c")"); done
+    if (( ${#keys[@]} )); then
+        while IFS=$'\t' read -r idx _ iso; do
+            [[ "$idx" =~ ^[0-9]+$ ]] && hot[$idx]="$iso"
+        done < <(_fs_claude_cooldown_py active "$(fs_claude_cooldown_file)" "$(date +%s)" "${keys[@]}" || true)
+    fi
+    for idx in "${!cands[@]}"; do
+        if [[ -n "${hot[$idx]:-}" ]]; then
+            _FS_COOLDOWN_DROPPED+=("${cands[$idx]} (cooling down until ${hot[$idx]})")
+        else
+            _FS_COOLDOWN_KEPT+=("${cands[$idx]}")
+        fi
+    done
+}
+
+# _fs_claude_cooldown_filter_pool <candidate>...: the balancer's filter.
+# Leaves the candidates with no live cooldown in _FS_COOLDOWN_KEPT and
+# returns 0, noting each dropped one on stderr; when every candidate is
+# cooling down, prints the same hard error a hook's exit 2 gets and
+# returns 1, so the hook is never asked.
+_fs_claude_cooldown_filter_pool() {
+    local d
+    _fs_claude_cooldown_split "$@"
+    if (( ${#_FS_COOLDOWN_KEPT[@]} == 0 )); then
+        echo "Error: headroom: no candidate -- every credential in the pool is cooling" >&2
+        echo "down after a Claude usage-limit failure:" >&2
+        for d in "${_FS_COOLDOWN_DROPPED[@]}"; do echo "  $d" >&2; done
+        echo "Pin one by hand with --claude-credentials to override, or wait" >&2
+        echo "for a reset. Deleting $(fs_claude_cooldown_file) clears every cooldown." >&2
+        return 1
+    fi
+    for d in "${_FS_COOLDOWN_DROPPED[@]}"; do
+        echo "Note: skipping $d; not offered to the headroom hook." >&2
+    done
+    return 0
+}
+
+# fs_claude_cooldown_warn_pinned <credential>: an explicitly chosen
+# credential (--claude-credentials, CLAUDE_CREDENTIALS, a profile's single
+# credential, today's default) is never refused over a cooldown -- the
+# operator named it -- but one line says it is cooling down, and until when.
+fs_claude_cooldown_warn_pinned() {
+    _fs_claude_cooldown_split "${1:-default}"
+    if (( ${#_FS_COOLDOWN_DROPPED[@]} )); then
+        echo "Warning: Claude credential ${_FS_COOLDOWN_DROPPED[0]} after a usage-limit failure; launching anyway because it was chosen explicitly." >&2
+    fi
+    return 0
 }
 
 # --- Account profiles -------------------------------------------------------
@@ -3810,6 +3878,9 @@ fs_resolve_account_profile() {
             echo "credential and needs it to pick one." >&2
             return 1
         fi
+        # The same cooldown filter the machine-wide balancer applies.
+        _fs_claude_cooldown_filter_pool "${pool[@]}" || return 1
+        pool=("${_FS_COOLDOWN_KEPT[@]}")
         _fs_headroom_ask choice "$hook_bin" "${pool[@]}" || ask_rc=$?
         if (( ask_rc == 0 )); then
             FS_PROFILE_CLAUDE_CRED="$choice"

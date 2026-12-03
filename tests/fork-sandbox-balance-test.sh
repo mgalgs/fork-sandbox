@@ -477,5 +477,83 @@ else
 fi
 XDG_STATE_HOME="$(newdir)"
 
+printf '\n== cooldowns: the balancer drops cooled-down candidates ==\n'
+XDG_STATE_HOME="$(newdir)"
+cd_file="$(fs_claude_cooldown_file)"
+config_dir="$(newdir)"
+cred_a="$(fake_cred "$config_dir" a.json)"
+cred_b="$(fake_cred "$config_dir" b.json)"
+cred_c="$(fake_cred "$config_dir" c.json)"
+args_file="$config_dir/hook-args"
+hook_dir="$(fake_hook cdfilter "printf '%s\n' \"\$*\" >> '$args_file'; printf '%s\n' \"\$1\"")"
+{
+    printf 'CLAUDE_CREDENTIAL_POOL=%s:%s:%s\n' "$cred_a" "$cred_b" "$cred_c"
+    printf 'CLAUDE_HEADROOM_HOOK=cdfilter\n'
+} > "$config_dir/claude.env"
+fs_claude_cooldown_record "$cred_b" "You've hit your 5-hour limit" >/dev/null
+out="$(PATH="$hook_dir:$PATH" run_balance 2>"$config_dir/err")"; rc=$?
+if (( rc == 0 )) && [[ "$(cat "$args_file")" == "$cred_a $cred_c" ]]; then
+    ok "the hook gets the pool minus the cooled-down candidate, in pool order"
+else
+    no "the hook gets the pool minus the cooled-down candidate, in pool order" \
+        "rc=$rc args='$(cat "$args_file" 2>/dev/null)' err=$(cat "$config_dir/err")"
+fi
+contains "the dropped candidate is named on stderr" "skipping $cred_b (cooling down until" \
+    "$(cat "$config_dir/err")"
+
+# Every candidate cooling down: the hook is never called, and the launch is
+# refused with the exit-2-style error naming each expiry.
+fs_claude_cooldown_record "$cred_a" "You've hit your 5-hour limit" >/dev/null
+fs_claude_cooldown_record "$cred_c" "You've hit your weekly limit · resets Dec 7, 3pm (America/Los_Angeles)" >/dev/null
+rm -f -- "$args_file"
+err="$(PATH="$hook_dir:$PATH" run_balance 2>&1 1>/dev/null)"; rc=$?
+if (( rc != 0 )) && [[ ! -e "$args_file" ]]; then
+    ok "every candidate cooling down: refused, hook never called"
+else
+    no "every candidate cooling down: refused, hook never called" "rc=$rc err=$err"
+fi
+contains "the refusal is the hook's exit-2 error" "headroom: no candidate" "$err"
+contains "the refusal names the --claude-credentials override" "--claude-credentials" "$err"
+for c in "$cred_a" "$cred_b" "$cred_c"; do
+    contains "the refusal names $(basename "$c")'s expiry" "$c (cooling down until 20" "$err"
+done
+
+# An expired cooldown no longer filters.
+jq 'map_values(.until = 1000)' "$cd_file" > "$cd_file.t" && mv "$cd_file.t" "$cd_file"
+rm -f -- "$args_file"
+out="$(PATH="$hook_dir:$PATH" run_balance 2>/dev/null)"; rc=$?
+if (( rc == 0 )) && [[ "$(cat "$args_file")" == "$cred_a $cred_b $cred_c" ]]; then
+    ok "expired cooldowns no longer filter"
+else
+    no "expired cooldowns no longer filter" "rc=$rc args='$(cat "$args_file" 2>/dev/null)'"
+fi
+
+# A corrupt state file is a warning, never a refusal.
+printf '[1,2' > "$cd_file"
+rm -f -- "$args_file"
+out="$(PATH="$hook_dir:$PATH" run_balance 2>"$config_dir/err")"; rc=$?
+if (( rc == 0 )) && [[ "$out" == "$cred_a" ]] \
+    && [[ "$(cat "$args_file")" == "$cred_a $cred_b $cred_c" ]]; then
+    ok "a corrupt state file does not block the launch"
+else
+    no "a corrupt state file does not block the launch" "rc=$rc out=$out err=$(cat "$config_dir/err")"
+fi
+contains "a corrupt state file is warned about at launch" "not a valid cooldown file" \
+    "$(cat "$config_dir/err")"
+
+printf '\n== cooldowns: a pinned credential is warned about, never refused ==\n'
+rm -f -- "$cd_file"
+fs_claude_cooldown_record "$cred_a" "You've hit your 5-hour limit" >/dev/null
+err="$(fs_claude_cooldown_warn_pinned "$cred_a" 2>&1)"; rc=$?
+if (( rc == 0 )); then
+    contains "a cooled-down pinned credential gets one warning line" \
+        "Warning: Claude credential $cred_a (cooling down until" "$err"
+    if [[ "$(printf '%s\n' "$err" | wc -l)" == 1 ]]; then ok "...exactly one line"; else no "...exactly one line" "$err"; fi
+else
+    no "a cooled-down pinned credential gets one warning line" "rc=$rc"
+fi
+err="$(fs_claude_cooldown_warn_pinned "$cred_b" 2>&1)"
+if [[ -z "$err" ]]; then ok "a pinned credential with no cooldown prints nothing"; else no "a pinned credential with no cooldown prints nothing" "$err"; fi
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

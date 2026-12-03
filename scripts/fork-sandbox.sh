@@ -4422,6 +4422,14 @@ if [[ "$k8s_mode" == true ]]; then
             exit 1
         fi
     fi
+    # A credential chosen explicitly (not by the balancer, which already
+    # skipped cooled-down candidates) is never refused over a usage-limit
+    # cooldown -- one warning line, and the launch goes ahead.
+    if [[ "$claude_credentials_via" != balance ]] \
+        && { [[ "$k8s_runner_mode" == true && "$composed_has_claude_seat" == true ]] \
+            || [[ "$k8s_runner_mode" != true && "$harness" == "claude" ]]; }; then
+        fs_claude_cooldown_warn_pinned "${claude_credentials_resolved:-default}"
+    fi
 
     # agy seats named by a preset (the flag-named ones were refused earlier).
     for k8s_agy_h in "${preset_agent_harness[@]:-}" "${preset_step_fix_harness[@]:-}"; do
@@ -6289,6 +6297,12 @@ if [[ -n "$claude_credentials_resolved" ]]; then
         echo "'$claude_credentials_resolved', which does not exist." >&2
         exit 1
     fi
+fi
+# A credential chosen explicitly (not by the balancer, which already skipped
+# cooled-down candidates) is never refused over a usage-limit cooldown --
+# one warning line, and the launch goes ahead.
+if $has_claude_leg && [[ "$claude_credentials_via" != balance ]]; then
+    fs_claude_cooldown_warn_pinned "${claude_credentials_resolved:-default}"
 fi
 fi
 

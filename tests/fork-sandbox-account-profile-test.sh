@@ -297,6 +297,15 @@ argv_log="$d/hook-argv"
 hook_bin="$(fake_hook pick "printf '%s\n' \"\$*\" > '$argv_log'; printf '%s\n' \"\$1\"")"
 PATH="$hook_bin:$PATH" resolve "$d" "" true false
 equals "the hook is handed only the profile's own pool" "$a1 $a2" "$(cat "$argv_log")"
+# A credential cooling down after a usage-limit failure is dropped from a
+# profile's pool too, before the hook sees it.
+XDG_STATE_HOME="$(newdir)" bash -c '
+    source "$1/fork-sandbox-lib.sh"
+    fs_claude_cooldown_record "$2" "You have hit your 5-hour limit" >/dev/null
+    PATH="$3:$PATH" fs_resolve_account_profile "$4" "$1" "" true false "" 2>/dev/null
+    printf "%s" "$FS_PROFILE_CLAUDE_CRED"' _ "$script_dir" "$a1" "$hook_bin" "$d" > "$d/cd-choice"
+equals "a profile pool drops a cooled-down credential before asking the hook" \
+    "$a2 / $a2" "$(cat "$argv_log") / $(cat "$d/cd-choice")"
 hook_bin="$(fake_hook pick 'exit 2')"
 contains "hook exit 2 inside a profile is a hard error" "no routable credential" \
     "$(PATH="$hook_bin:$PATH" resolve_err "$d" "" true false)"

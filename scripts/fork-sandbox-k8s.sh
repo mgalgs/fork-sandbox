@@ -7508,6 +7508,14 @@ cmd_submit() {
                 exit 1
             fi
         fi
+        # An explicitly chosen credential is never refused over a
+        # usage-limit cooldown, only warned about. fork-sandbox.sh --k8s
+        # already warned on its side of the forward (it sets
+        # FORK_SANDBOX_CLAUDE_CREDENTIALS_VIA), so only a direct call does.
+        if [[ "$claude_credentials_via" != balance \
+            && -z "${FORK_SANDBOX_CLAUDE_CREDENTIALS_VIA:-}" ]]; then
+            fs_claude_cooldown_warn_pinned "${claude_credentials_override:-default}"
+        fi
 
         # Refresh the HOST's credential first, before it is even read below,
         # exactly as claude-sandboxed's own pre-step does for a local run:
