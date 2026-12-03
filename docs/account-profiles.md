@@ -10,7 +10,7 @@ explicit `--claude-credentials` is billed to whatever the machine default
 is.
 
 An **account profile** is a named bundle of the logins a run may use: a
-Claude credential pool and, optionally, a codex home. The profile for a run
+Claude credential pool and, optionally, a codex home and an agy key file. The profile for a run
 comes from **who launched it**, not from the repo — some repos are worked
 on for more than one owner and are billed to whoever is doing the work.
 Optional per-repo rules can then **refuse** a launch whose profile is wrong
@@ -29,6 +29,7 @@ anything is created.
 |---|---|
 | `PROFILE_<name>_CLAUDE_POOL` | Required for each profile. Colon-separated absolute credential-file paths, with the same rules as `CLAUDE_CREDENTIAL_POOL` (absolute, no whitespace, no empty entry). |
 | `PROFILE_<name>_CODEX_HOME` | Optional. An absolute directory holding the codex `auth.json` (and `models_cache.json`) — what `CODEX_HOME` means to codex. A profile without one has no codex. |
+| `PROFILE_<name>_AGY_ENV` | Optional. An absolute path (no whitespace) to a file in the [`agy.env`](agy.md#setup) format, holding this profile's Gemini API key. A profile without one has no agy. |
 | `DEFAULT_PROFILE` | Optional. The profile for a launch from a plain shell, cron or CI. Must name a defined profile. |
 | `REPO_RULE` | Optional, repeatable: `<glob> <name>`. See "Repo guard rules". |
 
@@ -53,7 +54,7 @@ as it did before profiles existed.
 
 ## Resolution order
 
-For a run with any claude or codex leg, or an explicit
+For a run with any claude, codex or agy leg, or an explicit
 `--claude-credentials`:
 
 1. **`--claude-credentials <path>`** → the profile containing that path. A
@@ -78,7 +79,7 @@ as for the machine-wide pool; a hook that crashes (any other nonzero exit)
 warns and falls back to the profile's **first** entry — never outside the
 profile.
 
-A run with no claude or codex leg (a pure `pi` run) and no
+A run with no claude, codex or agy leg (a pure `pi` run) and no
 `--claude-credentials` resolves no profile at all.
 
 ## Codex follows the profile
@@ -89,6 +90,17 @@ profile's codex home instead of `${CODEX_HOME:-~/.codex}`: the launcher sets
 `CODEX_HOME` to it for the rest of the launch. A run that would start any
 codex leg under a profile with no codex home is refused at launch, before
 anything is created, naming the profile.
+
+## agy follows the profile
+
+Every agy leg — code, review, maintain, fix, any composed pipeline or preset
+seat — gets its Gemini key from the resolved profile's `AGY_ENV` file: that
+is the file the run's key proxy reads ([agy.md](agy.md#the-key-never-enters-the-sandbox)),
+checked by the same rules as `agy.env`, before anything is created, naming
+the file. The machine-wide `agy.env` is not read under profiles, and having
+one is not an error. A run that would start any agy leg under a profile with
+no `AGY_ENV` is refused at launch, before anything is created, naming the
+profile. `--k8s` refuses agy seats outright, profiles or not.
 
 ## Repo guard rules
 
@@ -148,6 +160,7 @@ chain described in [credential-balancing.md](credential-balancing.md).
 # ~/.config/fork-sandbox/profiles.env
 PROFILE_alpha_CLAUDE_POOL=/etc/example-fleet/alpha-1.json:/etc/example-fleet/alpha-2.json
 PROFILE_alpha_CODEX_HOME=/etc/example-fleet/codex-alpha
+PROFILE_alpha_AGY_ENV=/etc/example-fleet/agy-alpha.env
 PROFILE_beta_CLAUDE_POOL=/home/example/.claude/.credentials.json
 DEFAULT_PROFILE=beta
 REPO_RULE=example.com/acme/* alpha
@@ -158,8 +171,10 @@ With `CLAUDE_HEADROOM_HOOK=example` in `claude.env`:
 - From a Claude Code session logged in as `/home/example/.claude/.credentials.json`,
   a run resolves `beta` (via `session`). Forking a repo whose origin is
   `git@example.com:acme/widget.git` is refused (the rule requires `alpha`);
-  a codex leg is refused (`beta` has no codex home).
+  a codex or agy leg is refused (`beta` has no codex home and no agy key
+  file).
 - `--claude-credentials /etc/example-fleet/alpha-2.json` resolves `alpha`
   (via `flag`) and uses that file as given; its codex legs read
-  `/etc/example-fleet/codex-alpha/auth.json`.
+  `/etc/example-fleet/codex-alpha/auth.json`, and its agy legs' key proxy
+  reads `/etc/example-fleet/agy-alpha.env`.
 - From cron, a run resolves `beta` (via `default`).

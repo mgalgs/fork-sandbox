@@ -21,7 +21,9 @@ that would run on a cluster) is refused with a clear error.
    upstream** (below), and must be `https://`. Nothing else may be: the
    launcher refuses an `agy.env` that sets any other key, a missing file or
    key, an `http://` base URL, and a file not owned by you at mode 0600 or
-   stricter, all **before the clone**, naming the file.
+   stricter, all **before the clone**, naming the file. Under
+   [account profiles](account-profiles.md#agy-follows-the-profile) the key
+   file is the resolved profile's `PROFILE_<name>_AGY_ENV` instead.
 3. The host needs `python3` (the key proxy) and, under bwrap, `socat` (the
    bridge).
 
