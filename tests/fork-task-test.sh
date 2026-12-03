@@ -133,7 +133,7 @@ cat > "$stub_bin/tmux" <<'STUB'
 : > "${TMUX_STUB_LOG:?TMUX_STUB_LOG must be set}"
 for a in "$@"; do printf '%s\n' "$a" >> "$TMUX_STUB_LOG"; done
 case "$1" in
-    has-session) exit 1 ;;
+    has-session) exit "${TMUX_STUB_HAS_SESSION_RC:-1}" ;;
     list-sessions) echo "  (none)" ;;
     *)
         eval "${@: -1}" >/dev/null 2>&1
@@ -393,6 +393,36 @@ if [[ "$got" == "$acct_b" ]] && ! grep -q -- "CLAUDE_CONFIG_DIR=$acct_a" "$tmux_
     ok "an explicit --claude-config-dir overrides the inherited one"
 else
     no "an explicit --claude-config-dir overrides the inherited one" \
+        "registry claude_config_dir='$got': $(cat "$err")"
+fi
+
+# --session targets another tmux session, whose windows inherit that
+# session's environment: the caller's CLAUDE_CONFIG_DIR is not injected.
+reg="$tmp/registry-config-session.jsonl"
+: > "$tmux_log"
+CLAUDE_CONFIG_DIR="$acct_a" FORK_TASK_REGISTRY="$reg" TMUX_STUB_HAS_SESSION_RC=0 \
+    "$launcher" --session other "$lineage_project" "$lineage_handoff" > /dev/null 2>"$err"
+got="$(jq -r '.claude_config_dir' "$reg" 2>/dev/null)"
+if [[ -s "$reg" && "$got" == "" ]] && grep -qx -- 'other:' "$tmux_log" \
+    && ! grep -q -- "CLAUDE_CONFIG_DIR=" "$tmux_log"; then
+    ok "--session does not inject the caller's CLAUDE_CONFIG_DIR"
+else
+    no "--session does not inject the caller's CLAUDE_CONFIG_DIR" \
+        "registry claude_config_dir='$got' tmux: $(cat "$tmux_log"): $(cat "$err")"
+fi
+
+# An explicit --claude-config-dir still applies with --session.
+reg="$tmp/registry-config-session-explicit.jsonl"
+: > "$tmux_log"
+CLAUDE_CONFIG_DIR="$acct_a" FORK_TASK_REGISTRY="$reg" TMUX_STUB_HAS_SESSION_RC=0 \
+    "$launcher" --session other --claude-config-dir "$acct_b" \
+    "$lineage_project" "$lineage_handoff" > /dev/null 2>"$err"
+got="$(jq -r '.claude_config_dir' "$reg" 2>/dev/null)"
+if [[ "$got" == "$acct_b" ]] && grep -q -- "CLAUDE_CONFIG_DIR=$acct_b" "$tmux_log" \
+    && ! grep -q -- "CLAUDE_CONFIG_DIR=$acct_a" "$tmux_log"; then
+    ok "--session with an explicit --claude-config-dir uses that dir"
+else
+    no "--session with an explicit --claude-config-dir uses that dir" \
         "registry claude_config_dir='$got': $(cat "$err")"
 fi
 

@@ -46,7 +46,9 @@
 #                         fork-sandbox's --claude-credentials there.
 #                         Defaults to the caller's $CLAUDE_CONFIG_DIR, so a
 #                         fork stays on the caller's account; pass the
-#                         default login's dir to switch back.
+#                         default login's dir to switch back. Not defaulted
+#                         with --session: a window in another tmux session
+#                         inherits that session's environment.
 # --codex-args "...":     extra arguments passed verbatim to the codex CLI
 # --sandboxed:            run the session inside claude-sandboxed, with every
 #                         permission check bypassed. Clones the repo first;
@@ -448,8 +450,11 @@ fi
 
 # A fork keeps the caller's Claude account: the new tmux window gets the
 # tmux server's environment, not ours, so without this a session running on
-# a second login would fork onto the default one.
-if [[ -z "$claude_config_dir" && -n "${CLAUDE_CONFIG_DIR:-}" \
+# a second login would fork onto the default one. That holds only for a
+# window in the caller's own session: --session targets another tmux
+# session, and a window opened there inherits that session's environment
+# like any other window in it, so nothing of ours is injected.
+if [[ -z "$claude_config_dir" && -n "${CLAUDE_CONFIG_DIR:-}" && -z "$session" \
     && "$harness" == "claude" && "$sandboxed" != true ]]; then
     claude_config_dir="$CLAUDE_CONFIG_DIR"
 fi
