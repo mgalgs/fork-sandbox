@@ -438,6 +438,37 @@ else
     no "a write prunes an expired cooldown" "$(cat "$cd_file")"
 fi
 
+# The reset counts from the failure, not from the record: a k8s collect can
+# run hours after the leg died. A failure two hours ago with a fallback
+# (60-minute) cooldown has already expired -- nothing recorded, no warning.
+cd_past=$(( $(date +%s) - 7200 ))
+err="$(fs_claude_cooldown_record "$cd_a" "You've hit your 5-hour limit" "$cd_past" 2>&1 >/dev/null)"; rc=$?
+if (( rc == 1 )) && [[ -z "$err" ]] && jq -e --arg k "$cd_a" 'has($k) | not' "$cd_file" >/dev/null 2>&1; then
+    ok "a reset that passed since the failure records nothing, quietly"
+else
+    no "a reset that passed since the failure records nothing, quietly" "rc=$rc err='$err' $(cat "$cd_file")"
+fi
+# A failure 30 minutes ago: a 60-minute cooldown has 30 minutes left.
+cd_past=$(( $(date +%s) - 1800 ))
+fs_claude_cooldown_record "$cd_a" "You've hit your 5-hour limit" "$cd_past" >/dev/null
+until_a="$(jq -r --arg k "$cd_a" '.[$k].until' "$cd_file" 2>/dev/null)"
+if [[ "$until_a" == "$(( cd_past + 3600 ))" ]]; then
+    ok "the expiry counts from the failure time given"
+else
+    no "the expiry counts from the failure time given" "until='$until_a' want=$(( cd_past + 3600 ))"
+fi
+# A parsed reset 30 minutes after a failure two hours ago has passed: it is
+# not rolled forward a day.
+cd_reset="$(python3 -c 'import datetime as d,sys; t=d.datetime.fromtimestamp(int(sys.argv[1]),d.timezone.utc); print(t.strftime("%-H:%M"))' "$(( $(date +%s) - 5400 ))")"
+cd_past=$(( $(date +%s) - 7200 ))
+cd_d="$(fake_cred "$cd_dir" d.json)"
+fs_claude_cooldown_record "$cd_d" "You've hit your 5-hour limit · resets $cd_reset (UTC)" "$cd_past" >/dev/null; rc=$?
+if (( rc == 1 )) && jq -e --arg k "$cd_d" 'has($k) | not' "$cd_file" >/dev/null 2>&1; then
+    ok "a parsed reset that passed since the failure is not rolled to the next day"
+else
+    no "a parsed reset that passed since the failure is not rolled to the next day" "rc=$rc reset=$cd_reset $(cat "$cd_file")"
+fi
+
 # A corrupt file is a warning, never a failure, and the write replaces it.
 printf 'not json{' > "$cd_file"
 err="$(fs_claude_cooldown_record "$cd_a" "You've hit your 5-hour limit" 2>&1 >/dev/null)"; rc=$?

@@ -3241,7 +3241,10 @@ _fs_claude_cooldown_key() {
 
 # The Python half. Modes:
 #   expiry <now> <message>                  -> "<epoch>\t<iso>\t<parsed|fallback>"
-#   record <file> <tmp> <now> <key> <message> -> writes <tmp>; "<epoch>\t<iso>"
+#   record <file> <tmp> <now> <key> <message> <failed-at>
+#                                           -> writes <tmp>; "<epoch>\t<iso>";
+#                                              exit 3 (nothing written) when
+#                                              the reset already passed
 #   active <file> <now> <key>...            -> "<index>\t<epoch>\t<iso>" per
 #                                              candidate still cooling down
 _fs_claude_cooldown_py() {
@@ -3361,9 +3364,16 @@ if mode == "expiry":
     t, how = expiry(sys.argv[3], now)
     print("%d\t%s\t%s" % (t, iso(t), how))
 elif mode == "record":
-    path, tmp, now, key, message = sys.argv[2:7]
+    path, tmp, now, key, message, failed_at = sys.argv[2:8]
     now = int(now)
-    t, _ = expiry(message, now)
+    # The reset is the next one after the FAILURE, not after now: a k8s
+    # collect can run long after the leg died, and rolling a reset that has
+    # since passed forward a day (or a year, clamped to the cap) would bench
+    # a healthy credential. A failure time in the future is taken as now.
+    failed_at = min(int(failed_at), now) if failed_at else now
+    t, _ = expiry(message, failed_at)
+    if t <= now:
+        sys.exit(3)
     data = {k: v for k, v in load(path).items()
             if (until_of(v) or 0) > now}
     data[key] = {"until": t, "until_iso": iso(t),
@@ -3395,13 +3405,18 @@ fs_claude_cooldown_expiry() {
     _fs_claude_cooldown_py expiry "$1" "$2"
 }
 
-# fs_claude_cooldown_record <credential> <message>: puts <credential> (a
-# path, or empty/"default" for today's default) on a cooldown lasting until
-# the reset <message> names. Prints "<epoch>\t<iso>" of the expiry and
-# returns 0; on any failure prints a warning and returns 1 -- a failed
-# record must never fail the run that hit the limit.
+# fs_claude_cooldown_record <credential> <message> [<failed-at-epoch>]:
+# puts <credential> (a path, or empty/"default" for today's default) on a
+# cooldown lasting until the reset <message> names, counted from
+# <failed-at-epoch> (default now) -- the moment the leg died, which a k8s
+# collect learns well after the fact. Prints "<epoch>\t<iso>" of the expiry
+# and returns 0. Returns 1 having recorded nothing when that expiry has
+# already passed (quietly: the credential has its window back), and on any
+# failure (with a warning) -- a failed record must never fail the run that
+# hit the limit.
 fs_claude_cooldown_record() {
-    local cred="$1" message="$2" file dir key tmp lock_fd now out rc=0
+    local cred="$1" message="$2" failed_at="${3:-}" file dir key tmp lock_fd now out rc=0
+    [[ "$failed_at" =~ ^[0-9]+$ ]] || failed_at=""
     file="$(fs_claude_cooldown_file)"
     dir="$(dirname -- "$file")"
     key="$(_fs_claude_cooldown_key "$cred")"
@@ -3417,7 +3432,7 @@ fs_claude_cooldown_record() {
     fi
     tmp="$(mktemp "$dir/.claude-cooldowns.json.XXXXXX" 2>/dev/null)" || rc=1
     if (( rc == 0 )); then
-        out="$(_fs_claude_cooldown_py record "$file" "$tmp" "$now" "$key" "$message")" || rc=1
+        out="$(_fs_claude_cooldown_py record "$file" "$tmp" "$now" "$key" "$message" "$failed_at")" || rc=$?
     fi
     if (( rc == 0 )) && ! mv -f -- "$tmp" "$file"; then
         rc=1
@@ -3425,6 +3440,7 @@ fs_claude_cooldown_record() {
     [[ -n "${tmp:-}" ]] && rm -f -- "$tmp" 2>/dev/null
     flock -u "$lock_fd" 2>/dev/null || true
     exec {lock_fd}>&- 2>/dev/null || true
+    (( rc == 3 )) && return 1
     if (( rc != 0 )); then
         echo "Warning: could not update $file; the Claude credential cooldown for $key was not recorded." >&2
         return 1

@@ -22893,6 +22893,55 @@ else
     no "a second cooldown keeps the first credential's live one"
 fi
 
+# A legacy pod's continuation leg that died on a usage limit, behind a clean
+# coding leg: collect reads every claude stream it captured, not just
+# events.jsonl, and counts the cooldown from when that stream ended (its
+# mtime), not from the collect.
+rdcolcd3_state="$(newdir)"; tmpdirs+=("$rdcolcd3_state")
+rdcolcd3_rd="$(mktemp -d /var/tmp/claude-scratch/forks/claude-fork-sandbox.fs-k8s-test-cd3.XXXXXX)"
+tmpdirs+=("$rdcolcd3_rd")
+printf 'version=1\nharness=claude\nmodel=sonnet\nPROJECT=%s\nclaude_credentials_source=%s\nclaude_credentials_via=balance\n' \
+    "$proj_dir" "$rdcolcd_cred" > "$rdcolcd3_rd/run.env"
+rdcolcd3_work="$(newdir)"; tmpdirs+=("$rdcolcd3_work")
+jq -cn '{type:"result",subtype:"success",is_error:false,result:"done"}' \
+    > "$rdcolcd3_work/events.jsonl"
+jq -cn '{type:"result",subtype:"success",is_error:true,result:"You have hit your 5-hour limit"}' \
+    > "$rdcolcd3_work/events-continuation-1.jsonl"
+rdcolcd3_failed=$(( $(date +%s) - 1800 ))
+touch -d "@$rdcolcd3_failed" "$rdcolcd3_work/events-continuation-1.jsonl"
+XDG_STATE_HOME="$rdcolcd3_state" K8S_STUB_RUN_COMPLETE=0 K8S_STUB_WORK_DIR="$rdcolcd3_work" \
+    collectstub_collect "$rdcolcd_log" "$rdcolcd_out" \
+    --branch fs-k8s-test-rdcolcd3 --run-dir "$rdcolcd3_rd" "$proj_dir"
+check "collect records a cooldown for a legacy pod's continuation leg, counted from that leg's failure" \
+    "$(( rdcolcd3_failed + 3600 ))" \
+    "$(jq -r --arg k "$rdcolcd_cred" '.[$k].until // empty' "$rdcolcd3_state/fork-sandbox/claude-cooldowns.json" 2>/dev/null)"
+
+# A runner pod whose claude step died two hours before this collect (an
+# adopted run, say): a 60-minute cooldown counted from the failure has
+# already run out, so nothing is recorded -- the reset is not rolled
+# forward from the collect.
+rdcolcd4_state="$(newdir)"; tmpdirs+=("$rdcolcd4_state")
+rdcolcd4_run_dir="$(mktemp -d /var/tmp/claude-scratch/forks/fs-k8s-test-rdcolcd4.XXXXXX)"; tmpdirs+=("$rdcolcd4_run_dir")
+printf 'RUNNER=1\nharness=claude\nmodel=sonnet\nclaude_credentials_source=%s\nclaude_credentials_via=balance\n' \
+    "$rdcolcd_cred" > "$rdcolcd4_run_dir/run.env"
+rdcolcd4_pod_dir="$(newdir)"; tmpdirs+=("$rdcolcd4_pod_dir")
+jq -cn --arg m "You've hit your 5-hour limit" --argjson at "$(( $(date +%s) - 7200 ))" \
+    '{exit_code:1, harness_error:$m, claude_usage_limit_error:$m, claude_usage_limit_at:$at}' \
+    > "$rdcolcd4_pod_dir/summary.json"
+XDG_STATE_HOME="$rdcolcd4_state" K8S_STUB_RUN_COMPLETE=0 \
+    K8S_STUB_RUN_DIR_PULL_PATH="$rdcolcd4_run_dir" K8S_STUB_RUN_DIR_PULL_SRC="$rdcolcd4_pod_dir" \
+    collectstub_collect "$rdcolcd_log" "$rdcolcd_out" \
+    --branch fs-k8s-test-rdcolcd4 --run-dir "$rdcolcd4_run_dir" "$proj_dir"
+check "collect keeps the pod's claude_usage_limit_at" "true" \
+    "$(jq -r '.claude_usage_limit_at | type == "number"' "$rdcolcd4_run_dir/summary.json" 2>/dev/null)"
+if jq -e --arg k "$rdcolcd_cred" 'has($k)' "$rdcolcd4_state/fork-sandbox/claude-cooldowns.json" >/dev/null 2>&1 \
+    || jq -e 'has("claude_credential_cooldown_until")' "$rdcolcd4_run_dir/summary.json" >/dev/null 2>&1; then
+    no "collect records nothing when the reset passed between the failure and the collect" \
+        "$(cat "$rdcolcd4_state/fork-sandbox/claude-cooldowns.json" 2>/dev/null)"
+else
+    ok "collect records nothing when the reset passed between the failure and the collect"
+fi
+
 # A pod that saved a leftover-work patch (see the runner section below):
 # collect must bring uncommitted.patch back as an allowlisted artifact,
 # and the merged summary.json must keep the pod's own uncommitted_patch:

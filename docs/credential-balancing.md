@@ -190,11 +190,17 @@ leg's harness error, in the same process family that balanced:
   dies, so launches still in flight benefit right away.
 - A `--k8s` run, direct or spawned by a cluster postmaster: the pod cannot
   reach the balancing machine's state, so the runner in the pod only reports
-  the message in its `summary.json` (`claude_usage_limit_error`).
+  the message and when the leg died in its `summary.json`
+  (`claude_usage_limit_error`, `claude_usage_limit_at`).
   `fork-sandbox-k8s.sh collect` records the cooldown from that report, on
   the laptop or postmaster that balanced the run. A legacy single-seat
-  claude pod writes no `summary.json`, so collect reads its captured event
-  stream instead. A postmaster pod's state is ephemeral, so its cooldowns
+  claude pod writes no `summary.json`, so collect reads every claude event
+  stream it captured instead (the coding leg's and each continuation
+  leg's, the last leg first), taking the stream's modification time as the
+  moment of failure. Collect can run long after the failure (an adopted
+  run, say), so the expiry still counts from the failure, not from the
+  collect; a reset that has already passed by then records nothing. A
+  postmaster pod's state is ephemeral, so its cooldowns
   are lost when the pod restarts. That is acceptable: the worst case is
   the behaviour without cooldowns.
 

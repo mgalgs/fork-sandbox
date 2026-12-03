@@ -11110,30 +11110,55 @@ fs_record_run_log() {
 }
 
 # k8s_record_claude_cooldown <run_dir> <runner_mode> <harness> \
-#     <claude_credentials_source> <claude_credentials_via> <legacy_events>
+#     <claude_credentials_source> <claude_credentials_via> <legacy_evidence_dir>
 #
 # The k8s half of the Claude credential cooldown (docs/credential-
 # balancing.md, "Cooldown after a usage-limit failure"). A pod cannot reach
 # the balancing machine's state, so the runner in it only reports the
-# usage-limit message in its summary.json (claude_usage_limit_error, kept by
-# collect's allowlist); a legacy single-seat claude pod reports nothing, so
-# its captured events.jsonl is read with the same fs_harness_error a local
-# run uses. Either way, a usage-limit message records a cooldown for the
-# run's resolved credential here, adds claude_credential_cooldown_until to
-# summary.json, and prints one line. Best-effort throughout: a failed
-# record never fails the collect.
+# usage-limit message in its summary.json (claude_usage_limit_error, and
+# the epoch the leg died at, claude_usage_limit_at -- both kept by
+# collect's allowlist). A legacy single-seat claude pod reports nothing, so
+# every claude stream it left in <legacy_evidence_dir> -- the coding leg's
+# events.jsonl and each continuation leg's events-continuation-N.jsonl,
+# never a retried-over events-attempt-N.jsonl -- is read with the same
+# fs_harness_error a local run uses, the last leg first, and the stream's
+# mtime (tar keeps it) stands for the moment it died. Either way, a
+# usage-limit message records a cooldown for the run's resolved credential
+# here, counted from the failure rather than from this collect, which can
+# run long after it (an adopted run): a reset that has passed since records
+# nothing. A recorded one adds claude_credential_cooldown_until to
+# summary.json and prints one line. Best-effort throughout: a failed record
+# never fails the collect.
 k8s_record_claude_cooldown() {
-    local run_dir="$1" runner_mode="$2" harness="$3" cred="$4" via="$5" events="$6"
-    local msg="" out until
+    local run_dir="$1" runner_mode="$2" harness="$3" cred="$4" via="$5" evidence="$6"
+    local msg="" failed_at="" out until f err
     [[ -n "$via" && -s "$run_dir/summary.json" ]] || return 0
     if [[ "$runner_mode" == 1 ]]; then
         msg="$(jq -r '.claude_usage_limit_error // empty | strings' \
             "$run_dir/summary.json" 2>/dev/null || true)"
-    elif [[ "$harness" == claude && -n "$events" && -s "$events" ]]; then
-        msg="$(fs_harness_error claude "$events")"
+        failed_at="$(jq -r '.claude_usage_limit_at // empty | numbers | floor' \
+            "$run_dir/summary.json" 2>/dev/null || true)"
+    elif [[ "$harness" == claude && -n "$evidence" && -d "$evidence" ]]; then
+        local -a streams=()
+        while IFS= read -r f; do
+            streams+=("$f")
+        done < <(find "$evidence" -maxdepth 1 -type f -name 'events-continuation-*.jsonl' 2>/dev/null \
+            | awk -F'events-continuation-' '{ n = $NF; sub(/\.jsonl$/, "", n);
+                if (n ~ /^[0-9]+$/) print n "\t" $0 }' \
+            | sort -t$'\t' -k1,1nr | cut -f2-)
+        streams+=("$evidence/events.jsonl")
+        for f in "${streams[@]}"; do
+            [[ -f "$f" && ! -L "$f" && -s "$f" ]] || continue
+            err="$(fs_harness_error claude "$f")"
+            if fs_claude_usage_limit_error "$err"; then
+                msg="$err"
+                failed_at="$("$FS_STAT" -c '%Y' -- "$f" 2>/dev/null || true)"
+                break
+            fi
+        done
     fi
     fs_claude_usage_limit_error "$msg" || return 0
-    out="$(fs_claude_cooldown_record "${cred:-default}" "$msg")" || return 0
+    out="$(fs_claude_cooldown_record "${cred:-default}" "$msg" "$failed_at")" || return 0
     until="${out#*$'\t'}"
     if jq --arg until "$until" --arg msg "$msg" \
         '.claude_credential_cooldown_until = $until
@@ -11777,6 +11802,7 @@ cmd_collect() {
                                author_email, author_email_unexpected, author_email_deliberate,
                                authorship_normalized,
                                agent_kit, harness_error, claude_usage_limit_error,
+                               claude_usage_limit_at,
                                end_reason,
                                steps, refresh, report_from, finalize, dead_step}
                             | with_entries(select(.value != null))
@@ -12486,12 +12512,12 @@ cmd_collect() {
         # on a cooldown in THIS machine's state -- the machine (laptop or
         # postmaster pod) whose balancer chose it -- before the run log row
         # is appended, so the row carries claude_credential_cooldown_until.
-        local cooldown_events=""
+        local cooldown_evidence=""
         [[ "$runner_mode" != 1 && "$events_capture_ok" == true ]] \
-            && cooldown_events="$evidence_dir/events.jsonl"
+            && cooldown_evidence="$evidence_dir"
         k8s_record_claude_cooldown "$run_dir" "$runner_mode" \
             "$run_log_harness" "$run_log_claude_source" "$run_log_claude_via" \
-            "$cooldown_events"
+            "$cooldown_evidence"
 
         fs_record_run_log "$run_dir"
 

@@ -472,15 +472,19 @@ total_leg_retries=0
 # refuses a usage-limit message (it is a cap, and the same credential
 # fails again).
 claude_usage_limit_error=""
+claude_usage_limit_at=""
 claude_credential_cooldown_until=""
 fs_note_claude_leg_error() {
     local harness="$1" err="$2" out
     [[ "$harness" == claude ]] || return 0
     fs_claude_usage_limit_error "$err" || return 0
     claude_usage_limit_error="$err"
+    # When the leg died: a pod run's collect may record the cooldown long
+    # after, and the reset counts from the failure, not from then.
+    claude_usage_limit_at="$(date +%s)"
     [[ "${runner_in_sandbox:-0}" == 1 ]] && return 0
     [[ -n "${claude_credentials_via:-}" ]] || return 0
-    out="$(fs_claude_cooldown_record "${claude_credentials_source:-default}" "$err")" || return 0
+    out="$(fs_claude_cooldown_record "${claude_credentials_source:-default}" "$err" "$claude_usage_limit_at")" || return 0
     claude_credential_cooldown_until="${out#*$'\t'}"
     printf 'fork-sandbox: Claude credential %s is cooled down until %s (usage limit: %s)\n' \
         "${claude_credentials_source:-default}" "$claude_credential_cooldown_until" "$err" \
@@ -5182,6 +5186,7 @@ jq -n \
     --arg claude_credentials_source "$claude_credentials_source" \
     --arg claude_credentials_via "$claude_credentials_via" \
     --arg claude_usage_limit_error "${claude_usage_limit_error:-}" \
+    --arg claude_usage_limit_at "${claude_usage_limit_at:-}" \
     --arg claude_credential_cooldown_until "${claude_credential_cooldown_until:-}" \
     --arg account_profile "${account_profile:-}" \
     --arg account_profile_via "${account_profile_via:-}" \
@@ -5255,11 +5260,14 @@ jq -n \
         claude_credentials_source: $claude_credentials_source,
         claude_credentials_via: $claude_credentials_via,
     } end)
-    # A claude leg died on a usage limit: the message (what a pod run hands
-    # the k8s collect to record a cooldown from), and, once a cooldown was
-    # recorded, when it expires. Both absent otherwise.
+    # A claude leg died on a usage limit: the message and the epoch it died
+    # at (what a pod run hands the k8s collect to record a cooldown from),
+    # and, once a cooldown was recorded, when it expires. All absent
+    # otherwise.
     + (if $claude_usage_limit_error == "" then {} else
-        {claude_usage_limit_error: $claude_usage_limit_error} end)
+        {claude_usage_limit_error: $claude_usage_limit_error}
+        + (if $claude_usage_limit_at == "" then {} else
+            {claude_usage_limit_at: ($claude_usage_limit_at | tonumber)} end) end)
     + (if $claude_credential_cooldown_until == "" then {} else
         {claude_credential_cooldown_until: $claude_credential_cooldown_until} end)
     # The account profile (docs/account-profiles.md) and how it was chosen:
