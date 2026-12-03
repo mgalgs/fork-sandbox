@@ -3633,13 +3633,15 @@ resolve_model() {
 # before any model is resolved: a codex seat's model check reads the codex
 # home's model cache, and that home is the profile's. Which legs this run
 # has decides whether a profile is needed at all -- a Claude login for a
-# claude leg, a codex login for a codex leg -- over every seat that can
+# claude leg, a codex login for a codex leg, a Gemini key for an agy leg
+# (not on --k8s, which refuses agy seats outright) -- over every seat that can
 # run: a composed pipeline's steps and fix seats, or the legacy shape's
 # implement (unless phantom, see impl_seat_is_phantom below), review,
 # maintainer and fix seats. With no profiles.env this sets
 # FS_PROFILE_VIA=none and every chain below runs exactly as before.
 profile_needs_claude=false
 profile_needs_codex=false
+profile_needs_agy=false
 profile_seats=()
 if [[ "$preset_is_legacy_shaped" != true ]]; then
     for ((profile_k = 1; profile_k <= preset_step_count; profile_k++)); do
@@ -3654,15 +3656,20 @@ fi
 for profile_seat in "${profile_seats[@]}"; do
     [[ "$profile_seat" == claude ]] && profile_needs_claude=true
     [[ "$profile_seat" == codex ]] && profile_needs_codex=true
+    [[ "$profile_seat" == agy && "$k8s_mode" != true ]] && profile_needs_agy=true
 done
 fs_resolve_account_profile "$config_dir" "$script_dir" "$claude_credentials" \
     "$profile_needs_claude" "$profile_needs_codex" \
-    "$($no_repo || printf '%s' "$project_path")" || exit 1
+    "$($no_repo || printf '%s' "$project_path")" "$profile_needs_agy" || exit 1
 account_profile="$FS_PROFILE"
 account_profile_via="$FS_PROFILE_VIA"
 if [[ -n "$FS_PROFILE_CODEX_HOME" ]]; then
     export CODEX_HOME="$FS_PROFILE_CODEX_HOME"
 fi
+# The agy key file every agy leg's proxy reads: the profile's when one was
+# resolved for an agy leg, else empty and the machine-wide agy.env (see the
+# agy arm of fs_resolve_harness).
+account_agy_env="$FS_PROFILE_AGY_ENV"
 # fork-sandbox-k8s.sh's internal handoff, like FORK_SANDBOX_CLAUDE_CREDENTIALS_VIA:
 # a --k8s run forwards the chosen credential as --claude-credentials, and
 # these keep the profile (and how it was chosen) from being re-resolved or
@@ -6037,8 +6044,10 @@ agy)
     # fs_build_sandbox_cmd and docs/agy.md). NEVER the operator's Google
     # login either: agy's own sign-in state (~/.gemini, a keyring, ADC) is
     # not bound or passed, and agy.env may carry only the two keys in
-    # FS_AGY_ENV_KEYS. All of it checked before anything is cloned.
-    agy_env_src="$config_dir/agy.env"
+    # FS_AGY_ENV_KEYS. All of it checked before anything is cloned. Under
+    # account profiles the key file is the resolved profile's
+    # PROFILE_<name>_AGY_ENV, and the machine-wide agy.env is not read.
+    agy_env_src="${account_agy_env:-$config_dir/agy.env}"
     fs_agy_check_env_file "$agy_env_src" || exit 1
     # The proxy reads agy.env itself and holds it to claude-sandboxed's old
     # --env-file rules; say so here, before the clone, rather than in a log.

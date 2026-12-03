@@ -327,6 +327,79 @@ contains "... naming the profile" "'beta'" "$out"
 resolve "$d" "$b1" true false; rc=$?
 equals "a no-codex profile is fine for a run with no codex leg" 0 "$rc"
 
+printf '\n== agy key file ==\n'
+# resolve_agy <cfg> <flag> <needs_claude> <needs_codex> <needs_agy>
+resolve_agy() {
+    fs_resolve_account_profile "$1" "$script_dir" "$2" "$3" "$4" "" "$5"
+}
+resolve_agy_err() {
+    local err rc
+    err="$(resolve_agy "$@" 2>&1 >/dev/null)"; rc=$?
+    printf '%s\nrc=%s' "$err" "$rc"
+}
+d="$(newdir)"; std_fixture "$d"
+install -m 600 /dev/null "$d/agy-alpha.env"
+printf 'GEMINI_API_KEY=fixture-alpha\n' > "$d/agy-alpha.env"
+printf 'PROFILE_alpha_AGY_ENV=%s\n' "$d/agy-alpha.env" >> "$d/profiles.env"
+fs_profiles_load "$d"; rc=$?
+equals "PROFILE_<name>_AGY_ENV parses" "0/$d/agy-alpha.env/" \
+    "$rc/${FS_PROFILE_AGY[alpha]:-}/${FS_PROFILE_AGY[beta]:-}"
+resolve_agy "$d" "$a1" false false true; rc=$?
+equals "an agy leg gets the profile's agy key file" "0/alpha/$d/agy-alpha.env" \
+    "$rc/$FS_PROFILE/$FS_PROFILE_AGY_ENV"
+resolve_agy "$d" "$a1" true false false
+equals "a run with no agy leg is handed no agy key file" "" "$FS_PROFILE_AGY_ENV"
+out="$(resolve_agy_err "$d" "$b1" false false true)"
+contains "an agy leg under a profile with no AGY_ENV is refused" "has no agy key file" "$out"
+contains "... naming the profile" "'beta'" "$out"
+contains "... and the key to set" "PROFILE_beta_AGY_ENV" "$out"
+resolve_agy "$d" "$b1" true false false; rc=$?
+equals "a no-AGY_ENV profile is fine for a run with no agy leg" 0 "$rc"
+
+out="$(resolve_agy_err "$d" "" false false true)"
+contains "a pure agy run resolves a profile: refused with no way to choose one" \
+    "no DEFAULT_PROFILE" "$out"
+resolve_agy "$d" "" false false false; rc=$?
+equals "... while a run with no claude, codex or agy leg resolves nothing" "0/none" \
+    "$rc/$FS_PROFILE_VIA"
+printf 'DEFAULT_PROFILE=alpha\n' >> "$d/profiles.env"
+resolve_agy "$d" "" false false true; rc=$?
+equals "a pure agy run takes DEFAULT_PROFILE's key file" "0/default/alpha/$d/agy-alpha.env/" \
+    "$rc/$FS_PROFILE_VIA/$FS_PROFILE/$FS_PROFILE_AGY_ENV/$FS_PROFILE_CLAUDE_CRED"
+
+# Parsing: the same never-sourced rules as every profile key.
+d="$(newdir)"; std_fixture "$d"
+printf 'PROFILE_alpha_AGY_ENV=relative/agy.env\n' >> "$d/profiles.env"
+out="$(load_err "$d")"
+contains "a relative AGY_ENV is refused" "is not an absolute path" "$out"
+contains "... naming the key" "PROFILE_alpha_AGY_ENV" "$out"
+d="$(newdir)"; std_fixture "$d"
+printf 'PROFILE_alpha_AGY_ENV=%s\n' "$d/has space.env" >> "$d/profiles.env"
+contains "an AGY_ENV with whitespace is refused" "contains whitespace" "$(load_err "$d")"
+d="$(newdir)"; std_fixture "$d"
+printf 'PROFILE_alpha_AGY_ENV=%s\nPROFILE_alpha_AGY_ENV=%s\n' "$d/a.env" "$d/b.env" >> "$d/profiles.env"
+contains "AGY_ENV set twice is refused" "sets PROFILE_alpha_AGY_ENV twice" "$(load_err "$d")"
+
+# Validation: the machine-wide agy.env's rules, naming the profile's file.
+d="$(newdir)"; std_fixture "$d"
+printf 'PROFILE_alpha_AGY_ENV=%s\n' "$d/missing-agy.env" >> "$d/profiles.env"
+out="$(resolve_agy_err "$d" "$a1" false false true)"
+contains "a missing AGY_ENV file is refused for an agy leg" "$d/missing-agy.env not found" "$out"
+resolve_agy "$d" "$a1" true false false; rc=$?
+equals "... but not for a run with no agy leg" 0 "$rc"
+d="$(newdir)"; std_fixture "$d"
+install -m 600 /dev/null "$d/adc.env"
+printf 'GEMINI_API_KEY=k\nGOOGLE_APPLICATION_CREDENTIALS=/x/adc.json\n' > "$d/adc.env"
+printf 'PROFILE_alpha_AGY_ENV=%s\n' "$d/adc.env" >> "$d/profiles.env"
+contains "an AGY_ENV file with a key outside FS_AGY_ENV_KEYS is refused" \
+    "$d/adc.env sets 'GOOGLE_APPLICATION_CREDENTIALS'" "$(resolve_agy_err "$d" "$a1" false false true)"
+d="$(newdir)"; std_fixture "$d"
+install -m 600 /dev/null "$d/keyless.env"
+printf '# nothing\n' > "$d/keyless.env"
+printf 'PROFILE_alpha_AGY_ENV=%s\n' "$d/keyless.env" >> "$d/profiles.env"
+contains "an AGY_ENV file with no GEMINI_API_KEY is refused" \
+    "$d/keyless.env has no GEMINI_API_KEY" "$(resolve_agy_err "$d" "$a1" false false true)"
+
 printf '\n== repo guard rules ==\n'
 d="$(newdir)"; std_fixture "$d"
 {

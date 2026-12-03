@@ -29,6 +29,9 @@
 #     backend that cannot carry a pinned bridge is refused before the clone;
 #   - a missing or keyless agy.env is refused BEFORE the clone and the message
 #     names the file;
+#   - under account profiles every agy leg's proxy reads the resolved
+#     profile's PROFILE_<name>_AGY_ENV, never the machine-wide agy.env, and
+#     a profile with none is refused before anything is created;
 #   - effort: review and maintain seats a --pipeline spec compiles run agy at
 #     --effort high, code seats at agy's default; --effort reaches an agy
 #     code leg and is validated before the clone; a preset's agy-args takes
@@ -617,6 +620,87 @@ after="$(forks_count)"
 check "a world-readable agy.env is refused" 1 "$run_rc"
 contains "the refusal says 0600" "mode 0600" "$run_out"
 check "no run directory for a loose agy.env" "$before" "$after"
+
+printf '== account profiles: agy legs follow the profile ==\n'
+# docs/account-profiles.md. Profile resolution must not see whatever
+# Claude Code session runs this suite: no session tier here.
+saved_claudecode="${CLAUDECODE-}"; saved_cc_sid="${CLAUDE_CODE_SESSION_ID-}"
+unset CLAUDECODE CLAUDE_CODE_SESSION_ID
+PROFILE_KEY=fake-gemini-key-PROFILE-SENTINEL
+prof_cfg="$scratch/prof-cfg"; mkdir -p "$prof_cfg"
+# The machine-wide agy.env stays, carrying the OTHER key: a leg that still
+# read it would reach upstream with $REAL_KEY.
+cp -p "$cfg/agy.env" "$prof_cfg/agy.env"
+printf '{"claudeAiOauth":{"accessToken":"fixture"}}\n' > "$prof_cfg/alpha.json"
+printf '{"claudeAiOauth":{"accessToken":"fixture"}}\n' > "$prof_cfg/beta.json"
+install -m 600 /dev/null "$prof_cfg/agy-alpha.env"
+printf 'GEMINI_API_KEY=%s\nGOOGLE_GEMINI_BASE_URL=https://localhost:%s\n' \
+    "$PROFILE_KEY" "$upstream_port" > "$prof_cfg/agy-alpha.env"
+write_profiles() {
+    {
+        printf 'PROFILE_alpha_CLAUDE_POOL=%s\n' "$prof_cfg/alpha.json"
+        printf 'PROFILE_alpha_AGY_ENV=%s\n' "$prof_cfg/agy-alpha.env"
+        printf 'PROFILE_beta_CLAUDE_POOL=%s\n' "$prof_cfg/beta.json"
+        [[ -z "${1:-}" ]] || printf 'DEFAULT_PROFILE=%s\n' "$1"
+    } > "$prof_cfg/profiles.env"
+}
+
+write_profiles alpha
+run_agy success "$prof_cfg" --harness agy --model neon
+check "an agy run under a profile with AGY_ENV succeeds" 0 "$run_rc"
+if [[ -n "$run_rd" ]]; then
+    contains "the run's proxy is pointed at the profile's key file" \
+        "agy_env_src=$prof_cfg/agy-alpha.env" "$(cat "$run_rd/run.sh")"
+    check "...and upstream gets the profile's key" "$PROFILE_KEY" \
+        "$(tail -1 "$upstream_log" | jq -r '.headers["x-goog-api-key"]')"
+    lacks "...never the machine-wide agy.env's" "$REAL_KEY" "$(cat "$upstream_log")"
+    contains "a pure agy run records the resolved profile" "account_profile=alpha" \
+        "$(cat "$run_rd/run.env")"
+    lacks "the profile's key file is not handed to the sandbox" "agy-alpha.env" "$(cat "$argv_log")"
+else
+    no "an agy run under a profile with AGY_ENV leaves a run directory" "$run_out"
+fi
+
+write_profiles beta
+for shape in "--harness agy --model neon" \
+    "--harness claude --review-loop 1 --review-harness agy --review-model neon"; do
+    : > "$agy_log"
+    before="$(forks_count)"
+    # shellcheck disable=SC2086 # $shape is a deliberate word list
+    run_agy success "$prof_cfg" $shape
+    after="$(forks_count)"
+    check "$shape under a profile with no AGY_ENV: refused" 1 "$run_rc"
+    contains "$shape: the refusal names the profile" "'beta' (chosen by default) has no agy key file" "$run_out"
+    check "$shape: no run directory" "$before" "$after"
+    check "$shape: agy never ran" "" "$(cat "$agy_log")"
+done
+
+write_profiles
+before="$(forks_count)"
+run_agy success "$prof_cfg" --harness agy --model neon
+after="$(forks_count)"
+check "a pure agy run with no way to choose a profile is refused" 1 "$run_rc"
+contains "...as a pure codex run would be" "no DEFAULT_PROFILE" "$run_out"
+check "...before any run directory" "$before" "$after"
+
+write_profiles alpha
+rm -f "$prof_cfg/agy-alpha.env"
+before="$(forks_count)"
+run_agy success "$prof_cfg" --harness agy --model neon
+after="$(forks_count)"
+check "a profile's missing AGY_ENV file is refused" 1 "$run_rc"
+contains "...naming the file" "$prof_cfg/agy-alpha.env not found" "$run_out"
+check "...before any run directory" "$before" "$after"
+
+run_agy success "$cfg" --harness agy --model neon
+if [[ -n "$run_rd" ]]; then
+    contains "with no profiles.env the proxy still reads the machine-wide agy.env" \
+        "agy_env_src=$cfg/agy.env" "$(cat "$run_rd/run.sh")"
+else
+    no "a no-profiles agy run leaves a run directory" "$run_out"
+fi
+[[ -n "$saved_claudecode" ]] && export CLAUDECODE="$saved_claudecode"
+[[ -n "$saved_cc_sid" ]] && export CLAUDE_CODE_SESSION_ID="$saved_cc_sid"
 
 printf '== --sandbox-args --unpin-egress is refused for any agy seat ==\n'
 # The real claude-sandboxed refuses --bridge beside --unpin-egress (the

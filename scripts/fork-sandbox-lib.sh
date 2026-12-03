@@ -3524,6 +3524,7 @@ fs_claude_cooldown_warn_pinned() {
 #
 #   PROFILE_<name>_CLAUDE_POOL=/abs/a.json[:/abs/b.json...]   (required)
 #   PROFILE_<name>_CODEX_HOME=/abs/dir                        (optional)
+#   PROFILE_<name>_AGY_ENV=/abs/agy.env                       (optional)
 #   DEFAULT_PROFILE=<name>                                    (optional)
 #   REPO_RULE=<glob> <name>                                   (repeatable)
 #
@@ -3547,6 +3548,7 @@ _fs_profile_exists() {
 #   FS_PROFILE_NAMES        names, in order of first appearance
 #   FS_PROFILE_POOL[name]   the colon-separated Claude pool
 #   FS_PROFILE_CODEX[name]  the codex home, or empty
+#   FS_PROFILE_AGY[name]    the agy key file (agy.env format), or empty
 #   FS_PROFILE_OF[canon]    profile owning a canonicalized pool path
 #   FS_PROFILE_DEFAULT      DEFAULT_PROFILE, or empty
 #   FS_PROFILE_RULE_GLOBS / FS_PROFILE_RULE_NAMES   REPO_RULE lines, in order
@@ -3559,7 +3561,7 @@ fs_profiles_load() {
     local claude_env="$config_dir/claude.env"
     FS_PROFILES_ACTIVE=0
     FS_PROFILE_NAMES=()
-    declare -gA FS_PROFILE_POOL=() FS_PROFILE_CODEX=() FS_PROFILE_OF=()
+    declare -gA FS_PROFILE_POOL=() FS_PROFILE_CODEX=() FS_PROFILE_AGY=() FS_PROFILE_OF=()
     FS_PROFILE_DEFAULT=""
     FS_PROFILE_RULE_GLOBS=()
     FS_PROFILE_RULE_NAMES=()
@@ -3616,13 +3618,13 @@ fs_profiles_load() {
             default_seen=true
             continue
         fi
-        if [[ "$key" =~ ^PROFILE_(.+)_(CLAUDE_POOL|CODEX_HOME)$ ]]; then
+        if [[ "$key" =~ ^PROFILE_(.+)_(CLAUDE_POOL|CODEX_HOME|AGY_ENV)$ ]]; then
             name="${BASH_REMATCH[1]}"
             field="${BASH_REMATCH[2]}"
         else
             echo "Error: $file line $lineno: unknown key '$key'. Known keys:" >&2
             echo "PROFILE_<name>_CLAUDE_POOL, PROFILE_<name>_CODEX_HOME," >&2
-            echo "DEFAULT_PROFILE, REPO_RULE." >&2
+            echo "PROFILE_<name>_AGY_ENV, DEFAULT_PROFILE, REPO_RULE." >&2
             return 1
         fi
         if [[ ! "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
@@ -3643,7 +3645,18 @@ fs_profiles_load() {
                 return 1
             fi
             fs_reject_unsafe_chars "$value" || return 1
-            FS_PROFILE_CODEX[$name]="$value"
+            if [[ "$field" == CODEX_HOME ]]; then
+                FS_PROFILE_CODEX[$name]="$value"
+            else
+                if [[ "$value" =~ [[:space:]] ]]; then
+                    echo "Error: $file line $lineno: $key='$value' contains whitespace." >&2
+                    return 1
+                fi
+                # Its contents are checked (fs_agy_check_env_file) only when
+                # a run with an agy leg resolves this profile, as the
+                # machine-wide agy.env is only when an agy seat resolves.
+                FS_PROFILE_AGY[$name]="$value"
+            fi
         fi
     done < "$file"
 
@@ -3785,6 +3798,7 @@ fs_normalize_remote_url() {
 
 # fs_resolve_account_profile <config_dir> <script_dir> <flag_credential>
 #                            <needs_claude> <needs_codex> <project_path>
+#                            [<needs_agy>]
 #
 # The one place a run's account profile is chosen. Sets:
 #   FS_PROFILE              the profile name, or empty
@@ -3792,10 +3806,12 @@ fs_normalize_remote_url() {
 #   FS_PROFILE_CLAUDE_CRED  the Claude credential (absolute, existing), or empty
 #   FS_PROFILE_CLAUDE_VIA   flag | balance | profile | default
 #   FS_PROFILE_CODEX_HOME   the profile's codex home, or empty
+#   FS_PROFILE_AGY_ENV      the profile's agy key file, set only for a run
+#                           with an agy leg (<needs_agy> true), else empty
 #
 # FS_PROFILE_VIA=none -- no profiles.env, a pod (see _fs_profiles_in_pod),
-# or a run whose legs use neither a Claude nor a codex login and that pins
-# no credential -- means the caller runs its pre-profile chain unchanged.
+# or a run whose legs use no Claude, codex or agy login and that pins no
+# credential -- means the caller runs its pre-profile chain unchanged.
 #
 # Resolution order (docs/account-profiles.md): an explicit
 # --claude-credentials picks the profile containing it; else a Claude Code
@@ -3805,22 +3821,24 @@ fs_normalize_remote_url() {
 # by CLAUDE_HEADROOM_HOOK (one entry needs no hook). A hook that crashes
 # falls back to the profile's first entry -- never outside the profile.
 # Then the repo guard rules (fs_profile_repo_guard) and, for a run with a
-# codex leg, the profile's codex home are checked.
+# codex leg, the profile's codex home are checked, and for a run with an
+# agy leg, the profile's agy key file (fs_agy_check_env_file).
 #
 # Returns 1 with the error on stderr on any refusal; the caller exits.
 # shellcheck disable=SC2034  # FS_PROFILE_* are this function's outputs
 fs_resolve_account_profile() {
     local config_dir="$1" script_dir="$2" flag_cred="$3"
-    local needs_claude="$4" needs_codex="$5" project_path="$6"
+    local needs_claude="$4" needs_codex="$5" project_path="$6" needs_agy="${7:-false}"
     FS_PROFILE=""
     FS_PROFILE_VIA="none"
     FS_PROFILE_CLAUDE_CRED=""
     FS_PROFILE_CLAUDE_VIA="default"
     FS_PROFILE_CODEX_HOME=""
+    FS_PROFILE_AGY_ENV=""
     fs_profiles_load "$config_dir" || return 1
     (( FS_PROFILES_ACTIVE )) || return 0
-    [[ -n "$flag_cred" || "$needs_claude" == true || "$needs_codex" == true ]] \
-        || return 0
+    [[ -n "$flag_cred" || "$needs_claude" == true || "$needs_codex" == true \
+        || "$needs_agy" == true ]] || return 0
 
     local file="$config_dir/$FS_PROFILES_FILE_NAME" canon
     if [[ -n "$flag_cred" ]]; then
@@ -3867,6 +3885,18 @@ fs_resolve_account_profile() {
         echo "Set PROFILE_${FS_PROFILE}_CODEX_HOME in $file, or run the" >&2
         echo "codex seats under a profile that has one." >&2
         return 1
+    fi
+
+    if [[ "$needs_agy" == true ]]; then
+        FS_PROFILE_AGY_ENV="${FS_PROFILE_AGY[$FS_PROFILE]:-}"
+        if [[ -z "$FS_PROFILE_AGY_ENV" ]]; then
+            echo "Error: this run has an agy leg, but account profile" >&2
+            echo "'$FS_PROFILE' (chosen by $FS_PROFILE_VIA) has no agy key file." >&2
+            echo "Set PROFILE_${FS_PROFILE}_AGY_ENV in $file, or run the" >&2
+            echo "agy seats under a profile that has one." >&2
+            return 1
+        fi
+        fs_agy_check_env_file "$FS_PROFILE_AGY_ENV" || return 1
     fi
 
     if [[ -n "$flag_cred" ]]; then
