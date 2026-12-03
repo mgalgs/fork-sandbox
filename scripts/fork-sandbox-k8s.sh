@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # fork-sandbox-k8s.sh -- run a sandboxed agent as a Kubernetes Job
 #
-# Usage: fork-sandbox-k8s.sh install [--dry-run]
+# Usage: fork-sandbox-k8s.sh [--cluster NAME] <verb> ...   (every verb below)
+#        fork-sandbox-k8s.sh install [--dry-run]
 #        fork-sandbox-k8s.sh install [--dry-run] --postmaster [--image REF]
 #                            [--rotate-team-token]
 #        fork-sandbox-k8s.sh upgrade-postmaster [--timeout DURATION]
@@ -693,7 +694,19 @@
 # address, and none of those belong hardcoded regardless. They are read at
 # runtime from ~/.config/fork-sandbox/k8s.env, one NAME=VALUE per line,
 # following the pattern fork-sandbox.sh already uses for pi.env and
-# model.env:
+# model.env.
+#
+# --cluster NAME, the one global option (before the verb), or
+# FORK_SANDBOX_K8S_CLUSTER=NAME, which --cluster overrides, reads
+# k8s-NAME.env from the same directory instead, for an operator with more
+# than one cluster; every other file there stays shared. NAME is a DNS
+# label: lowercase letters, digits and '-', at most 63. Unset or empty is
+# the default cluster, k8s.env, exactly as before. submit records a named
+# cluster as K8S_CLUSTER=NAME in run.env, and every verb that reads an
+# existing run directory (adopt, resume, collect/wait --run-dir, peek)
+# refuses one recorded under a different cluster -- absent means the
+# default -- naming the --cluster to pass. It never switches on its own. See
+# "Several clusters" in docs/kubernetes-runs.md. The keys, in either file:
 #
 #   K8S_CONTEXT=          kubectl --context value. REQUIRED, never
 #                         defaulted -- a wrong-cluster write is the failure
@@ -1270,6 +1283,24 @@ usage() {
     sed -n '2,/^[^#]/{ /^#/s/^# \?//p }' "$0"
 }
 
+# The one global option, --cluster NAME, comes before the verb and
+# overrides FORK_SANDBOX_K8S_CLUSTER. It is parsed here, ahead of the
+# config load below, because it picks which file that load reads. Once
+# given, it is exported, so every process this one spawns (upgrade-
+# postmaster's own re-invocations, keepers, helpers) targets the same
+# cluster.
+case "${1-}" in
+    --cluster)
+        [[ $# -ge 2 ]] || { echo "Error: --cluster requires a cluster name." >&2; exit 1; }
+        export FORK_SANDBOX_K8S_CLUSTER="$2"
+        shift 2
+        ;;
+    --cluster=*)
+        export FORK_SANDBOX_K8S_CLUSTER="${1#--cluster=}"
+        shift
+        ;;
+esac
+
 if [[ "${1-}" == -h || "${1-}" == --help ]]; then
     usage
     exit 0
@@ -1278,7 +1309,49 @@ fi
 fs_require_gnu_tools || exit 1
 
 config_dir="${FORK_SANDBOX_CONFIG_DIR:-$HOME/.config/fork-sandbox}"
-k8s_env="$config_dir/k8s.env"
+# The selected cluster: empty is the default cluster, read from k8s.env
+# exactly as before this option existed; a name reads k8s-NAME.env instead.
+# Nothing else in $config_dir is per-cluster. The name becomes part of a
+# path, so it is held to a DNS label's shape: no '/', '.', or anything else.
+k8s_cluster="${FORK_SANDBOX_K8S_CLUSTER-}"
+if [[ -n "$k8s_cluster" ]]; then
+    if (( ${#k8s_cluster} > 63 )) || [[ ! "$k8s_cluster" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+        echo "Error: cluster name '$k8s_cluster' (--cluster or FORK_SANDBOX_K8S_CLUSTER)" >&2
+        echo "is not valid: at most 63 lowercase letters, digits and '-', starting" >&2
+        echo "and ending with a letter or digit." >&2
+        exit 1
+    fi
+    k8s_env="$config_dir/k8s-$k8s_cluster.env"
+else
+    k8s_env="$config_dir/k8s.env"
+fi
+# Spliced into the commands this script prints for an operator to copy, so
+# a pasted command reaches the same cluster. Empty for the default cluster.
+k8s_cluster_hint="${k8s_cluster:+ --cluster $k8s_cluster}"
+
+# k8s_check_run_cluster VERB RUN_DIR: refuse to act on a run directory
+# whose run.env records a different cluster (K8S_CLUSTER=, written by
+# submit; absent means the default cluster) from the one selected now. The
+# config is already loaded by the time a verb sees its run directory, so
+# this refuses rather than switching: acting on the wrong cluster could
+# adopt or reap another cluster's objects of the same name.
+k8s_check_run_cluster() {
+    local verb="$1" run_dir="$2" recorded
+    [[ -f "$run_dir/run.env" ]] || return 0
+    recorded="$(read_env_value "$run_dir/run.env" K8S_CLUSTER || true)"
+    [[ "$recorded" == "$k8s_cluster" ]] && return 0
+    local was="the default cluster" now="the default cluster"
+    [[ -n "$recorded" ]] && was="cluster '$recorded'"
+    [[ -n "$k8s_cluster" ]] && now="cluster '$k8s_cluster'"
+    echo "Error: $verb: $run_dir was submitted to $was," >&2
+    echo "but this invocation targets $now." >&2
+    if [[ -n "$recorded" ]]; then
+        echo "Re-run with --cluster $recorded (fork-sandbox-k8s.sh --cluster $recorded $verb ...)." >&2
+    else
+        echo "Re-run with no --cluster (and FORK_SANDBOX_K8S_CLUSTER unset)." >&2
+    fi
+    exit 1
+}
 pi_env="$config_dir/pi.env"
 claude_env="$config_dir/claude.env"
 
@@ -9169,6 +9242,10 @@ EOF
         printf 'mode=run\n'
         printf 'harness=%s\n' "$harness"
         printf 'network=cluster\n'
+        # The --cluster this run was submitted to, read back by every verb
+        # that acts on this run directory (k8s_check_run_cluster) and by
+        # fork-sandbox-status.sh. Absent for the default cluster.
+        [[ -z "$k8s_cluster" ]] || printf 'K8S_CLUSTER=%s\n' "$k8s_cluster"
         # Read back by fork-sandbox-status.sh in place of a tmux session
         # name, which a cluster run never has: this is the Job/Pod label
         # name (k8s_safe_name, the same derivation every management verb
@@ -9382,7 +9459,7 @@ EOF
             echo "most likely a stale grant a previous run on branch '$branch'" >&2
             echo "left behind. Reusing it here would silently widen this run's" >&2
             echo "egress to whatever that grant named. Remove it first:" >&2
-            echo "  fork-sandbox-k8s.sh rm --branch $branch" >&2
+            echo "  fork-sandbox-k8s.sh${k8s_cluster_hint} rm --branch $branch" >&2
             exit 1
         fi
     fi
@@ -9757,7 +9834,7 @@ EOF
     trap - EXIT
 
     echo "fork-sandbox-k8s: submitted. branch=$branch pod=$pod_name" >&2
-    echo "fork-sandbox-k8s: fetch with: fork-sandbox-k8s.sh fetch --branch $branch $project_path" >&2
+    echo "fork-sandbox-k8s: fetch with: fork-sandbox-k8s.sh${k8s_cluster_hint} fetch --branch $branch $project_path" >&2
 }
 
 # Printed only after the bare `submit` verb (see the dispatch case at the
@@ -10181,6 +10258,7 @@ cmd_peek() {
     local env_file="$run_dir/run.env"
     [[ -f "$env_file" ]] \
         || { echo "Error: peek: $run_dir has no run.env; not a fork-sandbox-k8s run directory." >&2; exit 1; }
+    k8s_check_run_cluster peek "$run_dir"
 
     local branch runner scan_dir handoff_dir=""
     branch="$(read_env_value "$env_file" BRANCH || true)"
@@ -10756,6 +10834,7 @@ cmd_wait() {
         esac
     done
     [[ -n "$branch" ]] || { echo "Error: wait requires --branch." >&2; exit 1; }
+    [[ -z "$run_dir" ]] || k8s_check_run_cluster wait "$run_dir"
     fs_reject_unsafe_chars "$branch" || exit 1
     if [[ ! "$timeout" =~ ^[0-9]+$ ]]; then
         echo "Error: --timeout must be a whole number of seconds, got '$timeout'." >&2
@@ -10942,7 +11021,7 @@ cmd_wait() {
             echo "  kubectl --context=$K8S_CONTEXT -n $K8S_NAMESPACE describe pod $pod_name" >&2
             echo "fork-sandbox-k8s: the job and pod are left in place for" >&2
             echo "inspection. Remove them with:" >&2
-            echo "  fork-sandbox-k8s.sh rm --branch $branch" >&2
+            echo "  fork-sandbox-k8s.sh${k8s_cluster_hint} rm --branch $branch" >&2
             [[ "$probe" == true ]] || { wait_terminal_teardown=true; k8s_capture_failed_agent_log "$pod_name" "$run_dir" false; }
             exit 2
         fi
@@ -10958,7 +11037,7 @@ cmd_wait() {
             echo "If the branch was not fetched before the container exited, the" >&2
             echo "work cannot be recovered through fetch. Remove the job and pod" >&2
             echo "with:" >&2
-            echo "  fork-sandbox-k8s.sh rm --branch $branch" >&2
+            echo "  fork-sandbox-k8s.sh${k8s_cluster_hint} rm --branch $branch" >&2
             [[ "$probe" == true ]] || wait_terminal_teardown=true
             exit 2
         fi
@@ -10973,7 +11052,7 @@ cmd_wait() {
             echo "  kubectl --context=$K8S_CONTEXT -n $K8S_NAMESPACE describe job $safe_name" >&2
             echo "fork-sandbox-k8s: the job and pod are left in place for" >&2
             echo "inspection. Remove them with:" >&2
-            echo "  fork-sandbox-k8s.sh rm --branch $branch" >&2
+            echo "  fork-sandbox-k8s.sh${k8s_cluster_hint} rm --branch $branch" >&2
             [[ "$probe" == true ]] || { wait_terminal_teardown=true; k8s_capture_failed_agent_log "$pod_name" "$run_dir" false; }
             exit 2
         fi
@@ -10993,10 +11072,10 @@ cmd_wait() {
             echo "'wait --run-dir' or 'resume' is run again. The cluster" >&2
             echo "stops its Job ${K8S_JOB_DEADLINE_GRACE}s past the run's TIMEOUT." >&2
             echo "Fetch by hand once it completes:" >&2
-            echo "  fork-sandbox-k8s.sh fetch --branch $branch${project_path:+ $project_path}" >&2
+            echo "  fork-sandbox-k8s.sh${k8s_cluster_hint} fetch --branch $branch${project_path:+ $project_path}" >&2
             echo "and clean up (job, pod, proxy and token Secret alike)" >&2
             echo "afterwards with:" >&2
-            echo "  fork-sandbox-k8s.sh rm --branch $branch" >&2
+            echo "  fork-sandbox-k8s.sh${k8s_cluster_hint} rm --branch $branch" >&2
             exit 1
         fi
         # Probe mode promises quiet transient waits, so the progress
@@ -11026,9 +11105,9 @@ cmd_wait() {
         echo "malformed run rather than guessing at an exit code." >&2
         echo "Inspect it, then fetch by hand if there is anything worth" >&2
         echo "keeping:" >&2
-        echo "  fork-sandbox-k8s.sh fetch --branch $branch${project_path:+ $project_path}" >&2
+        echo "  fork-sandbox-k8s.sh${k8s_cluster_hint} fetch --branch $branch${project_path:+ $project_path}" >&2
         echo "and clean up afterwards with:" >&2
-        echo "  fork-sandbox-k8s.sh rm --branch $branch" >&2
+        echo "  fork-sandbox-k8s.sh${k8s_cluster_hint} rm --branch $branch" >&2
         [[ "$probe" == true ]] || wait_terminal_teardown=true
         exit 2
     fi
@@ -11214,6 +11293,7 @@ cmd_collect() {
     done
     local project_path="${1:?Usage: fork-sandbox-k8s.sh collect [options] --branch NAME <project-path>}"
     [[ -n "$branch" ]] || { echo "Error: collect requires --branch." >&2; exit 1; }
+    [[ -z "$run_dir" ]] || k8s_check_run_cluster collect "$run_dir"
     fs_reject_unsafe_chars "$branch" || exit 1
     # Nothing else on this path validates the cap (cmd_submit's validation
     # only applies to a run), so a garbage value must not reach the
@@ -12585,7 +12665,7 @@ cmd_collect() {
         echo "fork-sandbox-k8s: *** Proxy credentials were removed." >&2
         echo "fork-sandbox-k8s: ***   $evidence_dir/events.jsonl" >&2
         echo "fork-sandbox-k8s: *** Clean up with:" >&2
-        echo "fork-sandbox-k8s: ***   fork-sandbox-k8s.sh rm --branch $branch" >&2
+        echo "fork-sandbox-k8s: ***   fork-sandbox-k8s.sh${k8s_cluster_hint} rm --branch $branch" >&2
         echo "fork-sandbox-k8s: ################################################" >&2
         # 3, distinct from the agent's exit code (0) and from the wait's
         # 1/2 codes: the agent's work exited 0; the RUN produced nothing.
@@ -12635,7 +12715,7 @@ cmd_collect() {
         echo "fork-sandbox-k8s: *** may still have evidence worth inspecting:" >&2
         echo "fork-sandbox-k8s: ***   kubectl --context=$K8S_CONTEXT -n $K8S_NAMESPACE logs $pod_name" >&2
         echo "fork-sandbox-k8s: *** Remove them by hand when you are done:" >&2
-        echo "fork-sandbox-k8s: ***   fork-sandbox-k8s.sh rm --branch $branch" >&2
+        echo "fork-sandbox-k8s: ***   fork-sandbox-k8s.sh${k8s_cluster_hint} rm --branch $branch" >&2
         echo "fork-sandbox-k8s: ################################################" >&2
         exit 3
     else
@@ -12962,6 +13042,7 @@ cmd_resume() {
         echo "Error: resume: $run_dir has no run.env; nothing to resume." >&2
         exit 1
     }
+    k8s_check_run_cluster resume "$run_dir"
     local branch project outbox_dir outbox_max_bytes review_loop keep rec_timeout submitted_at
     branch="$(read_env_value "$env_file" BRANCH || true)"
     project="$(read_env_value "$env_file" PROJECT || true)"
@@ -13188,6 +13269,7 @@ EOF
         echo "Error: adopt: $run_dir has no run.env; nothing to adopt." >&2
         exit 1
     }
+    k8s_check_run_cluster adopt "$run_dir"
 
     if [[ "$(read_env_value "$env_file" network || true)" != cluster ]]; then
         echo "Error: adopt: $run_dir is not a --k8s run (its run.env has no" >&2

@@ -101,6 +101,9 @@ run_case 'prune passes arguments' $'fork-sandbox-prune.sh\n--dry-run\n--older-th
 run_case 'k8s sub-verb passes through' \
     $'fork-sandbox-k8s.sh\nsubmit\n--branch\nx\nproj\nhandoff' \
     k8s submit --branch x proj handoff
+run_case 'k8s --cluster passes through ahead of the verb' \
+    $'fork-sandbox-k8s.sh\n--cluster\nhome\nadopt\n--run-dir\n/run/dir' \
+    k8s --cluster home adopt --run-dir /run/dir
 run_case 'log passes arguments' $'sandbox-run-log.py\nlist\n--days\n14' \
     log list --days 14
 run_case 'validate-services passes the file through' \

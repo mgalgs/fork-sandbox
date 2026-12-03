@@ -818,6 +818,27 @@ started_at="$(run_env_get started_at)"
 # this key) -- see run_state()'s own use of it for why "cluster" changes
 # how a pid-less run dir is read.
 network="$(run_env_get network)"
+# The named cluster a --k8s run was submitted to (fork-sandbox-k8s.sh
+# --cluster): empty for the default cluster, k8s.env. Picks which config
+# file k8s_orphan_probe reads, and is spliced into the commands printed
+# below so a pasted one reaches the same cluster. Anything not shaped like
+# a cluster name (it becomes part of a path) is dropped here, and the
+# probe then answers "unknown" rather than read the default cluster's file.
+k8s_cluster="$(run_env_get K8S_CLUSTER)"
+k8s_cluster_bad=false
+if [[ -n "$k8s_cluster" ]] && { (( ${#k8s_cluster} > 63 )) \
+    || [[ ! "$k8s_cluster" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; }; then
+    k8s_cluster=""
+    k8s_cluster_bad=true
+fi
+k8s_cluster_opt="${k8s_cluster:+ --cluster $k8s_cluster}"
+# `fork-sandbox adopt DIR` has no room for a global option; the k8s
+# dispatcher verb reaches the same cmd_adopt with one.
+if [[ -n "$k8s_cluster" ]]; then
+    k8s_adopt_cmd="fork-sandbox k8s --cluster $k8s_cluster adopt --run-dir"
+else
+    k8s_adopt_cmd="fork-sandbox adopt"
+fi
 # Older runs recorded a tmux window instead of a session. Fall back to it so a
 # run launched before that change still reports where it went. Empty for a
 # composed --k8s run (network=cluster): it never starts a tmux session at
@@ -920,8 +941,9 @@ elapsed_human() {
 # at all (see run_state()'s own guard below), so an ordinary run's status
 # call never pays for it.
 k8s_orphan_probe() {
-    local cfg="${FORK_SANDBOX_CONFIG_DIR:-$HOME/.config/fork-sandbox}/k8s.env"
+    local cfg="${FORK_SANDBOX_CONFIG_DIR:-$HOME/.config/fork-sandbox}/k8s${k8s_cluster:+-$k8s_cluster}.env"
     local ctx ns safe legacy timeout="${FS_STATUS_K8S_PROBE_TIMEOUT:-3}"
+    [[ "$k8s_cluster_bad" == false ]] || { printf 'unknown'; return; }
     [[ "$timeout" =~ ^[0-9]+$ ]] || timeout=3
     [[ -n "$branch" ]] || { printf 'unknown'; return; }
     [[ -f "$cfg" ]] || { printf 'unknown'; return; }
@@ -1330,9 +1352,9 @@ print_status_block() {
         if [[ "$network" == "cluster" ]]; then
             printf '\nThe host-side k8s client is gone and it never wrote an exit code.\n'
             printf 'The pod may still be running. Collect it with:\n'
-            printf '  fork-sandbox-k8s.sh collect --run-dir %s --branch %s %s\n' \
-                "$run_dir" "$branch" "$origin_repo"
-            printf 'or remove it with: fork-sandbox-k8s.sh rm --branch %s\n' "$branch"
+            printf '  fork-sandbox-k8s.sh%s collect --run-dir %s --branch %s %s\n' \
+                "$k8s_cluster_opt" "$run_dir" "$branch" "$origin_repo"
+            printf 'or remove it with: fork-sandbox-k8s.sh%s rm --branch %s\n' "$k8s_cluster_opt" "$branch"
         else
             printf '\nThe runner process is gone and it never wrote an exit code.\n'
             printf 'The tmux session was probably killed. Nothing was fetched.\n'
@@ -1341,7 +1363,7 @@ print_status_block() {
         printf '\nThe host-side k8s client is gone, but the pod is still running (or\n'
         printf 'idling with a finished sentinel nobody has collected yet). Re-adopt\n'
         printf 'it to finish what the dead driver would have done:\n'
-        printf '  fork-sandbox adopt %s\n' "$run_dir"
+        printf '  %s %s\n' "$k8s_adopt_cmd" "$run_dir"
     fi
 }
 
@@ -1680,9 +1702,9 @@ case "$mode" in
                             "$(elapsed_human)"
                         if [[ "$network" == "cluster" ]]; then
                             printf 'The host-side k8s client is gone. The pod may still be running.\n'
-                            printf 'Collect it with: fork-sandbox-k8s.sh collect --run-dir %s --branch %s %s\n' \
-                                "$run_dir" "$branch" "$origin_repo"
-                            printf 'or remove it with: fork-sandbox-k8s.sh rm --branch %s\n' "$branch"
+                            printf 'Collect it with: fork-sandbox-k8s.sh%s collect --run-dir %s --branch %s %s\n' \
+                                "$k8s_cluster_opt" "$run_dir" "$branch" "$origin_repo"
+                            printf 'or remove it with: fork-sandbox-k8s.sh%s rm --branch %s\n' "$k8s_cluster_opt" "$branch"
                         else
                             printf 'Nothing was fetched. The clone is still at %s\n' "$clone_dir"
                         fi
@@ -1708,7 +1730,7 @@ case "$mode" in
                         printf 'orphaned: the host-side k8s client is gone, but the pod is still\n'
                         printf 'running (or idling with a finished sentinel nobody has collected\n'
                         printf 'yet), after %s. Re-adopt it with:\n' "$(elapsed_human)"
-                        printf '  fork-sandbox adopt %s\n' "$run_dir"
+                        printf '  %s %s\n' "$k8s_adopt_cmd" "$run_dir"
                         print_tail_of_log
                     )"
                     printf '%s\n' "$block"

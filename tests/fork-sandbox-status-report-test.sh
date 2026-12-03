@@ -1444,6 +1444,85 @@ out="$(K8S_PROBE_STUB_POD_JSON='{"items":[{"status":{"phase":"Running"}}]}' \
 [[ "$out" == *"fork-sandbox adopt $rd_new"* ]] \
     || { echo "monitor-terminal's orphaned block did not name the adopt remedy: $out"; exit 1; }
 
+# 31b. A run submitted with --cluster NAME records K8S_CLUSTER=NAME; the
+# probe reads that cluster's k8s-NAME.env (not k8s.env), and every command
+# printed for the operator carries --cluster NAME. The config dir here has
+# ONLY k8s-home.env, with its own context the stub insists on.
+k8s_cl_config_dir="$(mktemp -d /var/tmp/claude-scratch/forks/claude-fork-sandbox.status-k8sclcfg.XXXXXX)"
+k8s_cl_stub_dir="$(mktemp -d /var/tmp/claude-scratch/forks/claude-fork-sandbox.status-k8sclstub.XXXXXX)"
+run_dirs+=("$k8s_cl_config_dir" "$k8s_cl_stub_dir")
+cat > "$k8s_cl_config_dir/k8s-home.env" <<'EOF2'
+K8S_CONTEXT=home-context
+K8S_NAMESPACE=fork-sandbox
+EOF2
+cat > "$k8s_cl_stub_dir/kubectl" <<'STUB'
+#!/usr/bin/env bash
+case " $* " in
+    *" --context=home-context "*" get pod -l job-name="*)
+        printf '%s\n' "$K8S_PROBE_STUB_POD_JSON"
+        ;;
+    *)
+        echo "k8s_orphan_probe test stub: unexpected kubectl call: $*" >&2
+        exit 1
+        ;;
+esac
+STUB
+chmod +x "$k8s_cl_stub_dir/kubectl"
+rd_orphan31="$rd_new"
+new_run_dir
+cat > "$rd_new/run.env" <<EOF2
+version=1
+branch=test-k8s-cluster-orphaned
+origin_repo=/tmp/origin
+clone_dir=/work/clone
+started_at=$(( $(date +%s) - 300 ))
+network=cluster
+K8S_CLUSTER=home
+k8s_client_pid=$dead_pid
+EOF2
+out="$(K8S_PROBE_STUB_POD_JSON='{"items":[{"status":{"phase":"Running"}}]}' \
+    FORK_SANDBOX_CONFIG_DIR="$k8s_cl_config_dir" PATH="$k8s_cl_stub_dir:$PATH" \
+    "$status" "$rd_new" 2>&1)"
+[[ "$out" == "state:    orphaned"* ]] \
+    || { echo "the orphan probe did not read the run's own k8s-home.env: $out"; exit 1; }
+[[ "$out" == *"fork-sandbox k8s --cluster home adopt --run-dir $rd_new"* ]] \
+    || { echo "orphaned status did not carry --cluster home in its adopt remedy: $out"; exit 1; }
+out="$(K8S_PROBE_STUB_POD_JSON='{"items":[{"status":{"phase":"Running"}}]}' \
+    FORK_SANDBOX_CONFIG_DIR="$k8s_cl_config_dir" PATH="$k8s_cl_stub_dir:$PATH" \
+    timeout 10 "$status" --monitor-terminal "$rd_new" 2>&1)"
+[[ "$out" == *"fork-sandbox k8s --cluster home adopt --run-dir $rd_new"* ]] \
+    || { echo "monitor-terminal's orphaned block did not carry --cluster home: $out"; exit 1; }
+# Abandoned (the pod already exited): the collect and rm hints carry it too.
+out="$(K8S_PROBE_STUB_POD_JSON='{"items":[{"status":{"phase":"Failed"}}]}' \
+    FORK_SANDBOX_CONFIG_DIR="$k8s_cl_config_dir" PATH="$k8s_cl_stub_dir:$PATH" \
+    "$status" "$rd_new" 2>&1)"
+[[ "$out" == *"fork-sandbox-k8s.sh --cluster home collect --run-dir $rd_new --branch test-k8s-cluster-orphaned"* \
+    && "$out" == *"fork-sandbox-k8s.sh --cluster home rm --branch test-k8s-cluster-orphaned"* ]] \
+    || { echo "abandoned status hints did not carry --cluster home: $out"; exit 1; }
+out="$(K8S_PROBE_STUB_POD_JSON='{"items":[{"status":{"phase":"Failed"}}]}' \
+    FORK_SANDBOX_CONFIG_DIR="$k8s_cl_config_dir" PATH="$k8s_cl_stub_dir:$PATH" \
+    timeout 10 "$status" --monitor-terminal "$rd_new" 2>&1)"
+[[ "$out" == *"fork-sandbox-k8s.sh --cluster home collect --run-dir $rd_new"* \
+    && "$out" == *"fork-sandbox-k8s.sh --cluster home rm --branch test-k8s-cluster-orphaned"* ]] \
+    || { echo "monitor-terminal's abandoned hints did not carry --cluster home: $out"; exit 1; }
+# A K8S_CLUSTER that is not a cluster name is never turned into a path: the
+# probe cannot ask and keeps today's answer (the stub is never reached).
+sed -i 's/^K8S_CLUSTER=.*/K8S_CLUSTER=..\/home/' "$rd_new/run.env"
+out="$(K8S_PROBE_STUB_POD_JSON='{"items":[{"status":{"phase":"Running"}}]}' \
+    FORK_SANDBOX_CONFIG_DIR="$k8s_cl_config_dir" PATH="$k8s_probe_stub_dir:$PATH" \
+    "$status" "$rd_new" 2>&1)"
+[[ "$out" == "state:    abandoned"* ]] \
+    || { echo "a malformed K8S_CLUSTER was probed anyway: $out"; exit 1; }
+# The default run beside it (no K8S_CLUSTER) still prints the hints exactly
+# as before: no --cluster anywhere.
+sed -i '/^K8S_CLUSTER=/d' "$rd_new/run.env"
+out="$(K8S_PROBE_STUB_POD_JSON='{"items":[{"status":{"phase":"Running"}}]}' \
+    FORK_SANDBOX_CONFIG_DIR="$k8s_probe_config_dir" PATH="$k8s_probe_stub_dir:$PATH" \
+    "$status" "$rd_new" 2>&1)"
+[[ "$out" == *"  fork-sandbox adopt $rd_new"* && "$out" != *"--cluster"* ]] \
+    || { echo "a default-cluster run's status changed: $out"; exit 1; }
+rd_new="$rd_orphan31"
+
 # 32. The same dead driver, but the probe finds the pod already exited:
 # state stays "failed" (unchanged from today, no exit-code was ever
 # written so there is nothing else this could be), and --json now adds a

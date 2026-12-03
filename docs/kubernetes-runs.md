@@ -3366,6 +3366,39 @@ them is mounted in from a per-run ConfigMap `submit` renders, rather than
 compiled into `K8S_IMAGE`. Iterating on any of them needs no image
 rebuild and no registry push — only a re-`submit`.
 
+## Several clusters
+
+`k8s.env` describes one cluster. To run on a second one as well, give it a
+name and its own file beside `k8s.env`, `k8s-<name>.env`, holding the same
+keys. Every other file in `~/.config/fork-sandbox` (claude.env, pi.env,
+profiles, presets) stays shared. A name is a DNS label: lowercase letters,
+digits and `-`, at most 63 characters.
+
+```
+cp ~/.config/fork-sandbox/k8s.env ~/.config/fork-sandbox/k8s-home.env
+$EDITOR ~/.config/fork-sandbox/k8s-home.env      # K8S_CONTEXT, K8S_IMAGE, ...
+fork-sandbox-k8s.sh --cluster home install
+fork-sandbox run --k8s --k8s-cluster home ... <project> <handoff>
+```
+
+`--cluster <name>` is a global option of `fork-sandbox-k8s.sh` (and so of
+`fork-sandbox k8s`), given before the verb; `FORK_SANDBOX_K8S_CLUSTER=<name>`
+does the same, and the flag wins over it. `fork-sandbox run --k8s
+--k8s-cluster <name>` exports that variable, so every `fork-sandbox-k8s.sh`
+the run starts, single-leg or composed, uses the named cluster. With no name
+at all, `k8s.env` is read exactly as before.
+
+A run submitted to a named cluster records `K8S_CLUSTER=<name>` in its
+`run.env` (a default-cluster run records nothing). `adopt`, `resume`,
+`peek`, and `wait`/`collect` given `--run-dir` compare that with the
+cluster selected now and refuse a mismatch, naming what to pass:
+`--cluster <name>`, or no `--cluster` for a default-cluster run. They never
+switch clusters on their own, so a run on one cluster cannot be adopted or
+reaped through another by accident. To adopt a named-cluster run, use
+`fork-sandbox k8s --cluster <name> adopt --run-dir <run-dir>`.
+`fork-sandbox-status.sh` probes the run's own cluster and prints that form,
+and `--cluster <name>` in its `collect` and `rm` hints.
+
 ## Bringing your own image and registry
 
 **A named principle, stated explicitly because it shapes `K8S_IMAGE`:**

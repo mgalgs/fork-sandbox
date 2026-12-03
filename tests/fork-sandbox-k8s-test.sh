@@ -8695,6 +8695,124 @@ else
         "rc=$rc out=$(cat "$adopt_rd_nk8s/adopt.out")"
 fi
 
+printf '\n== --cluster / FORK_SANDBOX_K8S_CLUSTER: per-run cluster selection ==\n'
+# A named cluster reads k8s-NAME.env in place of k8s.env; nothing else in
+# the config dir changes. cl_cfg_named holds ONLY k8s-home.env (no k8s.env),
+# so a call that silently fell back to the default file fails loudly.
+cl_cfg_named="$(newdir)"; tmpdirs+=("$cl_cfg_named")
+cp "$config_dir/k8s.env" "$cl_cfg_named/k8s-home.env"
+install -m 600 "$config_dir/pi.env" "$cl_cfg_named/pi.env"
+[[ ! -f "$config_dir/claude.env" ]] || install -m 600 "$config_dir/claude.env" "$cl_cfg_named/claude.env"
+# cl_cfg_both: the default cluster AND a named one, side by side.
+cl_cfg_both="$(newdir)"; tmpdirs+=("$cl_cfg_both")
+cp -p "$cl_cfg_named"/* "$cl_cfg_both/"
+cp "$config_dir/k8s.env" "$cl_cfg_both/k8s.env"
+cp "$config_dir/k8s.env" "$cl_cfg_both/k8s-lab.env"
+
+# The default path is unchanged: no selection reads k8s.env and records
+# no K8S_CLUSTER (resume_rd_a was submitted with none).
+if ! grep -q '^K8S_CLUSTER' "$resume_env_a"; then
+    ok "a run with no cluster selected records no K8S_CLUSTER in run.env"
+else
+    no "a run with no cluster selected records no K8S_CLUSTER in run.env" "$(grep '^K8S_CLUSTER' "$resume_env_a")"
+fi
+refuses "no cluster selected reads k8s.env, not a named file" "$cl_cfg_named/k8s.env not found" \
+    env FORK_SANDBOX_CONFIG_DIR="$cl_cfg_named" "$k8s_sh" submit --dry-run \
+    --branch fs-k8s-test-cl-default --model moonshotai/kimi-k3 "$proj_dir" "$handoff_file"
+refuses "an empty FORK_SANDBOX_K8S_CLUSTER is the default cluster" "$cl_cfg_named/k8s.env not found" \
+    env FORK_SANDBOX_K8S_CLUSTER= FORK_SANDBOX_CONFIG_DIR="$cl_cfg_named" "$k8s_sh" submit --dry-run \
+    --branch fs-k8s-test-cl-default --model moonshotai/kimi-k3 "$proj_dir" "$handoff_file"
+refuses "a named cluster with no k8s-NAME.env names that file" "$cl_cfg_named/k8s-lab.env not found" \
+    env FORK_SANDBOX_CONFIG_DIR="$cl_cfg_named" "$k8s_sh" --cluster lab submit --dry-run \
+    --branch fs-k8s-test-cl-lab --model moonshotai/kimi-k3 "$proj_dir" "$handoff_file"
+cl_default_render="$(FORK_SANDBOX_CONFIG_DIR="$config_dir" "$k8s_sh" submit --dry-run \
+    --branch fs-k8s-test-cl-render --model moonshotai/kimi-k3 "$proj_dir" "$handoff_file" 2>/dev/null)"
+for cl_how in flag flag= env; do
+    case "$cl_how" in
+        flag) cl_render="$(FORK_SANDBOX_CONFIG_DIR="$cl_cfg_named" "$k8s_sh" --cluster home submit --dry-run \
+            --branch fs-k8s-test-cl-render --model moonshotai/kimi-k3 "$proj_dir" "$handoff_file" 2>/dev/null)" ;;
+        flag=) cl_render="$(FORK_SANDBOX_CONFIG_DIR="$cl_cfg_named" "$k8s_sh" --cluster=home submit --dry-run \
+            --branch fs-k8s-test-cl-render --model moonshotai/kimi-k3 "$proj_dir" "$handoff_file" 2>/dev/null)" ;;
+        env) cl_render="$(FORK_SANDBOX_K8S_CLUSTER=home FORK_SANDBOX_CONFIG_DIR="$cl_cfg_named" "$k8s_sh" submit --dry-run \
+            --branch fs-k8s-test-cl-render --model moonshotai/kimi-k3 "$proj_dir" "$handoff_file" 2>/dev/null)" ;;
+    esac
+    if [[ -n "$cl_render" && "$cl_render" == "$cl_default_render" ]]; then
+        ok "cluster by $cl_how reads k8s-home.env and renders as the same config does from k8s.env"
+    else
+        no "cluster by $cl_how reads k8s-home.env and renders as the same config does from k8s.env" \
+            "$(diff <(printf '%s\n' "$cl_default_render") <(printf '%s\n' "$cl_render") | head -20)"
+    fi
+done
+refuses "--cluster overrides FORK_SANDBOX_K8S_CLUSTER" "$cl_cfg_named/k8s-lab.env not found" \
+    env FORK_SANDBOX_K8S_CLUSTER=home FORK_SANDBOX_CONFIG_DIR="$cl_cfg_named" "$k8s_sh" --cluster lab \
+    submit --dry-run --branch fs-k8s-test-cl-lab --model moonshotai/kimi-k3 "$proj_dir" "$handoff_file"
+for cl_bad in Home ../home home.lab -home home- 'home/x' "$(printf 'a%.0s' {1..64})"; do
+    refuses "cluster name '${cl_bad:0:20}' is refused" "is not valid" \
+        env FORK_SANDBOX_CONFIG_DIR="$cl_cfg_both" "$k8s_sh" --cluster "$cl_bad" submit --dry-run \
+        --branch fs-k8s-test-cl-bad --model moonshotai/kimi-k3 "$proj_dir" "$handoff_file"
+done
+refuses "a bad FORK_SANDBOX_K8S_CLUSTER is refused too" "is not valid" \
+    env FORK_SANDBOX_K8S_CLUSTER=a.b FORK_SANDBOX_CONFIG_DIR="$cl_cfg_both" "$k8s_sh" submit --dry-run \
+    --branch fs-k8s-test-cl-bad --model moonshotai/kimi-k3 "$proj_dir" "$handoff_file"
+refuses "--cluster with no name is refused" "--cluster requires a cluster name" \
+    env FORK_SANDBOX_CONFIG_DIR="$cl_cfg_both" "$k8s_sh" --cluster
+check "a 63-character cluster name is accepted (its file is looked for)" 1 \
+    "$(FORK_SANDBOX_CONFIG_DIR="$cl_cfg_both" "$k8s_sh" --cluster "$(printf 'a%.0s' {1..63})" rm --branch x 2>&1 \
+        | grep -c "k8s-$(printf 'a%.0s' {1..63}).env not found")"
+
+# A real submit to the named cluster records it.
+cl_sub="$(newdir)"; tmpdirs+=("$cl_sub")
+config_dir="$cl_cfg_named" runstub_verb "$cl_sub/submit.log" "$cl_sub/submit.out" --cluster home submit \
+    --branch fs-k8s-test-cl-submit --model moonshotai/kimi-k3 "$proj_dir" "$handoff_file" || true
+cl_rd="$(sed -n 's/^  run dir:  *//p' "$cl_sub/submit.out" | head -1)"
+if [[ -n "$cl_rd" ]] && grep -qx 'K8S_CLUSTER=home' "$cl_rd/run.env"; then
+    ok "submit --cluster home records K8S_CLUSTER=home in run.env"
+else
+    no "submit --cluster home records K8S_CLUSTER=home in run.env" "rd=$cl_rd $(cat "$cl_rd/run.env" 2>/dev/null)"
+fi
+cl_dead_pid="$(bash -c 'echo $$')"
+printf 'k8s_client_pid=%s\n' "$cl_dead_pid" >> "$cl_rd/run.env"
+
+# Every verb that acts on an existing run dir refuses another cluster's,
+# before any kubectl call, naming the flag that would reach it.
+cl_mismatch() {
+    # cl_mismatch LABEL RUN_DIR NEEDLE ARGS... (ARGS: global option, verb, its args)
+    local label="$1" rd="$2" needle="$3" log out rc=0; shift 3
+    log="$(newdir)/kubectl.log"; out="$(newdir)/out"; tmpdirs+=("$(dirname "$log")" "$(dirname "$out")")
+    config_dir="$cl_cfg_both" runstub_verb "$log" "$out" "$@" || rc=$?
+    if (( rc == 1 )) && grep -qF -- "$needle" "$out" && [[ ! -s "$log" ]]; then
+        ok "$label"
+    else
+        no "$label" "rc=$rc out=$(cat "$out") kubectl=$(cat "$log" 2>/dev/null)"
+    fi
+}
+cl_mismatch "adopt refuses a home run with no --cluster, naming --cluster home" \
+    "$cl_rd" "--cluster home" adopt --run-dir "$cl_rd"
+cl_mismatch "resume refuses a home run with no --cluster" \
+    "$cl_rd" "--cluster home" resume --run-dir "$cl_rd"
+cl_mismatch "collect --run-dir refuses a home run with no --cluster" \
+    "$cl_rd" "--cluster home" collect --run-dir "$cl_rd" --branch fs-k8s-test-cl-submit "$proj_dir"
+cl_mismatch "wait --run-dir refuses a home run with no --cluster" \
+    "$cl_rd" "--cluster home" wait --run-dir "$cl_rd" --branch fs-k8s-test-cl-submit
+cl_mismatch "peek refuses a home run with no --cluster" \
+    "$cl_rd" "--cluster home" peek "$cl_rd"
+cl_mismatch "adopt refuses a home run under another named cluster" \
+    "$cl_rd" "--cluster home" --cluster lab adopt --run-dir "$cl_rd"
+cl_mismatch "adopt refuses a default-cluster run under --cluster home, saying no --cluster" \
+    "$resume_rd_a" "no --cluster" --cluster home adopt --run-dir "$resume_rd_a"
+cl_mismatch "resume refuses a default-cluster run under --cluster home" \
+    "$resume_rd_a" "no --cluster" --cluster home resume --run-dir "$resume_rd_a"
+# The matching cluster gets past the guard: adopt drives the run to its end.
+cl_ok_log="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$cl_ok_log")")
+rc=0
+K8S_STUB_RUN_COMPLETE_VALUE=0 K8S_STUB_OUTBOX_RC=0 config_dir="$cl_cfg_both" \
+    runstub_verb "$cl_ok_log" "$cl_rd/adopt.out" --cluster home adopt --run-dir "$cl_rd" || rc=$?
+if (( rc == 0 )) && grep -q 'run complete. branch=fs-k8s-test-cl-submit' "$cl_rd/adopt.out"; then
+    ok "adopt --cluster home drives a home run"
+else
+    no "adopt --cluster home drives a home run" "rc=$rc out=$(cat "$cl_rd/adopt.out")"
+fi
+
 # resume_rd_a (above) already finished -- its exit-code is on disk from the
 # "resume on a completed run collects" case. adopt on it a second time
 # must do nothing: no wait, no collect, no cluster object touched at all.
@@ -13802,6 +13920,38 @@ refuses "--agent-resources without --k8s is refused" \
     "only apply with --k8s" \
     env FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --dry-run \
     --agent-resources cpu=2 unused-project unused-handoff
+refuses "--k8s-cluster without --k8s is refused" \
+    "--k8s-cluster only applies with --k8s" \
+    env FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --dry-run \
+    --k8s-cluster home unused-project unused-handoff
+refuses "--k8s --k8s-cluster with a bad name is refused" \
+    "is not a valid cluster name" \
+    env FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
+    --k8s-cluster Home.lab unused-project unused-handoff
+# --k8s-cluster reaches fork-sandbox-k8s.sh: the render comes from
+# k8s-home.env (its own image) while k8s.env beside it names another.
+fs_cl_cfg="$(newdir)"; tmpdirs+=("$fs_cl_cfg")
+cp "$config_dir/k8s.env" "$fs_cl_cfg/k8s.env"
+sed 's|^K8S_IMAGE=.*|K8S_IMAGE=registry.example/home/fork-sandbox:latest|' \
+    "$config_dir/k8s.env" > "$fs_cl_cfg/k8s-home.env"
+install -m 600 "$config_dir/pi.env" "$fs_cl_cfg/pi.env"
+fs_cl_out="$(FORK_SANDBOX_CONFIG_DIR="$fs_cl_cfg" "$fs_sh" --k8s --dry-run --k8s-cluster home \
+    --harness pi --model moonshotai/kimi-k3 --branch fs-k8s-flag-test-cluster \
+    "$k8s_flag_proj" "$k8s_flag_handoff" 2>&1)"
+if grep -q 'image: registry.example/home/fork-sandbox:latest' <<< "$fs_cl_out"; then
+    ok "--k8s --k8s-cluster home renders from k8s-home.env"
+else
+    no "--k8s --k8s-cluster home renders from k8s-home.env" "$(head -20 <<< "$fs_cl_out")"
+fi
+fs_cl_out="$(FORK_SANDBOX_CONFIG_DIR="$fs_cl_cfg" "$fs_sh" --k8s --dry-run \
+    --harness pi --model moonshotai/kimi-k3 --branch fs-k8s-flag-test-cluster \
+    "$k8s_flag_proj" "$k8s_flag_handoff" 2>&1)"
+if grep -q 'image: registry.example/you/fork-sandbox:latest' <<< "$fs_cl_out" \
+    && ! grep -q 'registry.example/home/' <<< "$fs_cl_out"; then
+    ok "--k8s with no --k8s-cluster still renders from k8s.env"
+else
+    no "--k8s with no --k8s-cluster still renders from k8s.env" "$(head -20 <<< "$fs_cl_out")"
+fi
 refuses "--endpoint with a bad name shape is refused" \
     "takes a name matching" \
     env FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --dry-run \

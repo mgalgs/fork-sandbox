@@ -722,6 +722,12 @@
 #                        thread's author seat the human's pushed commit as
 #                        `upstream` (docs/agent-mail.md, "Upstream moved");
 #                        no preset key sets it. Refused without --k8s.
+# --k8s-cluster <name>:  with --k8s, run on the cluster configured in
+#                        ~/.config/fork-sandbox/k8s-<name>.env instead of
+#                        k8s.env (exported to fork-sandbox-k8s.sh as
+#                        FORK_SANDBOX_K8S_CLUSTER; see its --cluster). Every
+#                        later verb on the run dir needs the same --cluster.
+#                        Refused without --k8s.
 # --outbox-max <size>:   raise the outbox size cap above the default 64 MiB.
 #                        Takes a plain byte count or a size with a K/M/G
 #                        suffix (512K, 256M, 2G). Applies to both the local
@@ -2067,6 +2073,8 @@ k8s_reach_probe_raw=()
 k8s_host_alias_raw=()
 k8s_agent_resources_raw=()
 k8s_extra_refs_raw=()
+k8s_cluster_arg=""
+k8s_cluster_given=false
 outbox_max_arg=""
 network_arg="pinned"
 network_given=false
@@ -2357,6 +2365,11 @@ while [[ "${1:-}" == -* ]]; do
             k8s_extra_refs_raw+=("${2:?--extra-ref requires <name>=<sha>}")
             shift 2
             ;;
+        --k8s-cluster)
+            k8s_cluster_arg="${2:?--k8s-cluster requires a cluster name}"
+            k8s_cluster_given=true
+            shift 2
+            ;;
         --outbox-max)
             outbox_max_arg="${2:?--outbox-max requires a size}"
             shift 2
@@ -2449,6 +2462,27 @@ fi
 if [[ -n "$wait_timeout_arg" ]] && ! $wait_requested; then
     echo "Error: --wait-timeout requires --wait." >&2
     exit 1
+fi
+
+# --k8s-cluster picks which k8s-<name>.env every fork-sandbox-k8s.sh this
+# run starts reads. Checked here, ahead of everything that creates anything,
+# and exported rather than threaded through each argv: the single-leg exec,
+# the composed run's own exec and anything either spawns all inherit it.
+# fork-sandbox-k8s.sh checks the name too; this copy only refuses earlier.
+if [[ "$k8s_cluster_given" == true ]]; then
+    if [[ "$k8s_mode" != true ]]; then
+        echo "Error: --k8s-cluster only applies with --k8s, which passes it on" >&2
+        echo "to fork-sandbox-k8s.sh. Add --k8s, or drop the flag." >&2
+        exit 1
+    fi
+    if (( ${#k8s_cluster_arg} > 63 )) \
+        || [[ ! "$k8s_cluster_arg" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+        echo "Error: --k8s-cluster '$k8s_cluster_arg' is not a valid cluster name:" >&2
+        echo "at most 63 lowercase letters, digits and '-', starting and ending" >&2
+        echo "with a letter or digit." >&2
+        exit 1
+    fi
+    export FORK_SANDBOX_K8S_CLUSTER="$k8s_cluster_arg"
 fi
 
 # Both populate /work/context in a pod, so they cannot be combined. Checked
