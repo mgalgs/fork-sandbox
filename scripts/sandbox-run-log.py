@@ -80,6 +80,13 @@ Claude credential attribution (claude_credentials_source, claude_credentials_via
   account profiles (docs/account-profiles.md) `profile` also appears: the
   profile's single credential, or its first after a crashed hook.
 
+Claude credential cooldown (claude_credential_cooldown_until):
+  Present only when a claude leg of the run died on a usage-limit error and
+  the run's credential was put on a cooldown: the ISO UTC time the cooldown
+  expires (the reset the error named, or 60 minutes when it named none).
+  Until then the balancer offers that credential to no headroom hook -- see
+  docs/credential-balancing.md.
+
 Account profile (account_profile, account_profile_via):
   Which account profile the run was billed under, and how it was chosen:
   `flag` (the profile holding --claude-credentials), `session` (the profile
@@ -324,6 +331,7 @@ SUMMARY_FIELDS = [
     "duration_seconds",
     "claude_credentials_source",
     "claude_credentials_via",
+    "claude_credential_cooldown_until",
     "account_profile",
     "account_profile_via",
     "end_reason",

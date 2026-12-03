@@ -459,6 +459,34 @@ IFS=' ' read -r -a FS_LEG_RETRY_DELAYS_ARR <<< "${FS_LEG_RETRY_DELAYS:-30 120}"
 # leg's own record.
 total_leg_retries=0
 
+# A claude leg that dies on a usage-limit error ("You've hit your 5-hour
+# limit · resets ...") puts this run's Claude credential on a cooldown, so
+# the balancer stops choosing it until the window resets (see "Claude
+# credential cooldowns" in fork-sandbox-lib.sh and
+# docs/credential-balancing.md). A local run records it here, at once, in
+# the launcher's own state file, so launches still in flight beside this
+# one benefit before it even ends. A pod run cannot reach the state of the
+# machine that balanced it: it only reports the message in summary.json
+# (claude_usage_limit_error), and fork-sandbox-k8s.sh's collect records the
+# cooldown from there. Never retried: fs_leg_error_retryable already
+# refuses a usage-limit message (it is a cap, and the same credential
+# fails again).
+claude_usage_limit_error=""
+claude_credential_cooldown_until=""
+fs_note_claude_leg_error() {
+    local harness="$1" err="$2" out
+    [[ "$harness" == claude ]] || return 0
+    fs_claude_usage_limit_error "$err" || return 0
+    claude_usage_limit_error="$err"
+    [[ "${runner_in_sandbox:-0}" == 1 ]] && return 0
+    [[ -n "${claude_credentials_via:-}" ]] || return 0
+    out="$(fs_claude_cooldown_record "${claude_credentials_source:-default}" "$err")" || return 0
+    claude_credential_cooldown_until="${out#*$'\t'}"
+    printf 'fork-sandbox: Claude credential %s is cooled down until %s (usage limit: %s)\n' \
+        "${claude_credentials_source:-default}" "$claude_credential_cooldown_until" "$err" \
+        | tee -a "$sandbox_log" >&2
+}
+
 # fs_leg_error_retryable is in fork-sandbox-lib.sh, shared with the k8s
 # entrypoint's own claude-leg retry.
 
@@ -572,6 +600,7 @@ fs_run_claude_leg_with_retry() {
             printf 'fork-sandbox: %s failed after %s retries\n' "$desc" "$num_delays" >> "$sandbox_log"
         fi
     fi
+    [[ "$rc" != 0 ]] && fs_note_claude_leg_error "$harness" "$err"
     if (( fs_retry_count > 0 )) && [[ -n "$fmt" ]]; then
         local f cost_i
         for f in "$events_file".attempt*; do
@@ -4789,6 +4818,10 @@ loop_findings() {
     if [[ -n "$run_error" ]]; then
         printf 'error:     %s\n' "$run_error"
     fi
+    if [[ -n "${claude_credential_cooldown_until:-}" ]]; then
+        printf 'cooldown:  Claude credential %s cooled down until %s\n' \
+            "${claude_credentials_source:-default}" "$claude_credential_cooldown_until"
+    fi
     printf 'commits:   %s\n' "$n_commits"
     if [[ -n "$run_cost_fmt" ]]; then
         printf 'cost:      $%s\n' "$run_cost_fmt"
@@ -5148,6 +5181,8 @@ jq -n \
     --arg session_id "$session_id_json" \
     --arg claude_credentials_source "$claude_credentials_source" \
     --arg claude_credentials_via "$claude_credentials_via" \
+    --arg claude_usage_limit_error "${claude_usage_limit_error:-}" \
+    --arg claude_credential_cooldown_until "${claude_credential_cooldown_until:-}" \
     --arg account_profile "${account_profile:-}" \
     --arg account_profile_via "${account_profile_via:-}" \
     --arg end_reason "${end_reason:-}" \
@@ -5220,6 +5255,13 @@ jq -n \
         claude_credentials_source: $claude_credentials_source,
         claude_credentials_via: $claude_credentials_via,
     } end)
+    # A claude leg died on a usage limit: the message (what a pod run hands
+    # the k8s collect to record a cooldown from), and, once a cooldown was
+    # recorded, when it expires. Both absent otherwise.
+    + (if $claude_usage_limit_error == "" then {} else
+        {claude_usage_limit_error: $claude_usage_limit_error} end)
+    + (if $claude_credential_cooldown_until == "" then {} else
+        {claude_credential_cooldown_until: $claude_credential_cooldown_until} end)
     # The account profile (docs/account-profiles.md) and how it was chosen:
     # present on every run whose run.sh carries it, account_profile null
     # when via is "none". A name, never token material.

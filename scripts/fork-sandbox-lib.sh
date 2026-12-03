@@ -3171,6 +3171,260 @@ _fs_headroom_ask() {
     return 3
 }
 
+# --- Claude credential cooldowns ---------------------------------------------
+#
+# A headroom hook usually reads a cached quota reading that can be minutes
+# old, so a burst of launches can all be balanced onto a credential whose
+# usage window has just filled -- each one then dies seconds after start on
+# "You've hit your 5-hour limit · resets 3:30am (America/Los_Angeles)", and
+# nothing tells the balancer. These helpers close that loop: when a claude
+# leg dies on a usage-limit error, the credential that run used is put on a
+# cooldown until its window resets, and the balancer drops cooled-down
+# candidates before it asks the hook. See docs/credential-balancing.md,
+# "Cooldown after a usage-limit failure".
+#
+# State is one per-user JSON object on the machine that balances, beside
+# this repo's other per-user state:
+#
+#   { "<canonical credential path>":
+#       {"until": <epoch>, "until_iso": "...Z", "message": "...",
+#        "recorded_at": <epoch>} }
+#
+# Writes serialize on an flock of "<file>.lock" and land by temp file plus
+# rename (lane-mail.sh's lanes.json pattern), pruning expired entries on
+# every write. Reads take no lock. A missing file is no cooldowns; a corrupt
+# one is no cooldowns plus a warning -- nothing here ever blocks a launch
+# over its own state. Deleting the file clears every cooldown.
+#
+# The reset time is parsed in Python (zoneinfo), not `date -d`, which is GNU
+# only; the repo already reaches for python3 whenever bash cannot do the job
+# portably.
+
+# Fixed cooldown when the message carries no parseable reset, and the cap on
+# any expiry, in seconds.
+FS_CLAUDE_COOLDOWN_FALLBACK_SEC=3600
+FS_CLAUDE_COOLDOWN_MAX_SEC=$(( 7 * 24 * 3600 ))
+
+fs_claude_cooldown_file() {
+    printf '%s' "${XDG_STATE_HOME:-$HOME/.local/state}/fork-sandbox/claude-cooldowns.json"
+}
+
+# fs_claude_usage_limit_error <text>: true when <text> -- a claude leg's
+# harness error (fs_harness_error) -- is a Claude usage-limit message: the
+# 5-hour window, the weekly one, or any "hit your ... limit" wording.
+# Matched loosely and case-insensitively, since the wording is the
+# provider's, not a contract.
+fs_claude_usage_limit_error() {
+    local low
+    [[ -n "${1:-}" ]] || return 1
+    low="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    [[ "$low" =~ hit\ (your|the)\ [^.]*limit ]] && return 0
+    [[ "$low" =~ usage\ limit|(5-hour|five-hour|weekly|session|daily)\ limit|limit\ reached ]] && return 0
+    return 1
+}
+
+# The credential path a cooldown is keyed by: canonical, so the pool entry
+# as written and the resolved path a run records name the same entry. An
+# empty argument or the literal "default" is today's default credential.
+_fs_claude_cooldown_key() {
+    local p="${1:-}"
+    [[ -z "$p" || "$p" == default ]] && p="$HOME/.claude/.credentials.json"
+    "$FS_REALPATH" -m -- "$p" 2>/dev/null || printf '%s\n' "$p"
+}
+
+# The Python half. Modes:
+#   expiry <now> <message>                  -> "<epoch>\t<iso>\t<parsed|fallback>"
+#   record <file> <tmp> <now> <key> <message> -> writes <tmp>; "<epoch>\t<iso>"
+#   active <file> <now> <key>...            -> "<index>\t<epoch>\t<iso>" per
+#                                              candidate still cooling down
+_fs_claude_cooldown_py() {
+    FS_COOLDOWN_FALLBACK="$FS_CLAUDE_COOLDOWN_FALLBACK_SEC" \
+    FS_COOLDOWN_MAX="$FS_CLAUDE_COOLDOWN_MAX_SEC" \
+    python3 - "$@" <<'PY'
+import datetime as dt
+import json
+import os
+import re
+import sys
+
+FALLBACK = int(os.environ["FS_COOLDOWN_FALLBACK"])
+MAX = int(os.environ["FS_COOLDOWN_MAX"])
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun",
+          "jul", "aug", "sep", "oct", "nov", "dec"]
+RESET = re.compile(
+    r"resets?\s+(?:at\s+|on\s+)?"
+    r"(?:(?P<mon>[a-z]{3,9})\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?)?"
+    r"(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ampm>[ap])?\.?(?:m\.?)?\s*"
+    r"\((?P<tz>[A-Za-z0-9_+\-/]+)\)",
+    re.IGNORECASE)
+EPOCH = re.compile(r"limit reached\|(\d{9,11})\b", re.IGNORECASE)
+
+
+def iso(epoch):
+    return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_reset(message, now):
+    """The next occurrence after `now` of the reset the message names, or None."""
+    m = EPOCH.search(message)
+    if m:
+        t = int(m.group(1))
+        return t if t > now else None
+    m = RESET.search(message)
+    if not m:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(m.group("tz"))
+    except Exception:
+        return None
+    hour = int(m.group("h"))
+    minute = int(m.group("m") or 0)
+    ampm = (m.group("ampm") or "").lower()
+    if ampm:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if ampm == "p" else 0)
+    if hour > 23 or minute > 59:
+        return None
+    now_local = dt.datetime.fromtimestamp(now, tz)
+    if m.group("mon"):
+        mon = m.group("mon")[:3].lower()
+        if mon not in MONTHS:
+            return None
+        month, day = MONTHS.index(mon) + 1, int(m.group("day"))
+        for year in (now_local.year, now_local.year + 1):
+            try:
+                cand = dt.datetime(year, month, day, hour, minute, tzinfo=tz)
+            except ValueError:
+                continue
+            if cand.timestamp() > now:
+                return int(cand.timestamp())
+        return None
+    day = now_local.date()
+    for _ in range(2):
+        cand = dt.datetime.combine(day, dt.time(hour, minute), tzinfo=tz)
+        if cand.timestamp() > now:
+            return int(cand.timestamp())
+        day += dt.timedelta(days=1)
+    return None
+
+
+def expiry(message, now):
+    t = parse_reset(message, now)
+    how = "parsed"
+    if t is None:
+        t, how = now + FALLBACK, "fallback"
+    return min(t, now + MAX), how
+
+
+def load(path):
+    """The state object; {} (with a warning) when missing or corrupt."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        sys.stderr.write("Warning: cannot read %s (%s); treating it as no "
+                         "Claude credential cooldowns.\n" % (path, e))
+        return {}
+    try:
+        data = json.loads(text) if text.strip() else {}
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+    except ValueError:
+        sys.stderr.write("Warning: %s is not a valid cooldown file; treating "
+                         "it as no Claude credential cooldowns (delete it to "
+                         "silence this).\n" % path)
+        return {}
+    return data
+
+
+def until_of(entry):
+    if isinstance(entry, dict) and isinstance(entry.get("until"), (int, float)) \
+            and not isinstance(entry.get("until"), bool):
+        return int(entry["until"])
+    return None
+
+
+mode = sys.argv[1]
+if mode == "expiry":
+    now = int(sys.argv[2])
+    t, how = expiry(sys.argv[3], now)
+    print("%d\t%s\t%s" % (t, iso(t), how))
+elif mode == "record":
+    path, tmp, now, key, message = sys.argv[2:7]
+    now = int(now)
+    t, _ = expiry(message, now)
+    data = {k: v for k, v in load(path).items()
+            if (until_of(v) or 0) > now}
+    data[key] = {"until": t, "until_iso": iso(t),
+                 "message": message[:300], "recorded_at": now}
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+        f.write("\n")
+    print("%d\t%s" % (t, iso(t)))
+elif mode == "active":
+    path, now = sys.argv[2], int(sys.argv[3])
+    data = load(path)
+    for i, key in enumerate(sys.argv[4:]):
+        t = until_of(data.get(key))
+        if t is not None and t > now:
+            print("%d\t%d\t%s" % (i, t, iso(t)))
+else:
+    sys.exit("unknown mode %r" % mode)
+PY
+}
+
+# fs_claude_cooldown_expiry <now-epoch> <message>: prints
+# "<epoch>\t<iso>\t<parsed|fallback>" -- when a cooldown recorded for
+# <message> at <now> would expire. The reset is a wall-clock time, maybe a
+# date, plus an IANA zone in parentheses; the expiry is the next occurrence
+# of that moment after <now>. No parseable reset gives
+# FS_CLAUDE_COOLDOWN_FALLBACK_SEC; any expiry is capped at
+# FS_CLAUDE_COOLDOWN_MAX_SEC out.
+fs_claude_cooldown_expiry() {
+    _fs_claude_cooldown_py expiry "$1" "$2"
+}
+
+# fs_claude_cooldown_record <credential> <message>: puts <credential> (a
+# path, or empty/"default" for today's default) on a cooldown lasting until
+# the reset <message> names. Prints "<epoch>\t<iso>" of the expiry and
+# returns 0; on any failure prints a warning and returns 1 -- a failed
+# record must never fail the run that hit the limit.
+fs_claude_cooldown_record() {
+    local cred="$1" message="$2" file dir key tmp lock_fd now out rc=0
+    file="$(fs_claude_cooldown_file)"
+    dir="$(dirname -- "$file")"
+    key="$(_fs_claude_cooldown_key "$cred")"
+    now="$(date +%s)"
+    if ! mkdir -p -- "$dir" 2>/dev/null || ! { exec {lock_fd}>"$file.lock"; } 2>/dev/null; then
+        echo "Warning: cannot write $file; the Claude credential cooldown for $key was not recorded." >&2
+        return 1
+    fi
+    if ! flock -x "$lock_fd"; then
+        echo "Warning: cannot lock $file.lock; the Claude credential cooldown for $key was not recorded." >&2
+        exec {lock_fd}>&- 2>/dev/null || true
+        return 1
+    fi
+    tmp="$(mktemp "$dir/.claude-cooldowns.json.XXXXXX" 2>/dev/null)" || rc=1
+    if (( rc == 0 )); then
+        out="$(_fs_claude_cooldown_py record "$file" "$tmp" "$now" "$key" "$message")" || rc=1
+    fi
+    if (( rc == 0 )) && ! mv -f -- "$tmp" "$file"; then
+        rc=1
+    fi
+    [[ -n "${tmp:-}" ]] && rm -f -- "$tmp" 2>/dev/null
+    flock -u "$lock_fd" 2>/dev/null || true
+    exec {lock_fd}>&- 2>/dev/null || true
+    if (( rc != 0 )); then
+        echo "Warning: could not update $file; the Claude credential cooldown for $key was not recorded." >&2
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
 # --- Account profiles -------------------------------------------------------
 #
 # Named bundles of the logins a run may use, so one machine can serve

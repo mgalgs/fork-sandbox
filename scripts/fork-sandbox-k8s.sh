@@ -11101,6 +11101,43 @@ fs_record_run_log() {
     fi
 }
 
+# k8s_record_claude_cooldown <run_dir> <runner_mode> <harness> \
+#     <claude_credentials_source> <claude_credentials_via> <legacy_events>
+#
+# The k8s half of the Claude credential cooldown (docs/credential-
+# balancing.md, "Cooldown after a usage-limit failure"). A pod cannot reach
+# the balancing machine's state, so the runner in it only reports the
+# usage-limit message in its summary.json (claude_usage_limit_error, kept by
+# collect's allowlist); a legacy single-seat claude pod reports nothing, so
+# its captured events.jsonl is read with the same fs_harness_error a local
+# run uses. Either way, a usage-limit message records a cooldown for the
+# run's resolved credential here, adds claude_credential_cooldown_until to
+# summary.json, and prints one line. Best-effort throughout: a failed
+# record never fails the collect.
+k8s_record_claude_cooldown() {
+    local run_dir="$1" runner_mode="$2" harness="$3" cred="$4" via="$5" events="$6"
+    local msg="" out until
+    [[ -n "$via" && -s "$run_dir/summary.json" ]] || return 0
+    if [[ "$runner_mode" == 1 ]]; then
+        msg="$(jq -r '.claude_usage_limit_error // empty | strings' \
+            "$run_dir/summary.json" 2>/dev/null || true)"
+    elif [[ "$harness" == claude && -n "$events" && -s "$events" ]]; then
+        msg="$(fs_harness_error claude "$events")"
+    fi
+    fs_claude_usage_limit_error "$msg" || return 0
+    out="$(fs_claude_cooldown_record "${cred:-default}" "$msg")" || return 0
+    until="${out#*$'\t'}"
+    if jq --arg until "$until" --arg msg "$msg" \
+        '.claude_credential_cooldown_until = $until
+         | .claude_usage_limit_error = $msg' \
+        "$run_dir/summary.json" > "$run_dir/summary.json.part" 2>/dev/null; then
+        mv -f -- "$run_dir/summary.json.part" "$run_dir/summary.json"
+    else
+        rm -f -- "$run_dir/summary.json.part"
+    fi
+    echo "fork-sandbox-k8s: Claude credential ${cred:-default} is cooled down until $until (usage limit: $msg)" >&2
+}
+
 # Preserve a terminal status when errexit stops collect before its normal
 # summary and exit-code writes. The exit-code sentinel is written last so a
 # status reader never sees it ahead of the summary.
@@ -11731,7 +11768,8 @@ cmd_collect() {
                                continuations, leg_refreshes, outbox_bytes, outbox_max_bytes,
                                author_email, author_email_unexpected, author_email_deliberate,
                                authorship_normalized,
-                               agent_kit, harness_error, end_reason,
+                               agent_kit, harness_error, claude_usage_limit_error,
+                               end_reason,
                                steps, refresh, report_from, finalize, dead_step}
                             | with_entries(select(.value != null))
                             | walk(if type == "number" and ((isnan or isinfinite) or . > 1e15 or . < -1e15)
@@ -12435,6 +12473,17 @@ cmd_collect() {
                 rm -f -- "$run_dir/summary.txt.part"
             fi
         fi
+
+        # A claude leg that died on a usage limit puts this run's credential
+        # on a cooldown in THIS machine's state -- the machine (laptop or
+        # postmaster pod) whose balancer chose it -- before the run log row
+        # is appended, so the row carries claude_credential_cooldown_until.
+        local cooldown_events=""
+        [[ "$runner_mode" != 1 && "$events_capture_ok" == true ]] \
+            && cooldown_events="$evidence_dir/events.jsonl"
+        k8s_record_claude_cooldown "$run_dir" "$runner_mode" \
+            "$run_log_harness" "$run_log_claude_source" "$run_log_claude_via" \
+            "$cooldown_events"
 
         fs_record_run_log "$run_dir"
 

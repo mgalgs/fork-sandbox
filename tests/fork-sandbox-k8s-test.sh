@@ -22833,6 +22833,66 @@ check "collect merges the pod's dead_step record into summary.json" "2 review ha
 check "collect pulls finalize.log back" "folded nothing" \
     "$(cat "$rdcolf_run_dir/finalize.log" 2>/dev/null)"
 
+# A claude leg that died on a usage limit: the pod's runner can only report
+# the message (claude_usage_limit_error); collect, on the machine whose
+# balancer chose the credential, records the cooldown, stamps
+# claude_credential_cooldown_until into summary.json and says so.
+rdcolcd_state="$(newdir)"; tmpdirs+=("$rdcolcd_state")
+rdcolcd_cred="/etc/example-fleet/team-a.json"
+rdcolcd_msg="You've hit your 5-hour limit · resets 3:30am (America/Los_Angeles)"
+rdcolcd_run_dir="$(mktemp -d /var/tmp/claude-scratch/forks/fs-k8s-test-rdcolcd.XXXXXX)"; tmpdirs+=("$rdcolcd_run_dir")
+printf 'RUNNER=1\nharness=claude\nmodel=sonnet\nclaude_credentials_source=%s\nclaude_credentials_via=balance\n' \
+    "$rdcolcd_cred" > "$rdcolcd_run_dir/run.env"
+rdcolcd_pod_dir="$(newdir)"; tmpdirs+=("$rdcolcd_pod_dir")
+jq -cn --arg m "$rdcolcd_msg" '{exit_code:1, harness_error:$m, claude_usage_limit_error:$m}' \
+    > "$rdcolcd_pod_dir/summary.json"
+rdcolcd_log="$(newdir)/kubectl.log"; rdcolcd_out="$(newdir)/rdcolcd-out.txt"
+tmpdirs+=("$(dirname "$rdcolcd_log")" "$(dirname "$rdcolcd_out")")
+# shellcheck disable=SC1091
+rdcolcd_want="$(source "$repo_dir/scripts/fork-sandbox-lib.sh" \
+    && fs_claude_cooldown_expiry "$(date +%s)" "$rdcolcd_msg" | cut -f2)"
+XDG_STATE_HOME="$rdcolcd_state" K8S_STUB_RUN_COMPLETE=0 \
+    K8S_STUB_RUN_DIR_PULL_PATH="$rdcolcd_run_dir" K8S_STUB_RUN_DIR_PULL_SRC="$rdcolcd_pod_dir" \
+    collectstub_collect "$rdcolcd_log" "$rdcolcd_out" \
+    --branch fs-k8s-test-rdcolcd --run-dir "$rdcolcd_run_dir" "$proj_dir"
+check "collect records a cooldown for a runner pod's usage-limit failure, at the parsed reset" \
+    "$rdcolcd_want" \
+    "$(jq -r --arg k "$rdcolcd_cred" '.[$k].until_iso' "$rdcolcd_state/fork-sandbox/claude-cooldowns.json" 2>/dev/null)"
+check "collect stamps claude_credential_cooldown_until into summary.json" "$rdcolcd_want" \
+    "$(jq -r '.claude_credential_cooldown_until' "$rdcolcd_run_dir/summary.json" 2>/dev/null)"
+if grep -qF "Claude credential $rdcolcd_cred is cooled down until $rdcolcd_want" "$rdcolcd_out"; then
+    ok "collect says which credential is cooled down, and until when"
+else
+    no "collect says which credential is cooled down, and until when" "$(cat "$rdcolcd_out")"
+fi
+# A legacy single-seat claude pod reports no summary.json: its captured
+# events.jsonl is read instead.
+rdcolcd2_rd="$(mktemp -d /var/tmp/claude-scratch/forks/claude-fork-sandbox.fs-k8s-test-cd2.XXXXXX)"
+tmpdirs+=("$rdcolcd2_rd")
+printf 'version=1\nharness=claude\nmodel=sonnet\nPROJECT=%s\nclaude_credentials_source=default\nclaude_credentials_via=default\n' \
+    "$proj_dir" > "$rdcolcd2_rd/run.env"
+rdcolcd2_work="$(newdir)"; tmpdirs+=("$rdcolcd2_work")
+jq -cn '{type:"result",subtype:"success",is_error:true,result:"You have hit your weekly limit"}' \
+    > "$rdcolcd2_work/events.jsonl"
+XDG_STATE_HOME="$rdcolcd_state" K8S_STUB_RUN_COMPLETE=0 K8S_STUB_WORK_DIR="$rdcolcd2_work" \
+    collectstub_collect "$rdcolcd_log" "$rdcolcd_out" \
+    --branch fs-k8s-test-rdcolcd2 --run-dir "$rdcolcd2_rd" "$proj_dir"
+rdcolcd2_until="$(jq -r --arg k "$k8s_test_home/.claude/.credentials.json" '.[$k].until // empty' \
+    "$rdcolcd_state/fork-sandbox/claude-cooldowns.json" 2>/dev/null)"
+rdcolcd2_now="$(date +%s)"
+if [[ "$rdcolcd2_until" =~ ^[0-9]+$ ]] && (( rdcolcd2_until > rdcolcd2_now + 3500 \
+    && rdcolcd2_until <= rdcolcd2_now + 3600 )); then
+    ok "collect records a 60-minute cooldown for a legacy pod's unparseable usage limit, on the default credential"
+else
+    no "collect records a 60-minute cooldown for a legacy pod's unparseable usage limit, on the default credential" \
+        "until='$rdcolcd2_until' state=$(cat "$rdcolcd_state/fork-sandbox/claude-cooldowns.json" 2>/dev/null) out=$(cat "$rdcolcd_out")"
+fi
+if jq -e --arg k "$rdcolcd_cred" 'has($k)' "$rdcolcd_state/fork-sandbox/claude-cooldowns.json" >/dev/null 2>&1; then
+    ok "a second cooldown keeps the first credential's live one"
+else
+    no "a second cooldown keeps the first credential's live one"
+fi
+
 # A pod that saved a leftover-work patch (see the runner section below):
 # collect must bring uncommitted.patch back as an allowlisted artifact,
 # and the merged summary.json must keep the pod's own uncommitted_patch:

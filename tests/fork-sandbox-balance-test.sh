@@ -331,5 +331,151 @@ else
     no "an unresolvable hook name is a hard error" "exited 0: $err"
 fi
 
+printf '\n== cooldowns: which harness errors are usage limits ==\n'
+# Every cooldown test below writes its state under a scratch XDG_STATE_HOME,
+# never the operator's own.
+export XDG_STATE_HOME
+XDG_STATE_HOME="$(newdir)"
+for msg in \
+    "You've hit your 5-hour limit · resets 3:30am (America/Los_Angeles)" \
+    "You've hit your weekly limit · resets Dec 7, 3pm (America/Los_Angeles)" \
+    "You've hit your Opus limit" \
+    "Claude AI usage limit reached|1796374800"; do
+    if fs_claude_usage_limit_error "$msg"; then ok "a usage limit: $msg"; else no "a usage limit: $msg"; fi
+done
+for msg in "" "API Error: 401 OAuth token has expired" "API Error: 529 overloaded_error" \
+    "Prompt is too long"; do
+    if fs_claude_usage_limit_error "$msg"; then no "not a usage limit: '$msg'"; else ok "not a usage limit: '$msg'"; fi
+done
+# A usage limit is never retried on the same credential: the leg-retry
+# classifier already refuses it, and this pins that it keeps doing so.
+if fs_leg_error_retryable claude "You've hit your 5-hour limit · resets 3:30am (America/Los_Angeles)"; then
+    no "a usage-limit error is not retryable"
+else
+    ok "a usage-limit error is not retryable"
+fi
+
+printf '\n== cooldowns: the expiry is the next occurrence of the named reset ==\n'
+# 2026-12-03T10:00:00Z is 02:00 in Los Angeles.
+now=1796292000
+expect_expiry() {
+    local label="$1" want="$2" msg="$3" got
+    got="$(fs_claude_cooldown_expiry "$now" "$msg" | cut -f2,3)"
+    if [[ "$got" == "$want" ]]; then ok "$label"; else no "$label" "want '$want' got '$got'"; fi
+}
+expect_expiry "5-hour reset later today" $'2026-12-03T11:30:00Z\tparsed' \
+    "You've hit your 5-hour limit · resets 3:30am (America/Los_Angeles)"
+expect_expiry "a reset already past today is tomorrow's" $'2026-12-04T09:00:00Z\tparsed' \
+    "You've hit your 5-hour limit · resets 1am (America/Los_Angeles)"
+expect_expiry "a 24-hour clock reset parses" $'2026-12-03T16:00:00Z\tparsed' \
+    "You've hit your limit · resets 17:00 (Europe/Berlin)"
+expect_expiry "a weekly reset with a date parses" $'2026-12-07T23:00:00Z\tparsed' \
+    "You've hit your weekly limit · resets Dec 7, 3pm (America/Los_Angeles)"
+expect_expiry "a reset more than 7 days out is clamped" $'2026-12-10T10:00:00Z\tparsed' \
+    "You've hit your weekly limit · resets Jan 2 at 9:15am (Europe/Berlin)"
+expect_expiry "an epoch-stamped limit parses" $'2026-12-04T09:00:00Z\tparsed' \
+    "Claude AI usage limit reached|1796374800"
+expect_expiry "no reset at all is a 60-minute cooldown" $'2026-12-03T11:00:00Z\tfallback' \
+    "You've hit your 5-hour limit"
+expect_expiry "an unknown zone is a 60-minute cooldown" $'2026-12-03T11:00:00Z\tfallback' \
+    "You've hit your 5-hour limit · resets 3:30am (Not/AZone)"
+
+printf '\n== cooldowns: recording ==\n'
+cd_file="$(fs_claude_cooldown_file)"
+if [[ "$cd_file" == "$XDG_STATE_HOME/fork-sandbox/claude-cooldowns.json" ]]; then
+    ok "the state file lives under XDG_STATE_HOME/fork-sandbox"
+else
+    no "the state file lives under XDG_STATE_HOME/fork-sandbox" "$cd_file"
+fi
+cd_dir="$(newdir)"
+cd_a="$(fake_cred "$cd_dir" a.json)"
+cd_b="$(fake_cred "$cd_dir" b.json)"
+out="$(fs_claude_cooldown_record "$cd_a" "You've hit your 5-hour limit")"; rc=$?
+cd_now="$(date +%s)"
+until_a="$(jq -r --arg k "$cd_a" '.[$k].until' "$cd_file" 2>/dev/null)"
+if (( rc == 0 )) && [[ "$until_a" =~ ^[0-9]+$ ]] \
+    && (( until_a >= cd_now + 3590 && until_a <= cd_now + 3600 )); then
+    ok "an unparseable reset records a 60-minute cooldown"
+else
+    no "an unparseable reset records a 60-minute cooldown" "rc=$rc out='$out' until='$until_a'"
+fi
+if [[ "$out" == "$until_a"$'\t'*Z ]]; then
+    ok "record prints the expiry epoch and its ISO time"
+else
+    no "record prints the expiry epoch and its ISO time" "$out"
+fi
+contains "the triggering message is kept for humans" "hit your 5-hour limit" \
+    "$(jq -r --arg k "$cd_a" '.[$k].message' "$cd_file")"
+# The key is the canonical path, so a pool entry written with a '..' and
+# the resolved path a run records are one entry.
+fs_claude_cooldown_record "$cd_dir/sub/../b.json" \
+    "You've hit your weekly limit · resets Dec 7, 3pm (America/Los_Angeles)" >/dev/null
+if jq -e --arg k "$cd_b" 'has($k)' "$cd_file" >/dev/null 2>&1; then
+    ok "a cooldown is keyed by the canonical credential path"
+else
+    no "a cooldown is keyed by the canonical credential path" "$(cat "$cd_file")"
+fi
+if jq -e --arg k "$cd_a" 'has($k)' "$cd_file" >/dev/null 2>&1; then
+    ok "a second record keeps the first credential's live cooldown"
+else
+    no "a second record keeps the first credential's live cooldown" "$(cat "$cd_file")"
+fi
+# An empty credential (or the literal "default") is today's default file.
+fs_claude_cooldown_record default "You've hit your 5-hour limit" >/dev/null
+if jq -e --arg k "$HOME/.claude/.credentials.json" 'has($k)' "$cd_file" >/dev/null 2>&1 \
+    || jq -e --arg k "$("$FS_REALPATH" -m "$HOME/.claude/.credentials.json")" 'has($k)' "$cd_file" >/dev/null 2>&1; then
+    ok "the default credential is keyed by its file"
+else
+    no "the default credential is keyed by its file" "$(cat "$cd_file")"
+fi
+
+# A write prunes every expired entry.
+jq --arg k "$cd_a" '.[$k].until = 1000' "$cd_file" > "$cd_file.t" && mv "$cd_file.t" "$cd_file"
+fs_claude_cooldown_record "$cd_b" "You've hit your 5-hour limit" >/dev/null
+if jq -e --arg k "$cd_a" 'has($k) | not' "$cd_file" >/dev/null 2>&1; then
+    ok "a write prunes an expired cooldown"
+else
+    no "a write prunes an expired cooldown" "$(cat "$cd_file")"
+fi
+
+# A corrupt file is a warning, never a failure, and the write replaces it.
+printf 'not json{' > "$cd_file"
+err="$(fs_claude_cooldown_record "$cd_a" "You've hit your 5-hour limit" 2>&1 >/dev/null)"; rc=$?
+if (( rc == 0 )) && jq -e --arg k "$cd_a" 'has($k)' "$cd_file" >/dev/null 2>&1; then
+    ok "recording over a corrupt state file succeeds"
+else
+    no "recording over a corrupt state file succeeds" "rc=$rc $(cat "$cd_file")"
+fi
+contains "a corrupt state file is warned about" "not a valid cooldown file" "$err"
+
+# Concurrent writers serialize: 30 parallel records leave 30 entries and a
+# valid file.
+rm -f -- "$cd_file"
+for i in $(seq 1 30); do
+    fs_claude_cooldown_record "$cd_dir/c$i.json" "You've hit your 5-hour limit" >/dev/null 2>&1 &
+done
+wait
+n="$(jq 'length' "$cd_file" 2>/dev/null)"
+if [[ "$n" == 30 ]]; then
+    ok "30 concurrent records all land in one valid file"
+else
+    no "30 concurrent records all land in one valid file" "length=$n"
+fi
+if compgen -G "$(dirname "$cd_file")/.claude-cooldowns.json.*" >/dev/null; then
+    no "no temp file is left behind"
+else
+    ok "no temp file is left behind"
+fi
+
+# An unwritable state directory is a warning and exit 1, never fatal.
+XDG_STATE_HOME=/dev/null/nope
+err="$(fs_claude_cooldown_record "$cd_a" "You've hit your 5-hour limit" 2>&1 >/dev/null)"; rc=$?
+if (( rc == 1 )); then
+    contains "an unwritable state dir only warns" "was not recorded" "$err"
+else
+    no "an unwritable state dir only warns" "rc=$rc $err"
+fi
+XDG_STATE_HOME="$(newdir)"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

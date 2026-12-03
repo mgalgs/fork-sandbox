@@ -296,6 +296,18 @@ record "$rd_retries" >/dev/null 2>"$tmp/err"
 check "a run's leg_retries is recorded" '2' \
     "$(query show "$(basename "$rd_retries")" | jq -c '.leg_retries')"
 
+printf '\n== record: claude_credential_cooldown_until is lifted from summary.json ==\n'
+rd_cooldown="$(mk_run_dir cooldown)"
+tmpdirs+=("$rd_cooldown")
+sed 's/"exit_code":0/"claude_credentials_source":"\/etc\/example-fleet\/team-a.json","claude_credentials_via":"balance","claude_credential_cooldown_until":"2026-12-03T11:30:00Z","exit_code":1/' \
+    "$rd_kit/summary.json" > "$rd_cooldown/summary.json"
+printf '1\n' > "$rd_cooldown/exit-code"
+record "$rd_cooldown" >/dev/null 2>"$tmp/err"
+check "a cooled-down run's row carries claude_credential_cooldown_until" '"2026-12-03T11:30:00Z"' \
+    "$(query show "$(basename "$rd_cooldown")" | jq -c '.claude_credential_cooldown_until')"
+check "a run with no cooldown has no claude_credential_cooldown_until" 'false' \
+    "$(query show "$(basename "$rd_kit")" | jq -c 'has("claude_credential_cooldown_until")')"
+
 printf '\n== record: uncommitted_files and uncommitted_files_list are lifted from summary.json ==\n'
 rd_uncommitted="$(mk_run_dir uncommitted)"
 tmpdirs+=("$rd_uncommitted")

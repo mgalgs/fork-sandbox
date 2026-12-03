@@ -161,6 +161,10 @@ mkdir -p "$launcher_home/src"
 mkdir -p "$launcher_home/.claude/skills/commit-then-review" \
     "$launcher_home/.claude/skills/code-review-portable"
 operator_archive_dir="$HOME/.claude/sandbox-handoffs"
+# Claude credential cooldowns (docs/credential-balancing.md) land in a
+# per-user state file; keep every fixture run's out of the operator's.
+export XDG_STATE_HOME="$launcher_home/.local/state"
+cooldown_file="$XDG_STATE_HOME/fork-sandbox/claude-cooldowns.json"
 
 chmod +x "$real_stub"/*
 
@@ -580,6 +584,63 @@ else
     contains "exit 2's error at launch names the --claude-credentials override" \
         "--claude-credentials" "$noroute_out"
 fi
+
+printf '\n== usage-limit cooldown: a balanced leg dying on a usage limit cools its credential ==\n'
+# A claude-sandboxed stub whose leg dies the way a full 5-hour window does:
+# a top-level is_error result carrying the limit message, exit 1.
+limit_stub="$(mktemp -d /var/tmp/claude-scratch/fs-claude-credentials-limit-stub.XXXXXX)"
+tmpdirs+=("$limit_stub")
+cp "$real_stub"/agent-sandboxed "$real_stub"/sandbox-backend-fake-image "$limit_stub"/
+limit_msg="You've hit your 5-hour limit · resets 3:30am (America/Los_Angeles)"
+cat > "$limit_stub/claude-sandboxed" <<STUB
+#!/usr/bin/env bash
+cat >/dev/null
+jq -cn --arg m "$limit_msg" '{type:"result",subtype:"success",is_error:true,result:\$m}'
+exit 1
+STUB
+chmod +x "$limit_stub"/*
+limit_args="$tmp/hook-args-limit"
+hook_dir_limit="$(fake_hook limit "printf '%s\n' \"\$*\" >> $limit_args; printf '%s\n' \"\$1\"")"
+limit_cfg="$(mktemp -d)"; tmpdirs+=("$limit_cfg")
+{
+    printf 'CLAUDE_CREDENTIAL_POOL=%s:%s\n' "$pool_a" "$pool_b"
+    printf 'CLAUDE_HEADROOM_HOOK=limit\n'
+} > "$limit_cfg/claude.env"
+rm -f -- "$cooldown_file"
+# shellcheck source=../scripts/fork-sandbox-lib.sh
+# shellcheck disable=SC1091
+want_limit="$(source "$repo_dir/scripts/fork-sandbox-lib.sh" \
+    && fs_claude_cooldown_expiry "$(date +%s)" "$limit_msg" | cut -f1,2)"
+limit_out="$(HOME="$launcher_home" PATH="$hook_dir_limit:$limit_stub:$PATH" \
+    FORK_SANDBOX_CONFIG_DIR="$limit_cfg" FORK_SANDBOX_BACKEND=fake-image \
+    timeout 60 "$launcher" --foreground --harness claude "$proj" "$handoff" 2>&1)"
+rd_limit="$(printf '%s\n' "$limit_out" | sed -n 's/^  run dir:  *//p' | head -1)"
+[[ -n "$rd_limit" ]] && tmpdirs+=("$rd_limit")
+canon_a="$(realpath -m "$pool_a")"
+got_until="$(jq -r --arg k "$canon_a" '.[$k] | "\(.until)\t\(.until_iso)"' "$cooldown_file" 2>/dev/null)"
+if [[ -n "$want_limit" && "$got_until" == "$want_limit" ]]; then
+    ok "the 5-hour failure records a cooldown for the balanced credential, at the parsed reset"
+else
+    no "the 5-hour failure records a cooldown for the balanced credential, at the parsed reset" \
+        "want '$want_limit' got '$got_until'; launcher said: $limit_out"
+fi
+if jq -e --arg k "$(realpath -m "$pool_b")" 'has($k) | not' "$cooldown_file" >/dev/null 2>&1; then
+    ok "the credential the run did not use gets no cooldown"
+else
+    no "the credential the run did not use gets no cooldown" "$(cat "$cooldown_file" 2>/dev/null)"
+fi
+if [[ -n "$rd_limit" ]]; then
+    check_until="$(jq -r '.claude_credential_cooldown_until // empty' "$rd_limit/summary.json" 2>/dev/null)"
+    if [[ -n "$check_until" && "$check_until" == "${want_limit#*$'\t'}" ]]; then
+        ok "summary.json carries claude_credential_cooldown_until"
+    else
+        no "summary.json carries claude_credential_cooldown_until" "got '$check_until'"
+    fi
+else
+    no "summary.json carries claude_credential_cooldown_until" "no run dir: $limit_out"
+fi
+contains "the launcher says which credential is cooled down, and until when" \
+    "Claude credential $pool_a is cooled down until ${want_limit#*$'\t'}" "$limit_out"
 
 printf '\n== fixture runs leave no handoff archives in the operator home ==\n'
 # Own-run-ids shape, not a before/after snapshot diff: a snapshot diff would
