@@ -115,7 +115,10 @@ fork-sandbox-headroom-<name> <candidate-path>...
 ```
 
 - The pool entries are passed as argv, in the order `CLAUDE_CREDENTIAL_POOL`
-  lists them.
+  lists them — minus any candidate cooling down after a usage-limit
+  failure (see "Cooldown after a usage-limit failure" below). The hook may
+  therefore receive a subset of the pool, and must not assume it sees every
+  entry.
 - No stdin, no secrets — argv carries paths only.
 - No timeout is imposed. A hook that hangs blocks the launch; that is the
   operator's own hook to fix, not something this repo works around.
@@ -132,6 +135,89 @@ Exit behavior, in full:
 The health-gate policy — what "routable" or "healthy" means — lives
 entirely in the hook. This document defines only the contract above.
 
+## Cooldown after a usage-limit failure
+
+A hook usually judges headroom from a cached quota reading, and that reading
+can be minutes old. A burst of launches can then all be balanced onto a
+credential whose window has just filled; each run dies seconds after start
+with a harness error like
+
+```
+You've hit your 5-hour limit · resets 3:30am (America/Los_Angeles)
+```
+
+and the hook keeps choosing that credential until its cache refreshes. To
+close that gap, the launcher keeps a short per-credential **cooldown**.
+
+**Trigger.** Any claude leg of a run (code, continuation, review,
+maintainer, fix) whose harness error is a Claude usage-limit message:
+the 5-hour window, the weekly one, or any "hit your … limit" wording,
+matched loosely and case-insensitively. The cooldown is recorded for the
+credential the run resolved, whichever tier chose it (`flag`, `claude-env`,
+`balance`, `default`, `profile`). A pinned run that hits a limit still
+tells the balancer about that credential. A usage-limit failure is never
+retried on the same credential: the leg-retry machinery
+(`FS_LEG_RETRY_DELAYS`) already treats it as not retryable.
+
+**Expiry.** The reset is parsed from the message: a wall-clock time, maybe
+a date (`resets Dec 7, 3pm (America/Los_Angeles)`), plus an IANA zone in
+parentheses. The cooldown lasts until the next occurrence of that moment
+after the failure. A message with no parseable reset gets a fixed
+60-minute cooldown. Any expiry is capped at 7 days out. Parsing is done in
+Python (`zoneinfo`), so it works the same on Linux and macOS.
+
+**State.** One small JSON file per user, on the machine that balanced the
+run:
+
+```
+${XDG_STATE_HOME:-$HOME/.local/state}/fork-sandbox/claude-cooldowns.json
+```
+
+It maps each canonical credential path to its expiry (`until`, epoch
+seconds, and `until_iso`) and the message that triggered it, for humans.
+Writes are serialized with an `flock` on `claude-cooldowns.json.lock`
+beside it and land by temp file plus rename, so a burst of concurrent
+launches cannot tear it; every write also prunes expired entries. A missing
+file means no cooldowns. A corrupt one also means no cooldowns, with a
+warning, and the next write replaces it. Neither ever blocks a launch.
+**Deleting the file clears every cooldown**, and that is the only control
+there is: no command lists or clears cooldowns.
+
+**Where it is recorded.** Recording happens where each path first learns a
+leg's harness error, in the same process family that balanced:
+
+- A local run (`fork-sandbox.sh`): the runner records it as soon as the leg
+  dies, so launches still in flight benefit right away.
+- A `--k8s` run, direct or spawned by a cluster postmaster: the pod cannot
+  reach the balancing machine's state, so the runner in the pod only reports
+  the message in its `summary.json` (`claude_usage_limit_error`).
+  `fork-sandbox-k8s.sh collect` records the cooldown from that report, on
+  the laptop or postmaster that balanced the run. A legacy single-seat
+  claude pod writes no `summary.json`, so collect reads its captured event
+  stream instead. A postmaster pod's state is ephemeral, so its cooldowns
+  are lost when the pod restarts. That is acceptable: the worst case is
+  the behaviour without cooldowns.
+
+**Filtering.** Only the balancer tier filters, for the machine-wide pool
+and for a multi-credential account profile alike. Before calling the hook,
+it drops every candidate whose cooldown has not expired and prints a note
+naming each one. **The hook may therefore receive a subset of the pool**,
+still in `CLAUDE_CREDENTIAL_POOL` order; argv, stdout and exit semantics
+are otherwise unchanged. If every candidate is cooling down, the hook is not
+called at all: the launch is refused with the same hard error as a hook's
+exit 2, naming each credential's cooldown expiry and saying to pin
+`--claude-credentials` to override.
+
+An explicitly chosen credential (`--claude-credentials`,
+`CLAUDE_CREDENTIALS`, a profile's single credential, or today's default)
+is never refused over a cooldown. If it is cooling down, the launch prints
+one warning line with the expiry and goes ahead.
+
+**Recording.** A run that records a cooldown prints one line naming the
+credential and the expiry. Its `summary.json` and run log row carry
+`claude_credential_cooldown_until`, an ISO UTC timestamp. The key is absent
+on every other run.
+
 ## Recording (`run.env`, `summary.json`, and the run log)
 
 A run with a claude leg gets two extra keys, wherever that run's outcome is
@@ -143,6 +229,9 @@ recorded — `run.env`, `summary.json`, and the JSONL row
   naming which of the four precedence tiers actually decided it. Under
   account profiles it is `flag`, `balance`, or `profile` (the profile's
   single credential, or its first after a crashed hook).
+
+A run whose claude leg died on a usage limit also records
+`claude_credential_cooldown_until` (see the cooldown section above).
 
 Every run also records `account_profile` and `account_profile_via`
 (`flag` | `session` | `default` | `none`) — see
@@ -212,5 +301,7 @@ whoever picks that up next.
   check runs — a known, separately tracked gap, unrelated to the balancer.
 - Any change to token stripping, retry logic, or the `pi`/`codex` credential
   paths, none of which this document's mechanism touches.
+- Moving a run that hits a usage limit onto another credential mid-run, and
+  any command for listing or clearing cooldowns (delete the state file).
 - `fork-sandbox-postmaster.sh`'s triage classifier leg — see "Does not
   cover: postmaster triage" above.
