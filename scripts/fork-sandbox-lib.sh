@@ -3226,7 +3226,9 @@ fs_claude_usage_limit_error() {
     [[ -n "${1:-}" ]] || return 1
     low="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
     [[ "$low" =~ hit\ (your|the)\ [^.]*limit ]] && return 0
-    [[ "$low" =~ usage\ limit|(5-hour|five-hour|weekly|session|daily)\ limit|limit\ reached ]] && return 0
+    # Not a bare "limit reached": "Rate limit reached" is a transient 429,
+    # and benching a healthy credential for it costs an hour.
+    [[ "$low" =~ usage\ limit|(5-hour|five-hour|weekly|session|daily)\ limit ]] && return 0
     return 1
 }
 

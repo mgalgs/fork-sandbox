@@ -344,7 +344,7 @@ for msg in \
     if fs_claude_usage_limit_error "$msg"; then ok "a usage limit: $msg"; else no "a usage limit: $msg"; fi
 done
 for msg in "" "API Error: 401 OAuth token has expired" "API Error: 529 overloaded_error" \
-    "Prompt is too long"; do
+    "Prompt is too long" "API Error: 429 Rate limit reached for requests"; do
     if fs_claude_usage_limit_error "$msg"; then no "not a usage limit: '$msg'"; else ok "not a usage limit: '$msg'"; fi
 done
 # A usage limit is never retried on the same credential: the leg-retry
