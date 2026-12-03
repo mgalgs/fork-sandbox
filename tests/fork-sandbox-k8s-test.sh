@@ -1501,6 +1501,95 @@ tol_refused "an empty entry between commas is refused" \
 tol_refused "a trailing comma is refused" \
     'a:NoSchedule,' "empty entry"
 
+printf '\n== K8S_AGENT_NODE_SELECTOR: a nodeSelector on the agent Job pod only ==\n'
+node_selector_block_of() { awk '/^      nodeSelector:$/ {on=1; print; next} on && /^      [^ ]/ {exit} on'; }
+if grep -q 'nodeSelector:' "$submit_out"; then
+    no "unset node selector renders no nodeSelector key" "$(grep 'nodeSelector:' "$submit_out")"
+else
+    ok "unset node selector renders no nodeSelector key"
+fi
+ns_empty_render="$(agent_res_render "$(agent_res_cfg K8S_AGENT_NODE_SELECTOR=)")"
+if [[ "$ns_empty_render" == "$(agent_res_render "$config_dir")" ]]; then
+    ok "empty node selector renders byte-identically to unset"
+else
+    no "empty node selector renders byte-identically to unset" \
+        "$(diff <(agent_res_render "$config_dir") - <<< "$ns_empty_render")"
+fi
+ns_one_render="$(agent_res_render "$(agent_res_cfg K8S_AGENT_NODE_SELECTOR=kubernetes.io/hostname=node-big)")"
+check "a node selector renders on the agent Job pod" \
+    '      nodeSelector:
+        "kubernetes.io/hostname": "node-big"' \
+    "$(node_selector_block_of <<< "$ns_one_render")"
+ns_multi_render="$(agent_res_render "$(agent_res_cfg \
+    K8S_AGENT_TOLERATIONS=example.com/batch-only:NoSchedule \
+    K8S_AGENT_NODE_SELECTOR=kubernetes.io/hostname=node-big,example.com/pool=true,disk=123)")"
+check "several selector entries render in order, every scalar quoted" \
+    '      nodeSelector:
+        "kubernetes.io/hostname": "node-big"
+        "example.com/pool": "true"
+        "disk": "123"' \
+    "$(node_selector_block_of <<< "$ns_multi_render")"
+check "nodeSelector renders once, on the Job's pod template" 1 "$(grep -c 'nodeSelector:' <<< "$ns_multi_render")"
+check "tolerations still render beside the node selector" \
+    '      tolerations:
+        - key: "example.com/batch-only"
+          operator: "Exists"
+          effect: "NoSchedule"' \
+    "$(tolerations_block_of <<< "$ns_multi_render")"
+if command -v yamllint >/dev/null 2>&1; then
+    out="$(yamllint - <<< "$ns_multi_render" 2>&1)"
+    if [[ -z "$out" ]]; then ok "yamllint: render with a node selector"; else no "yamllint: render with a node selector" "$out"; fi
+fi
+if python3 -c 'import yaml' 2>/dev/null; then
+    ns_parsed="$(python3 -c '
+import sys, yaml
+for d in yaml.safe_load_all(sys.stdin):
+    if d and d.get("kind") == "Job":
+        print(sorted(d["spec"]["template"]["spec"]["nodeSelector"].items()))
+' <<< "$ns_multi_render")"
+    check "node selector values parse as strings" \
+        "[('disk', '123'), ('example.com/pool', 'true'), ('kubernetes.io/hostname', 'node-big')]" "$ns_parsed"
+fi
+ns_refused() {
+    # ns_refused LABEL SPEC NAMED -> submit must fail before any cluster
+    # call, and its stderr must name NAMED
+    local label="$1" spec="$2" named="$3" err stub_dir
+    stub_dir="$(newdir)"; tmpdirs+=("$stub_dir")
+    printf '#!/usr/bin/env bash\necho called >> "%s/kubectl.log"\nexit 1\n' "$stub_dir" > "$stub_dir/kubectl"
+    chmod +x "$stub_dir/kubectl"
+    if err="$(PATH="$stub_dir:$PATH" FORK_SANDBOX_CONFIG_DIR="$(agent_res_cfg "K8S_AGENT_NODE_SELECTOR=$spec")" \
+        "$k8s_sh" submit --branch fs-k8s-test-ns-bad --model moonshotai/kimi-k3 \
+        "$proj_dir" "$handoff_file" 2>&1 >/dev/null)"; then
+        no "$label" "submit succeeded"
+    elif [[ "$err" != *"K8S_AGENT_NODE_SELECTOR"*"$named"* ]]; then
+        no "$label" "error does not name '$named': $err"
+    elif [[ -e "$stub_dir/kubectl.log" ]]; then
+        no "$label" "kubectl was called before the refusal"
+    else
+        ok "$label"
+    fi
+}
+ns_refused "a selector entry with no '=' is refused, naming the entry" \
+    'disk=ssd,node-big' "'node-big'"
+ns_refused "a bad selector key is refused, naming the entry" \
+    'Bad_Prefix.example/pool=batch' "'Bad_Prefix.example/pool=batch'"
+ns_refused "a selector key with an empty name segment is refused" \
+    'example.com/=batch' "'example.com/=batch'"
+ns_refused "an empty selector key is refused" \
+    '=batch' "'=batch'"
+ns_refused "a bad selector value is refused, naming the entry" \
+    'example.com/pool=-batch' "'example.com/pool=-batch'"
+ns_refused "a selector value with a second '=' is refused" \
+    'example.com/pool=a=b' "'example.com/pool=a=b'"
+ns_refused "a duplicate selector key is refused, naming it" \
+    'disk=ssd,example.com/pool=batch,disk=hdd' "repeats key 'disk'"
+ns_refused "an empty selector entry between commas is refused" \
+    'disk=ssd,,example.com/pool=batch' "empty entry"
+ns_refused "a leading comma in the selector is refused" \
+    ',disk=ssd' "empty entry"
+ns_refused "a trailing comma in the selector is refused" \
+    'disk=ssd,' "empty entry"
+
 agent_res_all_out="$(agent_res_render "$(agent_res_cfg K8S_AGENT_REQUESTS_CPU=500m \
     K8S_AGENT_REQUESTS_MEMORY=1Gi K8S_AGENT_LIMITS_CPU=2 K8S_AGENT_LIMITS_MEMORY=6Gi)")"
 check "all four K8S_AGENT_* keys set render the full stanza on the agent container" \
@@ -20212,6 +20301,7 @@ check "base fixture dry-run leaves no __ placeholder" "0" "$(grep -c '__' "$pm_o
 # same submit path the agent-Job tests above pin.
 pm_cfg_tol="$(pm_cfg_without_key "$pm_cfg1" K8S_AGENT_TOLERATIONS)"
 printf 'K8S_AGENT_TOLERATIONS=example.com/batch-only:NoSchedule\n' >> "$pm_cfg_tol/k8s.env"
+printf 'K8S_AGENT_NODE_SELECTOR=kubernetes.io/hostname=node-big\n' >> "$pm_cfg_tol/k8s.env"
 pm_tol_log="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_tol_log")")
 pm_tol_out="$(PATH="$pm_stub_bin:$PATH" K8S_STUB_LOG="$pm_tol_log" FORK_SANDBOX_CONFIG_DIR="$pm_cfg_tol" \
     "$k8s_sh" install --postmaster --dry-run 2>&1)"
@@ -20220,6 +20310,12 @@ if grep -q '^kind: Deployment$' <<< "$pm_tol_out" && ! grep -q 'tolerations:' <<
 else
     no "install --postmaster renders no tolerations on the proxy or postmaster Deployments" \
         "$(grep -n 'tolerations:\|kind:' <<< "$pm_tol_out")"
+fi
+if grep -q '^kind: Deployment$' <<< "$pm_tol_out" && ! grep -q 'nodeSelector:' <<< "$pm_tol_out"; then
+    ok "install --postmaster renders no nodeSelector on the proxy or postmaster Deployments"
+else
+    no "install --postmaster renders no nodeSelector on the proxy or postmaster Deployments" \
+        "$(grep -n 'nodeSelector:\|kind:' <<< "$pm_tol_out")"
 fi
 if command -v yamllint >/dev/null 2>&1; then
     out="$(yamllint "$pm_out1" 2>&1)"
@@ -22348,7 +22444,8 @@ PY
     tol_mixed_out="$(newdir)/tol-mixed.yaml"; tmpdirs+=("$(dirname "$tol_mixed_out")")
     CODEX_HOME="$rd_codex_home" FORK_SANDBOX_CONFIG_DIR="$(agent_res_cfg \
         K8S_AGENT_PRIORITY_CLASS=review-seats \
-        K8S_AGENT_TOLERATIONS=example.com/batch-only:NoSchedule,example.com/pool=batch:NoExecute)" \
+        K8S_AGENT_TOLERATIONS=example.com/batch-only:NoSchedule,example.com/pool=batch:NoExecute \
+        K8S_AGENT_NODE_SELECTOR=kubernetes.io/hostname=node-big)" \
         "$k8s_sh" submit --dry-run --branch fs-k8s-test-tol-mixed \
         --harness codex --model gpt-5.6-sol --run-dir "$rd_mixed_dry" \
         "$proj_dir" "$handoff_file" > "$tol_mixed_out" 2>/dev/null
@@ -22372,6 +22469,26 @@ PY
     check "tolerations land on the agent Job pod and neither per-run proxy pod" \
         "[('Job', 'agent', [{'key': 'example.com/batch-only', 'operator': 'Exists', 'effect': 'NoSchedule'}, {'key': 'example.com/pool', 'operator': 'Equal', 'value': 'batch', 'effect': 'NoExecute'}]), ('Pod', 'proxy', None), ('Pod', 'proxy', None)]" \
         "$tol_parsed"
+    ns_mixed_parsed="$(python3 - "$tol_mixed_out" <<'PY'
+import sys, yaml
+out = []
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if not d:
+        continue
+    spec = None
+    if d.get('kind') in ('Job', 'Deployment', 'StatefulSet', 'DaemonSet'):
+        spec = d['spec']['template']['spec']
+    elif d.get('kind') == 'Pod':
+        spec = d['spec']
+    if spec is not None:
+        role = 'proxy' if 'proxy' in d['metadata']['name'] else 'other'
+        out.append((d['kind'], role if d['kind'] != 'Job' else 'agent', spec.get('nodeSelector')))
+print(sorted(out, key=repr))
+PY
+)"
+    check "the node selector lands on the agent Job pod and neither per-run proxy pod" \
+        "[('Job', 'agent', {'kubernetes.io/hostname': 'node-big'}), ('Pod', 'proxy', None), ('Pod', 'proxy', None)]" \
+        "$ns_mixed_parsed"
 else
     printf '  SKIP  priority class parsed-manifest checks (python3 yaml module unavailable)\n'
 fi

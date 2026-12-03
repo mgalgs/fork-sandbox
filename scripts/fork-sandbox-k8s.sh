@@ -983,6 +983,15 @@
 #                         postmaster or --services pods: they are shared
 #                         dependencies, and a stall under one stops every
 #                         agent behind it.
+#   K8S_AGENT_NODE_SELECTOR=
+#                         optional nodeSelector for agent Job pods only,
+#                         to pin them to labelled nodes (pair it with
+#                         K8S_AGENT_TOLERATIONS for a tainted node):
+#                         comma-separated key=value entries, key a label
+#                         key, value a label value, each key once. Refused,
+#                         naming the entry, before any cluster call. Unset
+#                         renders no nodeSelector. Same scope as the
+#                         tolerations above, for the same reason.
 #   K8S_QUOTA_WAIT_SECONDS=
 #                         how long submit waits, in total, for room in
 #                         that quota when a create is refused ("exceeded
@@ -1472,6 +1481,59 @@ k8s_parse_agent_tolerations() {
     AGENT_TOLERATIONS_YAML="$out"
 }
 
+# Parses K8S_AGENT_NODE_SELECTOR ("key=value,...") into
+# AGENT_NODE_SELECTOR_YAML: the agent Job pod spec's nodeSelector: block,
+# shaped like AGENT_TOLERATIONS_YAML above (leading newline, every scalar
+# double-quoted, empty for an empty spec), and rendered on the agent Job pod
+# only, for the same reason: pinning a shared dependency to a few nodes
+# would stall every agent behind it. Returns 1, naming the bad entry, on
+# refusal.
+k8s_parse_agent_node_selector() {
+    local spec="$1" entry rest key value seen=","
+    AGENT_NODE_SELECTOR_YAML=""
+    [[ -z "$spec" ]] && return 0
+    local out=$'\n      nodeSelector:'
+    # Split by hand, as the toleration parser does, so a trailing comma is
+    # an empty entry and refused rather than dropped.
+    rest="$spec,"
+    while [[ -n "$rest" ]]; do
+        entry="${rest%%,*}"
+        rest="${rest#*,}"
+        if [[ -z "$entry" ]]; then
+            echo "Error: K8S_AGENT_NODE_SELECTOR '$spec' has an empty entry" >&2
+            echo "(a leading, trailing or doubled comma)." >&2
+            return 1
+        fi
+        if [[ "$entry" != *=* ]]; then
+            echo "Error: K8S_AGENT_NODE_SELECTOR entry '$entry' has no '=value'." >&2
+            echo "Expected key=value." >&2
+            return 1
+        fi
+        key="${entry%%=*}"
+        value="${entry#*=}"
+        if ! k8s_valid_qualified_label_key "$key"; then
+            echo "Error: K8S_AGENT_NODE_SELECTOR entry '$entry' has key '$key'," >&2
+            echo "which is not a valid label key: an optional DNS-1123 subdomain" >&2
+            echo "prefix and '/', then at most 63 characters matching" >&2
+            echo '[a-zA-Z0-9]([-_.a-zA-Z0-9]*[a-zA-Z0-9])?.' >&2
+            return 1
+        fi
+        if ! k8s_valid_label_value "$value"; then
+            echo "Error: K8S_AGENT_NODE_SELECTOR entry '$entry' has value" >&2
+            echo "'$value', which is not a valid label value: at most 63" >&2
+            echo 'characters matching [a-zA-Z0-9]([-_.a-zA-Z0-9]*[a-zA-Z0-9])?.' >&2
+            return 1
+        fi
+        if [[ "$seen" == *",$key,"* ]]; then
+            echo "Error: K8S_AGENT_NODE_SELECTOR entry '$entry' repeats key '$key'." >&2
+            return 1
+        fi
+        seen+="$key,"
+        out+=$'\n        "'"$key"'": "'"$value"'"'
+    done
+    AGENT_NODE_SELECTOR_YAML="$out"
+}
+
 # A fresh identifier for ONE submit, unique across every run this script
 # will ever create: the fork-sandbox/run label value every per-run object
 # that submit renders carries (see cmd_submit's own run_token), recorded in
@@ -1702,6 +1764,8 @@ fi
 K8S_AGENT_PRIORITY_CLASS="$(read_env_value "$k8s_env" K8S_AGENT_PRIORITY_CLASS || true)"
 K8S_AGENT_TOLERATIONS="$(read_env_value "$k8s_env" K8S_AGENT_TOLERATIONS || true)"
 AGENT_TOLERATIONS_YAML=""
+K8S_AGENT_NODE_SELECTOR="$(read_env_value "$k8s_env" K8S_AGENT_NODE_SELECTOR || true)"
+AGENT_NODE_SELECTOR_YAML=""
 # The namespace LimitRange's numbers (manifests/k8s/00-namespace.yaml), for
 # the early checks on those keys; the test suite pins them to the manifest.
 K8S_LIMITRANGE_MAX_CPU=4
@@ -2016,6 +2080,7 @@ if [[ "${1-}" != check-grant ]]; then
         exit 1
     fi
     k8s_parse_agent_tolerations "$K8S_AGENT_TOLERATIONS" || exit 1
+    k8s_parse_agent_node_selector "$K8S_AGENT_NODE_SELECTOR" || exit 1
 fi
 
 # None of these keys feed check-grant's extracted validators (which read
@@ -2035,7 +2100,7 @@ if [[ "${1-}" != check-grant ]]; then
         "$K8S_AGENT_REQUESTS_CPU" "$K8S_AGENT_REQUESTS_MEMORY" \
         "$K8S_AGENT_LIMITS_CPU" "$K8S_AGENT_LIMITS_MEMORY" \
         "$K8S_AGENT_REQUESTS_EPHEMERAL_STORAGE" "$K8S_AGENT_LIMITS_EPHEMERAL_STORAGE" \
-        "$K8S_AGENT_PRIORITY_CLASS" "$K8S_AGENT_TOLERATIONS" \
+        "$K8S_AGENT_PRIORITY_CLASS" "$K8S_AGENT_TOLERATIONS" "$K8S_AGENT_NODE_SELECTOR" \
         "$K8S_RUN_OWNER" "$K8S_RUN_LABELS" \
         "$K8S_POSTMASTER_IMAGE" "$K8S_POSTMASTER_BASE_IMAGE" "$K8S_POSTMASTER_REPO_URL" \
         "$K8S_POSTMASTER_DEPLOY_REPO" \
@@ -8993,7 +9058,7 @@ spec:
         fork-sandbox/branch: $safe_name
         fork-sandbox/run: $run_token${extra_labels_8}
     spec:
-      restartPolicy: Never${priority_class_line}${AGENT_TOLERATIONS_YAML}${host_aliases_yaml}${services_grace_env}
+      restartPolicy: Never${priority_class_line}${AGENT_TOLERATIONS_YAML}${AGENT_NODE_SELECTOR_YAML}${host_aliases_yaml}${services_grace_env}
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true

@@ -3649,6 +3649,7 @@ container is called `leg`.
 | `K8S_AGENT_LIMITS_EPHEMERAL_STORAGE` | unset (no limit) | number, optional suffix |
 | `K8S_AGENT_PRIORITY_CLASS` | unset | existing PriorityClass name (DNS-1123 subdomain) |
 | `K8S_AGENT_TOLERATIONS` | unset | comma-separated `key[=value]:effect` |
+| `K8S_AGENT_NODE_SELECTOR` | unset | comma-separated `key=value` |
 
 `K8S_AGENT_PRIORITY_CLASS` sets `priorityClassName` on every agent Job pod and on separate per-run Claude or Codex proxy Pods. Unset omits the field. Create the PriorityClass in the cluster first; `install` only checks for it and warns if missing.
 
@@ -3675,6 +3676,24 @@ those are dependencies other pods wait on, and a stall on a flaky node under
 one of them stops every agent behind it. `--services` run as sidecar
 containers inside the agent Job pod, so they share its node, and its
 tolerations, by construction.
+
+`K8S_AGENT_NODE_SELECTOR` pins agent Job pods to labelled nodes. A toleration
+only lets a pod onto a tainted node; without a selector it may still land on
+any untainted one. To run agents on one tainted node and nowhere else, set
+both:
+
+```
+K8S_AGENT_TOLERATIONS=example.com/batch-only:NoSchedule
+K8S_AGENT_NODE_SELECTOR=kubernetes.io/hostname=node-big
+```
+
+Each comma-separated entry is `key=value`, rendered as one `nodeSelector:`
+entry; `key` is a label key and `value` a label value, as for tolerations,
+and a key may appear once. A malformed entry, a duplicate key or an empty
+entry is refused at startup, naming the entry, before any cluster call. Unset
+or empty renders no `nodeSelector:` field. Its scope is the tolerations'
+scope, for the same reason: the agent Job pod only, never a proxy or the
+postmaster.
 
 CPU and memory keys are independent: an unset key renders no field. Kubernetes
 defaults an unset request to its limit when a limit is set, before consulting
