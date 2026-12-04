@@ -8618,7 +8618,7 @@ else
 fi
 
 resume_rd_l="$(resume_submit fs-k8s-test-resume-legacy)"
-sed -i '/^INPUTS_PUSH_/d' "$resume_rd_l/run.env"
+sed -i -e '/^INPUTS_PUSH_/d' -e '/^k8s_submit_pid/d' "$resume_rd_l/run.env"
 resume_log_l="$(newdir)/kubectl.log"; resume_out_l="$(dirname "$resume_log_l")/out.txt"
 tmpdirs+=("$(dirname "$resume_log_l")")
 rc=0
@@ -9081,6 +9081,33 @@ if ! grep -q '^k8s_client_pid=' "$adopt_rd_bare/run.env" && [[ ! -e "$adopt_rd_b
     ok "a bare submit records no driver"
 else
     no "a bare submit records no driver" "$(cat "$adopt_rd_bare/run.env")"
+fi
+
+# Every submit, bare or inside run, records its own pid and start time
+# (k8s_submit_pid/k8s_submit_pid_start) in run.env's FIRST write, beside
+# INPUTS_PUSH_EXPECTED: status reads it as the submit's liveness while the
+# push is still incomplete. Not the driver pid: a bare submit still
+# records no k8s_client_pid (above).
+submit_pid_keys_ok() {
+    local env="$1" exp_line pid_line start_line done_line
+    exp_line="$(grep -n '^INPUTS_PUSH_EXPECTED=true$' "$env" | head -1 | cut -d: -f1)"
+    pid_line="$(grep -nE '^k8s_submit_pid=[0-9]+$' "$env" | head -1 | cut -d: -f1)"
+    start_line="$(grep -nE '^k8s_submit_pid_start=.+$' "$env" | head -1 | cut -d: -f1)"
+    done_line="$(grep -n '^INPUTS_PUSH_COMPLETE=true$' "$env" | head -1 | cut -d: -f1)"
+    [[ -n "$exp_line" && -n "$pid_line" && -n "$start_line" && -n "$done_line" ]] \
+        && (( pid_line == exp_line + 1 && start_line == pid_line + 1 && start_line < done_line )) \
+        && (( $(grep -c '^k8s_submit_pid=' "$env") == 1 ))
+}
+if submit_pid_keys_ok "$adopt_rd_bare/run.env"; then
+    ok "a bare submit records its own pid and start time at run.env's first write"
+else
+    no "a bare submit records its own pid and start time at run.env's first write" "$(cat "$adopt_rd_bare/run.env")"
+fi
+if submit_pid_keys_ok "$adopt_rd_order/run.env" \
+    && [[ "$(sed -n 's/^k8s_submit_pid=//p' "$adopt_rd_order/run.env")" == "$(sed -n 's/^k8s_client_pid=//p' "$adopt_rd_order/run.env")" ]]; then
+    ok "run's submit records its own pid (the run process) at run.env's first write"
+else
+    no "run's submit records its own pid (the run process) at run.env's first write" "$(cat "$adopt_rd_order/run.env" 2>/dev/null)"
 fi
 
 # The ordinary path: driver confirmed dead, adopt re-attaches exactly as

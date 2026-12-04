@@ -9389,6 +9389,19 @@ EOF
         # died mid-push. A run.env with neither key predates the marker and
         # is adopted as before.
         printf 'INPUTS_PUSH_EXPECTED=true\n'
+        # The submitting process itself ($$, the script's own pid, so the
+        # same value whether this is a bare `submit` or the one inside
+        # `run`/`resume`) and its fs_proc_start_time, with the same meaning
+        # as the k8s_client_pid pair. A liveness signal only, never a kill
+        # target, and read only while INPUTS_PUSH_COMPLETE is still absent:
+        # fork-sandbox-status.sh's run_state() reads a live submit as
+        # "starting" (an image pull or a quota queue can take minutes) and
+        # a dead one as "abandoned" at once (it died before the pod got its
+        # inputs, so the pod gives up on its own). Deliberately NOT
+        # k8s_client_pid: a bare submit has no wait/collect to follow and
+        # must not claim the run's driver pid (see k8s_record_client_pid).
+        printf 'k8s_submit_pid=%s\n' "$$"
+        printf 'k8s_submit_pid_start=%s\n' "$(fs_proc_start_time "$$")"
         # Read back by cmd_collect, before cmd_fetch, and handed to
         # cmd_fetch's own --upstream/--upstream-none: resolved once above,
         # at submit time, so a later collect or re-collect applies the same
