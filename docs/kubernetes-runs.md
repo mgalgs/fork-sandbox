@@ -652,7 +652,11 @@ takes: `mktemp -d` under the same
   inside `run`/`resume`) and its start time, with the same meaning as the
   `k8s_client_pid` pair. They are a liveness signal for `status` only, never
   a kill target, and are read only while the push is incomplete. A bare
-  `submit` still records no `k8s_client_pid`.
+  `submit` still records no `k8s_client_pid`. The submit also holds an
+  exclusive `flock` on `DIR/.submit.lock` over the same window (from that
+  first write until `INPUTS_PUSH_COMPLETE`), which backs the pid up for a
+  `status` reader in another pid namespace, the way `.driver.lock` backs up
+  `k8s_client_pid`.
 - `task-meta.json` -- present only with `--task-meta`, the same flag and
   the same meaning as the local path's own (see "Recommended --task-meta
   fields" in `sandbox-run-log.py`'s header). `--task-meta` used to be
@@ -1075,7 +1079,8 @@ a line naming the `adopt` command to run.
 lives.** A plain `--k8s` run has no recorded driver until its submit has
 pushed the pod's inputs, and getting there (proxy pod, Job, a first image
 pull, a queue behind the namespace quota) can take minutes. `status` reads
-such a run as `starting` while `k8s_submit_pid` is alive, and the monitor
+such a run as `starting` while `k8s_submit_pid` is alive or its
+`.submit.lock` is held, and the monitor
 waits silently, without the 60-second "never started" verdict a local run
 gets. A submit that died before finishing the push reads `abandoned` at
 once (`--json`: `failed`), and the text says the pod gives up on its own
