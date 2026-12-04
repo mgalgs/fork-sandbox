@@ -101,8 +101,9 @@
 #
 # A --k8s run still in its submit (proxy pod, Job, image pull, a queue
 # behind the namespace quota, then the inputs push) reads "starting" while
-# the submitting process, recorded as k8s_submit_pid in run.env, is alive,
-# however long that takes: --monitor and --monitor-terminal wait on it
+# the submitting process, recorded as k8s_submit_pid in run.env, is alive
+# or holds the run's .submit.lock (what a reader in another pid namespace,
+# which cannot see that pid, goes by), however long that takes: --monitor and --monitor-terminal wait on it
 # silently, with none of a local run's 60-second "never started" verdict.
 # A submit that died before finishing the push reads "abandoned" at once
 # (--json: failed), and the text says the pod gives up on its own and
