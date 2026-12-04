@@ -22251,6 +22251,30 @@ if grep -q 'codex-proxy' "$rd_codex_out" \
 else
     no "Codex render has a per-run proxy, URL and proxy-only token Secret"
 fi
+if grep -q 'Warning: codex home' "$rd_codex_out"; then
+    no "a codex home with no cooldown launches with no cooldown warning" "$(grep 'Warning: codex home' "$rd_codex_out")"
+else
+    ok "a codex home with no cooldown launches with no cooldown warning"
+fi
+# The codex home cooldown at launch: one warning line naming the home and
+# its expiry, and the launch goes ahead (codex has no balancer to refuse).
+rd_codex_cd_state="$(newdir)"; tmpdirs+=("$rd_codex_cd_state")
+# shellcheck disable=SC1091
+rd_codex_cd_until="$(XDG_STATE_HOME="$rd_codex_cd_state" bash -c \
+    'source "$1" && fs_codex_cooldown_record "$2" "You have hit your usage limit." "" "$(( $(date +%s) + 4000 ))"' \
+    _ "$repo_dir/scripts/fork-sandbox-lib.sh" "$rd_codex_home" | cut -f2)"
+rd_codex_cd_out="$(newdir)/codex-cd.yaml"; tmpdirs+=("$(dirname "$rd_codex_cd_out")")
+if XDG_STATE_HOME="$rd_codex_cd_state" CODEX_HOME="$rd_codex_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" \
+    "$k8s_sh" submit --dry-run --branch fs-k8s-test-rd-codex-cd \
+    --harness codex --model gpt-5.6-sol --run-dir "$rd_codex_dry" \
+    "$proj_dir" "$handoff_file" > "$rd_codex_cd_out" 2>&1; then
+    ok "a composed Codex seat whose codex home is cooling down still renders"
+else
+    no "a composed Codex seat whose codex home is cooling down still renders" "$(cat "$rd_codex_cd_out")"
+fi
+check "...with one warning line naming the codex home and its expiry" \
+    "Warning: codex home $(realpath -m "$rd_codex_home") is cooling down until $rd_codex_cd_until after a codex usage-limit failure; launching anyway." \
+    "$(grep 'Warning: codex home' "$rd_codex_cd_out")"
 codex_render_conf="$(sed -n '/^  nginx.conf: |$/,/^---$/p' "$rd_codex_out")"
 if [[ "$(grep -cF 'location = /v1/responses' <<< "$codex_render_conf")" == 2 ]] \
     && grep -qF 'proxy_pass $upstream/backend-api/codex/responses$is_args$args;' \
@@ -23237,6 +23261,75 @@ if jq -e --arg k "$rdcolcd_cred" 'has($k)' "$rdcolcd4_state/fork-sandbox/claude-
         "$(cat "$rdcolcd4_state/fork-sandbox/claude-cooldowns.json" 2>/dev/null)"
 else
     ok "collect records nothing when the reset passed between the failure and the collect"
+fi
+
+# A codex leg that died on a codex usage limit: the pod's runner reports the
+# message, the failure time and the reset it derived where codex ran;
+# collect records the cooldown for the codex home the run's login came
+# from (run.env's CODEX_AUTH_PATH), stamps codex_cooldown_until and says so.
+rdcolcx_state="$(newdir)"; tmpdirs+=("$rdcolcx_state")
+rdcolcx_home="$(newdir)"; tmpdirs+=("$rdcolcx_home")
+rdcolcx_run_dir="$(mktemp -d /var/tmp/claude-scratch/forks/fs-k8s-test-rdcolcx.XXXXXX)"; tmpdirs+=("$rdcolcx_run_dir")
+printf 'RUNNER=1\nharness=codex\nmodel=gpt-5.6-sol\nCODEX_AUTH_PATH=%s/auth.json\n' \
+    "$rdcolcx_home" > "$rdcolcx_run_dir/run.env"
+rdcolcx_pod_dir="$(newdir)"; tmpdirs+=("$rdcolcx_pod_dir")
+rdcolcx_at=$(( $(date +%s) - 600 ))
+rdcolcx_reset=$(( rdcolcx_at + 5400 ))
+jq -cn --arg m "You've hit your usage limit. Try again at 3:30 PM." --argjson at "$rdcolcx_at" \
+    --argjson r "$rdcolcx_reset" \
+    '{exit_code:1, harness_error:$m, codex_usage_limit_error:$m, codex_usage_limit_at:$at,
+      codex_usage_limit_reset:$r}' > "$rdcolcx_pod_dir/summary.json"
+XDG_STATE_HOME="$rdcolcx_state" K8S_STUB_RUN_COMPLETE=0 \
+    K8S_STUB_RUN_DIR_PULL_PATH="$rdcolcx_run_dir" K8S_STUB_RUN_DIR_PULL_SRC="$rdcolcx_pod_dir" \
+    collectstub_collect "$rdcolcd_log" "$rdcolcd_out" \
+    --branch fs-k8s-test-rdcolcx --run-dir "$rdcolcx_run_dir" "$proj_dir"
+check "collect records a codex home cooldown at the reset the pod derived" "$rdcolcx_reset" \
+    "$(jq -r --arg k "$rdcolcx_home" '.[$k].until // empty' "$rdcolcx_state/fork-sandbox/codex-cooldowns.json" 2>/dev/null)"
+rdcolcx_iso="$(date -u -d "@$rdcolcx_reset" +%Y-%m-%dT%H:%M:%SZ)"
+check "collect stamps codex_cooldown_until into summary.json" "$rdcolcx_iso" \
+    "$(jq -r '.codex_cooldown_until // empty' "$rdcolcx_run_dir/summary.json" 2>/dev/null)"
+check "collect keeps the pod's codex_usage_limit_* keys" "true true true" \
+    "$(jq -r '"\(.codex_usage_limit_error | type == "string") \(.codex_usage_limit_at == '"$rdcolcx_at"') \(.codex_usage_limit_reset == '"$rdcolcx_reset"')"' "$rdcolcx_run_dir/summary.json" 2>/dev/null)"
+if grep -qF "codex home $rdcolcx_home is cooled down until $rdcolcx_iso" "$rdcolcd_out"; then
+    ok "collect says which codex home is cooled down, and until when"
+else
+    no "collect says which codex home is cooled down, and until when" "$(cat "$rdcolcd_out")"
+fi
+if [[ ! -e "$rdcolcx_state/fork-sandbox/claude-cooldowns.json" ]]; then
+    ok "a codex usage limit records no Claude cooldown"
+else
+    no "a codex usage limit records no Claude cooldown" "$(cat "$rdcolcx_state/fork-sandbox/claude-cooldowns.json")"
+fi
+# With no derived reset, the message is parsed; nothing parseable is 60
+# minutes from the failure.
+rdcolcx2_run_dir="$(mktemp -d /var/tmp/claude-scratch/forks/fs-k8s-test-rdcolcx2.XXXXXX)"; tmpdirs+=("$rdcolcx2_run_dir")
+cp "$rdcolcx_run_dir/run.env" "$rdcolcx2_run_dir/run.env"
+jq -cn --arg m "Quota exceeded. Check your plan and billing details." --argjson at "$rdcolcx_at" \
+    '{exit_code:1, harness_error:$m, codex_usage_limit_error:$m, codex_usage_limit_at:$at}' \
+    > "$rdcolcx_pod_dir/summary.json"
+rm -f -- "$rdcolcx_state/fork-sandbox/codex-cooldowns.json"
+XDG_STATE_HOME="$rdcolcx_state" K8S_STUB_RUN_COMPLETE=0 \
+    K8S_STUB_RUN_DIR_PULL_PATH="$rdcolcx2_run_dir" K8S_STUB_RUN_DIR_PULL_SRC="$rdcolcx_pod_dir" \
+    collectstub_collect "$rdcolcd_log" "$rdcolcd_out" \
+    --branch fs-k8s-test-rdcolcx2 --run-dir "$rdcolcx2_run_dir" "$proj_dir"
+check "collect falls back to 60 minutes from the failure" "$(( rdcolcx_at + 3600 ))" \
+    "$(jq -r --arg k "$rdcolcx_home" '.[$k].until // empty' "$rdcolcx_state/fork-sandbox/codex-cooldowns.json" 2>/dev/null)"
+# A failure that is not a codex usage limit records nothing.
+rdcolcx3_run_dir="$(mktemp -d /var/tmp/claude-scratch/forks/fs-k8s-test-rdcolcx3.XXXXXX)"; tmpdirs+=("$rdcolcx3_run_dir")
+cp "$rdcolcx_run_dir/run.env" "$rdcolcx3_run_dir/run.env"
+jq -cn '{exit_code:1, harness_error:"stream disconnected before completion"}' \
+    > "$rdcolcx_pod_dir/summary.json"
+rm -f -- "$rdcolcx_state/fork-sandbox/codex-cooldowns.json"
+XDG_STATE_HOME="$rdcolcx_state" K8S_STUB_RUN_COMPLETE=0 \
+    K8S_STUB_RUN_DIR_PULL_PATH="$rdcolcx3_run_dir" K8S_STUB_RUN_DIR_PULL_SRC="$rdcolcx_pod_dir" \
+    collectstub_collect "$rdcolcd_log" "$rdcolcd_out" \
+    --branch fs-k8s-test-rdcolcx3 --run-dir "$rdcolcx3_run_dir" "$proj_dir"
+if [[ ! -e "$rdcolcx_state/fork-sandbox/codex-cooldowns.json" ]] \
+    && ! jq -e 'has("codex_cooldown_until")' "$rdcolcx3_run_dir/summary.json" >/dev/null 2>&1; then
+    ok "collect records no codex cooldown for an ordinary codex failure"
+else
+    no "collect records no codex cooldown for an ordinary codex failure" \
+        "$(cat "$rdcolcx_state/fork-sandbox/codex-cooldowns.json" 2>/dev/null)"
 fi
 
 # A pod that saved a leftover-work patch (see the runner section below):

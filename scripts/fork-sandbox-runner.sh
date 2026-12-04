@@ -491,6 +491,43 @@ fs_note_claude_leg_error() {
         | tee -a "$sandbox_log" >&2
 }
 
+# The codex twin (see "Codex home cooldowns" in fork-sandbox-lib.sh and
+# docs/credential-balancing.md, "Codex"): a codex leg that dies on a codex
+# usage limit puts the codex home this run read its login from on a
+# cooldown. The reset is derived HERE, where codex ran (its message names
+# a zoneless local time; else the newest full rate-limit snapshot in the
+# leg's own stream and in the rollouts it wrote since it started), and a
+# pod run hands it to fork-sandbox-k8s.sh's collect in summary.json beside
+# the message and the failure time. Never retried: fs_leg_error_retryable
+# is false for every codex error, and the codex resume-retry matches only
+# a missing rollout.
+codex_usage_limit_error=""
+codex_usage_limit_at=""
+codex_usage_limit_reset=""
+codex_cooldown_until=""
+fs_note_codex_leg_error() {
+    local harness="$1" err="$2" events_file="$3" since="$4" out home
+    local -a streams=()
+    [[ "$harness" == codex ]] || return 0
+    fs_codex_usage_limit_error "$err" || return 0
+    codex_usage_limit_error="$err"
+    codex_usage_limit_at="$(date +%s)"
+    [[ -n "$events_file" ]] && streams+=("$events_file")
+    [[ -d "${run_dir:-}/codex-sessions" ]] && streams+=("$run_dir/codex-sessions")
+    [[ -n "${session_state:-}" && -d "$session_state" ]] && streams+=("$session_state")
+    codex_usage_limit_reset="$(fs_codex_usage_limit_reset "$codex_usage_limit_at" "$err" \
+        "$since" "${streams[@]}")"
+    [[ "${runner_in_sandbox:-0}" == 1 ]] && return 0
+    home=default
+    [[ -n "${codex_auth_src:-}" ]] && home="$(dirname -- "$codex_auth_src")"
+    out="$(fs_codex_cooldown_record "$home" "$err" "$codex_usage_limit_at" \
+        "$codex_usage_limit_reset")" || return 0
+    codex_cooldown_until="${out#*$'\t'}"
+    printf 'fork-sandbox: codex home %s is cooled down until %s (usage limit: %s)\n' \
+        "$(_fs_codex_cooldown_key "$home")" "$codex_cooldown_until" "$err" \
+        | tee -a "$sandbox_log" >&2
+}
+
 # fs_leg_error_retryable is in fork-sandbox-lib.sh, shared with the k8s
 # entrypoint's own claude-leg retry.
 
@@ -552,6 +589,8 @@ fs_run_claude_leg_with_retry() {
     local harness="$1" events_file="$2" sandbox_log="$3" desc="$4" \
         attempt_fn="$5" fmt="$6"
     local rc err attempt=0 delay num_delays="${#FS_LEG_RETRY_DELAYS_ARR[@]}"
+    local leg_started
+    leg_started="$(date +%s)"
     fs_retry_records='[]'
     fs_retry_count=0
     fs_retry_extra_cost=""
@@ -605,6 +644,7 @@ fs_run_claude_leg_with_retry() {
         fi
     fi
     [[ "$rc" != 0 ]] && fs_note_claude_leg_error "$harness" "$err"
+    [[ "$rc" != 0 ]] && fs_note_codex_leg_error "$harness" "$err" "$events_file" "$leg_started"
     if (( fs_retry_count > 0 )) && [[ -n "$fmt" ]]; then
         local f cost_i
         for f in "$events_file".attempt*; do
@@ -4826,6 +4866,9 @@ loop_findings() {
         printf 'cooldown:  Claude credential %s cooled down until %s\n' \
             "${claude_credentials_source:-default}" "$claude_credential_cooldown_until"
     fi
+    if [[ -n "${codex_cooldown_until:-}" ]]; then
+        printf 'cooldown:  codex home cooled down until %s\n' "$codex_cooldown_until"
+    fi
     printf 'commits:   %s\n' "$n_commits"
     if [[ -n "$run_cost_fmt" ]]; then
         printf 'cost:      $%s\n' "$run_cost_fmt"
@@ -5188,6 +5231,10 @@ jq -n \
     --arg claude_usage_limit_error "${claude_usage_limit_error:-}" \
     --arg claude_usage_limit_at "${claude_usage_limit_at:-}" \
     --arg claude_credential_cooldown_until "${claude_credential_cooldown_until:-}" \
+    --arg codex_usage_limit_error "${codex_usage_limit_error:-}" \
+    --arg codex_usage_limit_at "${codex_usage_limit_at:-}" \
+    --arg codex_usage_limit_reset "${codex_usage_limit_reset:-}" \
+    --arg codex_cooldown_until "${codex_cooldown_until:-}" \
     --arg account_profile "${account_profile:-}" \
     --arg account_profile_via "${account_profile_via:-}" \
     --arg end_reason "${end_reason:-}" \
@@ -5270,6 +5317,17 @@ jq -n \
             {claude_usage_limit_at: ($claude_usage_limit_at | tonumber)} end) end)
     + (if $claude_credential_cooldown_until == "" then {} else
         {claude_credential_cooldown_until: $claude_credential_cooldown_until} end)
+    # The codex twin: the message, when the leg died, and the reset derived
+    # where codex ran (what a pod run hands collect), then the expiry once
+    # a cooldown was recorded. All absent otherwise.
+    + (if $codex_usage_limit_error == "" then {} else
+        {codex_usage_limit_error: $codex_usage_limit_error}
+        + (if $codex_usage_limit_at == "" then {} else
+            {codex_usage_limit_at: ($codex_usage_limit_at | tonumber)} end)
+        + (if $codex_usage_limit_reset == "" then {} else
+            {codex_usage_limit_reset: ($codex_usage_limit_reset | tonumber)} end) end)
+    + (if $codex_cooldown_until == "" then {} else
+        {codex_cooldown_until: $codex_cooldown_until} end)
     # The account profile (docs/account-profiles.md) and how it was chosen:
     # present on every run whose run.sh carries it, account_profile null
     # when via is "none". A name, never token material.

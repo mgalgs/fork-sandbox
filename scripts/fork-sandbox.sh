@@ -7879,6 +7879,14 @@ fi
 [[ "$wake_reply" == true ]] && wake_reply_outbox="$outbox_dir"
 fs_reject_unsafe_chars "$outbox_dir"
 
+# A codex home cooling down after a codex usage-limit failure is never
+# refused (one login per profile, no balancer): one warning line, once per
+# run however many codex seats it has. A pod run's warning comes from
+# fork-sandbox-k8s.sh submit instead.
+if [[ -n "${codex_auth_src:-}" && "${k8s_runner_mode:-false}" != true ]]; then
+    fs_codex_cooldown_warn "$(dirname -- "$codex_auth_src")"
+fi
+
 # Codex writes account quota snapshots only to its private rollout logs; its
 # --json stdout carries token counts but omits rate limits. Preserve the
 # narrow sessions subtree for the host-side run-end archival reader, which

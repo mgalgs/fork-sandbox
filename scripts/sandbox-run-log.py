@@ -87,6 +87,12 @@ Claude credential cooldown (claude_credential_cooldown_until):
   Until then the balancer offers that credential to no headroom hook -- see
   docs/credential-balancing.md.
 
+Codex home cooldown (codex_cooldown_until):
+  Present only when a codex leg of the run died on a codex usage-limit
+  error and the codex home it ran under was put on a cooldown: the ISO UTC
+  time it expires. A launch on that home until then prints a warning --
+  see docs/credential-balancing.md, "Codex".
+
 Account profile (account_profile, account_profile_via):
   Which account profile the run was billed under, and how it was chosen:
   `flag` (the profile holding --claude-credentials), `session` (the profile
@@ -332,6 +338,7 @@ SUMMARY_FIELDS = [
     "claude_credentials_source",
     "claude_credentials_via",
     "claude_credential_cooldown_until",
+    "codex_cooldown_until",
     "account_profile",
     "account_profile_via",
     "end_reason",

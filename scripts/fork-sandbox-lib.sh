@@ -3241,26 +3241,43 @@ _fs_claude_cooldown_key() {
     "$FS_REALPATH" -m -- "$p" 2>/dev/null || printf '%s\n' "$p"
 }
 
-# The Python half. Modes:
+# The Python half, shared by the Claude credential cooldowns and the codex
+# home cooldowns (see "Codex home cooldowns" below); FS_COOLDOWN_KIND
+# (claude, the default, or codex) picks which message forms parse_reset
+# knows and how a warning names the state. Modes:
 #   expiry <now> <message>                  -> "<epoch>\t<iso>\t<parsed|fallback>"
-#   record <file> <tmp> <now> <key> <message> <failed-at>
+#   record <file> <tmp> <now> <key> <message> <failed-at> [<reset>]
 #                                           -> writes <tmp>; "<epoch>\t<iso>";
 #                                              exit 3 (nothing written) when
-#                                              the reset already passed
+#                                              the reset already passed.
+#                                              <reset>, an epoch derived where
+#                                              the leg ran, replaces parsing
+#                                              <message> (codex only)
 #   active <file> <now> <key>...            -> "<index>\t<epoch>\t<iso>" per
 #                                              candidate still cooling down
+#   codex-reset <failed-at> <message> <since> <stream-or-dir>...
+#                                           -> "<epoch>" of the reset, or
+#                                              nothing (see
+#                                              fs_codex_usage_limit_reset)
 _fs_claude_cooldown_py() {
+    FS_COOLDOWN_KIND=claude _fs_cooldown_py "$@"
+}
+_fs_cooldown_py() {
     FS_COOLDOWN_FALLBACK="$FS_CLAUDE_COOLDOWN_FALLBACK_SEC" \
     FS_COOLDOWN_MAX="$FS_CLAUDE_COOLDOWN_MAX_SEC" \
+    FS_COOLDOWN_KIND="${FS_COOLDOWN_KIND:-claude}" \
     python3 - "$@" <<'PY'
 import datetime as dt
 import json
 import os
 import re
 import sys
+import time
 
 FALLBACK = int(os.environ["FS_COOLDOWN_FALLBACK"])
 MAX = int(os.environ["FS_COOLDOWN_MAX"])
+KIND = os.environ.get("FS_COOLDOWN_KIND", "claude")
+WHAT = "codex home cooldowns" if KIND == "codex" else "Claude credential cooldowns"
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun",
           "jul", "aug", "sep", "oct", "nov", "dec"]
 RESET = re.compile(
@@ -3276,7 +3293,7 @@ def iso(epoch):
     return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def parse_reset(message, now):
+def parse_reset_claude(message, now):
     """The next occurrence after `now` of the reset the message names, or None."""
     m = EPOCH.search(message)
     if m:
@@ -3322,6 +3339,189 @@ def parse_reset(message, now):
     return None
 
 
+# codex's own wording (codex-rs, UsageLimitReachedError): "... Try again at
+# 3:30 PM." on the day it resets, "Try again at Dec 7th, 2026 3:30 PM."
+# otherwise -- the codex process's LOCAL time, with no zone -- and, in
+# older releases, "Try again in 2 days 3 hours 5 minutes." A zoneless
+# time is read in FS_COOLDOWN_TZ (an IANA name) when set, else in this
+# process's local zone; the runner derives the reset where codex ran, so
+# the two zones agree (see fs_codex_usage_limit_reset).
+CODEX_AT = re.compile(
+    r"try again at\s+"
+    r"(?:(?P<mon>[a-z]{3,9})\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s+"
+    r"(?:(?P<year>\d{4})\s+)?(?:at\s+)?)?"
+    r"(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ampm>[ap])\.?m?\.?",
+    re.IGNORECASE)
+CODEX_IN = re.compile(r"try again in\s+([0-9][0-9a-z ,]*)", re.IGNORECASE)
+CODEX_UNIT = re.compile(
+    r"(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b",
+    re.IGNORECASE)
+
+
+def local_epoch(y, mo, d, h, mi, tz):
+    if tz is not None:
+        return int(dt.datetime(y, mo, d, h, mi, tzinfo=tz).timestamp())
+    return int(time.mktime((y, mo, d, h, mi, 0, 0, 0, -1)))
+
+
+def parse_reset_codex(message, now):
+    m = CODEX_IN.search(message)
+    if m:
+        secs = 0
+        for n, unit in CODEX_UNIT.findall(m.group(1)):
+            u = unit.lower()[0]
+            secs += int(n) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[u]
+        return now + secs if secs > 0 else None
+    m = CODEX_AT.search(message)
+    if not m:
+        return None
+    tz = None
+    if os.environ.get("FS_COOLDOWN_TZ"):
+        try:
+            from zoneinfo import ZoneInfo
+            tz = ZoneInfo(os.environ["FS_COOLDOWN_TZ"])
+        except Exception:
+            tz = None
+    hour, minute = int(m.group("h")), int(m.group("m") or 0)
+    if not 1 <= hour <= 12 or minute > 59:
+        return None
+    hour = hour % 12 + (12 if m.group("ampm").lower() == "p" else 0)
+    now_local = (dt.datetime.fromtimestamp(now, tz) if tz is not None
+                 else dt.datetime.fromtimestamp(now))
+    try:
+        if m.group("mon"):
+            mon = m.group("mon")[:3].lower()
+            if mon not in MONTHS:
+                return None
+            month, day = MONTHS.index(mon) + 1, int(m.group("day"))
+            years = ([int(m.group("year"))] if m.group("year")
+                     else [now_local.year, now_local.year + 1])
+            for year in years:
+                t = local_epoch(year, month, day, hour, minute, tz)
+                if t > now:
+                    return t
+            return None
+        day = now_local.date()
+        for _ in range(2):
+            t = local_epoch(day.year, day.month, day.day, hour, minute, tz)
+            if t > now:
+                return t
+            day += dt.timedelta(days=1)
+    except (ValueError, OverflowError):
+        return None
+    return None
+
+
+def parse_reset(message, now):
+    t = parse_reset_claude(message, now)
+    if t is None and KIND == "codex":
+        t = parse_reset_codex(message, now)
+    return t
+
+
+def snapshot_reset(paths, since, failed_at):
+    """The reset of the most recent codex rate-limit snapshot that shows a
+    window at or past 100%, from codex JSON (its --json stream, or a rollout
+    log's token_count events: {"rate_limits": {"primary": {"used_percent",
+    "resets_at" | "resets_in_seconds", ...}, "secondary": {...}}}), or None.
+    Files older than <since> are skipped (another leg's rollout); a reset
+    not after the failure is no reset."""
+    files = []
+    for p in paths:
+        if os.path.isdir(p):
+            for root, dirs, names in os.walk(p):
+                dirs.sort()
+                files += [os.path.join(root, n) for n in sorted(names)
+                          if n.endswith(".jsonl")]
+        elif os.path.isfile(p):
+            files.append(p)
+    best = None  # (sort key, reset)
+    order = 0
+    for f in files:
+        try:
+            mtime = os.path.getmtime(f)
+            if since and mtime < since:
+                continue
+            fh = open(f, "rb")
+        except OSError:
+            continue
+        with fh:
+            for raw in fh:
+                order += 1
+                if b"rate_limits" not in raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                stamp = None
+                if isinstance(row, dict) and isinstance(row.get("timestamp"), str):
+                    try:
+                        stamp = dt.datetime.fromisoformat(
+                            row["timestamp"].replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        stamp = None
+                for rl in find_rate_limits(row, 0):
+                    r = full_window_reset(rl, stamp if stamp is not None else failed_at)
+                    if r is None:
+                        continue
+                    # A line with no timestamp (the --json stream's) is
+                    # placed at its file's last write.
+                    key = (stamp if stamp is not None else mtime, order)
+                    if best is None or key >= best[0]:
+                        best = (key, r)
+    if best is None or best[1] <= failed_at:
+        return None
+    return int(best[1])
+
+
+def find_rate_limits(obj, depth):
+    if depth > 6:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "rate_limits" and isinstance(v, dict):
+                yield v
+            elif isinstance(v, (dict, list)):
+                yield from find_rate_limits(v, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from find_rate_limits(v, depth + 1)
+
+
+def num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def full_window_reset(rl, base):
+    """The latest reset among this snapshot's windows at or past 100%."""
+    out = None
+    for w in rl.values():
+        if not isinstance(w, dict):
+            continue
+        pct = num(w.get("used_percent"))
+        if pct is None or pct < 100:
+            continue
+        r = num(w.get("resets_at"))
+        if r is not None and r > 1e12:
+            r = r / 1000.0
+        if r is None and isinstance(w.get("resets_at"), str):
+            try:
+                r = dt.datetime.fromisoformat(
+                    w["resets_at"].replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                r = None
+        if r is None:
+            rel = num(w.get("resets_in_seconds"))
+            if rel is None:
+                rel = num(w.get("reset_after_seconds"))
+            if rel is not None and base is not None:
+                r = base + rel
+        if r is not None and (out is None or r > out):
+            out = r
+    return out
+
+
 def expiry(message, now):
     t = parse_reset(message, now)
     how = "parsed"
@@ -3339,7 +3539,7 @@ def load(path):
         return {}
     except OSError as e:
         sys.stderr.write("Warning: cannot read %s (%s); treating it as no "
-                         "Claude credential cooldowns.\n" % (path, e))
+                         "%s.\n" % (path, e, WHAT))
         return {}
     try:
         data = json.loads(text) if text.strip() else {}
@@ -3347,8 +3547,8 @@ def load(path):
             raise ValueError("not a JSON object")
     except ValueError:
         sys.stderr.write("Warning: %s is not a valid cooldown file; treating "
-                         "it as no Claude credential cooldowns (delete it to "
-                         "silence this).\n" % path)
+                         "it as no %s (delete it to "
+                         "silence this).\n" % (path, WHAT))
         return {}
     return data
 
@@ -3367,13 +3567,17 @@ if mode == "expiry":
     print("%d\t%s\t%s" % (t, iso(t), how))
 elif mode == "record":
     path, tmp, now, key, message, failed_at = sys.argv[2:8]
+    reset = sys.argv[8] if len(sys.argv) > 8 else ""
     now = int(now)
     # The reset is the next one after the FAILURE, not after now: a k8s
     # collect can run long after the leg died, and rolling a reset that has
     # since passed forward a day (or a year, clamped to the cap) would bench
     # a healthy credential. A failure time in the future is taken as now.
     failed_at = min(int(failed_at), now) if failed_at else now
-    t, _ = expiry(message, failed_at)
+    if reset.isdigit() and int(reset) > failed_at:
+        t = min(int(reset), failed_at + MAX)
+    else:
+        t, _ = expiry(message, failed_at)
     if t <= now:
         sys.exit(3)
     data = {k: v for k, v in load(path).items()
@@ -3391,6 +3595,14 @@ elif mode == "active":
         t = until_of(data.get(key))
         if t is not None and t > now:
             print("%d\t%d\t%s" % (i, t, iso(t)))
+elif mode == "codex-reset":
+    failed_at, message, since = int(sys.argv[2]), sys.argv[3], sys.argv[4]
+    t = parse_reset(message, failed_at)
+    if t is None:
+        t = snapshot_reset(sys.argv[5:], int(since) if since.isdigit() else 0,
+                           failed_at)
+    if t is not None:
+        print("%d" % t)
 else:
     sys.exit("unknown mode %r" % mode)
 PY
@@ -3417,24 +3629,35 @@ fs_claude_cooldown_expiry() {
 # failure (with a warning) -- a failed record must never fail the run that
 # hit the limit.
 fs_claude_cooldown_record() {
-    local cred="$1" message="$2" failed_at="${3:-}" file dir key tmp lock_fd now out rc=0
-    [[ "$failed_at" =~ ^[0-9]+$ ]] || failed_at=""
-    file="$(fs_claude_cooldown_file)"
-    dir="$(dirname -- "$file")"
+    local cred="$1" message="$2" failed_at="${3:-}" key
     key="$(_fs_claude_cooldown_key "$cred")"
+    _fs_cooldown_record claude "$(fs_claude_cooldown_file)" "$key" \
+        "the Claude credential cooldown for $key" "$message" "$failed_at"
+}
+
+# _fs_cooldown_record <kind> <file> <key> <what> <message> <failed-at> [<reset>]:
+# the locked read-prune-write both cooldown kinds share (see
+# fs_claude_cooldown_record for the contract). <what> names the cooldown in
+# a warning; <reset> is passed through to the Python's record mode.
+_fs_cooldown_record() {
+    local kind="$1" file="$2" key="$3" what="$4" message="$5" failed_at="${6:-}" reset="${7:-}"
+    local dir tmp lock_fd now out rc=0
+    [[ "$failed_at" =~ ^[0-9]+$ ]] || failed_at=""
+    [[ "$reset" =~ ^[0-9]+$ ]] || reset=""
+    dir="$(dirname -- "$file")"
     now="$(date +%s)"
     if ! mkdir -p -- "$dir" 2>/dev/null || ! { exec {lock_fd}>"$file.lock"; } 2>/dev/null; then
-        echo "Warning: cannot write $file; the Claude credential cooldown for $key was not recorded." >&2
+        echo "Warning: cannot write $file; $what was not recorded." >&2
         return 1
     fi
     if ! flock -x "$lock_fd"; then
-        echo "Warning: cannot lock $file.lock; the Claude credential cooldown for $key was not recorded." >&2
+        echo "Warning: cannot lock $file.lock; $what was not recorded." >&2
         exec {lock_fd}>&- 2>/dev/null || true
         return 1
     fi
-    tmp="$(mktemp "$dir/.claude-cooldowns.json.XXXXXX" 2>/dev/null)" || rc=1
+    tmp="$(mktemp "$dir/.$(basename -- "$file").XXXXXX" 2>/dev/null)" || rc=1
     if (( rc == 0 )); then
-        out="$(_fs_claude_cooldown_py record "$file" "$tmp" "$now" "$key" "$message" "$failed_at")" || rc=$?
+        out="$(FS_COOLDOWN_KIND="$kind" _fs_cooldown_py record "$file" "$tmp" "$now" "$key" "$message" "$failed_at" "$reset")" || rc=$?
     fi
     if (( rc == 0 )) && ! mv -f -- "$tmp" "$file"; then
         rc=1
@@ -3444,7 +3667,7 @@ fs_claude_cooldown_record() {
     exec {lock_fd}>&- 2>/dev/null || true
     (( rc == 3 )) && return 1
     if (( rc != 0 )); then
-        echo "Warning: could not update $file; the Claude credential cooldown for $key was not recorded." >&2
+        echo "Warning: could not update $file; $what was not recorded." >&2
         return 1
     fi
     printf '%s\n' "$out"
@@ -3508,6 +3731,95 @@ fs_claude_cooldown_warn_pinned() {
     if (( ${#_FS_COOLDOWN_DROPPED[@]} )); then
         echo "Warning: Claude credential ${_FS_COOLDOWN_DROPPED[0]} after a usage-limit failure; launching anyway because it was chosen explicitly." >&2
     fi
+    return 0
+}
+
+# --- Codex home cooldowns ----------------------------------------------------
+#
+# The codex twin of the Claude credential cooldowns above (docs/credential-
+# balancing.md, "Codex"). A codex leg that dies on a codex usage limit puts
+# the codex home it ran under on a cooldown until the limit resets. codex has
+# one login per profile and no balancer, so nothing is ever filtered or
+# refused over it: a launch whose codex home is cooling down prints one
+# warning line and goes ahead. What the cooldown buys is that the failure is
+# recognized as a cap rather than an ordinary failure (never retried on the
+# same login; fs_leg_error_retryable is false for every codex error) and is
+# recorded where an operator can see it.
+#
+# State is the same shape and discipline as claude-cooldowns.json (flock,
+# temp file plus rename, prune on write, missing or corrupt means none),
+# keyed by the canonical codex home, in a sibling file.
+
+fs_codex_cooldown_file() {
+    printf '%s' "${XDG_STATE_HOME:-$HOME/.local/state}/fork-sandbox/codex-cooldowns.json"
+}
+
+# fs_codex_usage_limit_error <text>: true when <text> -- a codex leg's
+# harness error (fs_harness_error) -- is a codex usage-limit, rate-limit or
+# credits-exhausted message. THE ONE PLACE these patterns live; matched
+# loosely and case-insensitively on lowercased text, since the wording is
+# codex's, not a contract. Add a pattern here when a real sample turns up:
+#   hit (your|the) ... limit    "You've hit your usage limit. Try again at ..."
+#   usage limit                 the same, and "usage limit reached"
+#   rate limit                  "rate limit reached", "rate limit exceeded"
+#   too many requests | 429     "exceeded retry limit, last status: 429 Too
+#                               Many Requests" (codex retries 429s itself
+#                               first, so one that surfaces is a cap)
+#   quota                       "Quota exceeded. Check your plan and billing"
+#   credits                     "... purchase more credits", "out of credits"
+#   insufficient_quota          the API error code
+fs_codex_usage_limit_error() {
+    local low
+    [[ -n "${1:-}" ]] || return 1
+    low="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    [[ "$low" =~ hit\ (your|the)\ [^.]*limit ]] && return 0
+    [[ "$low" =~ usage\ limit|rate[\ _-]limit|too\ many\ requests|(^|[^0-9])429([^0-9]|$) ]] && return 0
+    [[ "$low" =~ quota|credits|insufficient_quota ]] && return 0
+    return 1
+}
+
+# The codex home a cooldown is keyed by: canonical. An empty argument or the
+# literal "default" is ${CODEX_HOME:-~/.codex}.
+_fs_codex_cooldown_key() {
+    local p="${1:-}"
+    [[ -z "$p" || "$p" == default ]] && p="${CODEX_HOME:-$HOME/.codex}"
+    "$FS_REALPATH" -m -- "$p" 2>/dev/null || printf '%s\n' "$p"
+}
+
+# fs_codex_usage_limit_reset <failed-at-epoch> <message> <since-epoch> \
+#     [<stream-or-dir>...]: the epoch a codex usage limit resets, or nothing.
+# In order: the reset <message> states (codex's "Try again at 3:30 PM",
+# "Try again at Dec 7th, 2026 3:30 PM" -- read in this process's zone, so
+# call it where codex ran -- "Try again in 2 days 3 hours", or the Claude
+# forms); else the reset of the most recent rate-limit snapshot showing a
+# window at or past 100% in the given codex JSON streams (files, or dirs of
+# rollout *.jsonl; files last modified before <since-epoch> are skipped as
+# another leg's); else nothing, and the record falls back to 60 minutes.
+# Never fails.
+fs_codex_usage_limit_reset() {
+    FS_COOLDOWN_KIND=codex _fs_cooldown_py codex-reset "$@" 2>/dev/null || true
+}
+
+# fs_codex_cooldown_record <codex-home> <message> [<failed-at-epoch>] [<reset-epoch>]:
+# puts <codex-home> on a cooldown until <reset-epoch> (from
+# fs_codex_usage_limit_reset) when it is after the failure, else until the
+# reset <message> names, else for 60 minutes; capped at 7 days from the
+# failure. Same output and return contract as fs_claude_cooldown_record.
+fs_codex_cooldown_record() {
+    local home="$1" message="$2" failed_at="${3:-}" reset="${4:-}" key
+    key="$(_fs_codex_cooldown_key "$home")"
+    _fs_cooldown_record codex "$(fs_codex_cooldown_file)" "$key" \
+        "the codex home cooldown for $key" "$message" "$failed_at" "$reset"
+}
+
+# fs_codex_cooldown_warn <codex-home>: one warning line when <codex-home> is
+# cooling down, naming it and the expiry; nothing otherwise. Never refuses.
+fs_codex_cooldown_warn() {
+    local key line
+    key="$(_fs_codex_cooldown_key "${1:-}")"
+    line="$(FS_COOLDOWN_KIND=codex _fs_cooldown_py active "$(fs_codex_cooldown_file)" "$(date +%s)" "$key" || true)"
+    [[ -n "$line" ]] || return 0
+    echo "Warning: codex home $key is cooling down until ${line##*$'\t'} after a codex usage-limit failure; launching anyway." >&2
     return 0
 }
 

@@ -308,6 +308,18 @@ check "a cooled-down run's row carries claude_credential_cooldown_until" '"2026-
 check "a run with no cooldown has no claude_credential_cooldown_until" 'false' \
     "$(query show "$(basename "$rd_kit")" | jq -c 'has("claude_credential_cooldown_until")')"
 
+printf '\n== record: codex_cooldown_until is lifted from summary.json ==\n'
+rd_codex_cd="$(mk_run_dir codexcooldown)"
+tmpdirs+=("$rd_codex_cd")
+sed 's/"exit_code":0/"codex_usage_limit_error":"You have hit your usage limit.","codex_cooldown_until":"2026-12-03T12:00:00Z","exit_code":1/' \
+    "$rd_kit/summary.json" > "$rd_codex_cd/summary.json"
+printf '1\n' > "$rd_codex_cd/exit-code"
+record "$rd_codex_cd" >/dev/null 2>"$tmp/err"
+check "a cooled-down codex run's row carries codex_cooldown_until" '"2026-12-03T12:00:00Z"' \
+    "$(query show "$(basename "$rd_codex_cd")" | jq -c '.codex_cooldown_until')"
+check "a run with no codex cooldown has no codex_cooldown_until" 'false' \
+    "$(query show "$(basename "$rd_kit")" | jq -c 'has("codex_cooldown_until")')"
+
 printf '\n== record: uncommitted_files and uncommitted_files_list are lifted from summary.json ==\n'
 rd_uncommitted="$(mk_run_dir uncommitted)"
 tmpdirs+=("$rd_uncommitted")

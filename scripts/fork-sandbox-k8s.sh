@@ -7536,6 +7536,12 @@ cmd_submit() {
             exit 1
         fi
     fi
+    # The codex home cooldown (docs/credential-balancing.md, "Codex") never
+    # refuses: codex has one login per profile and no balancer. One warning
+    # line, here for direct and forwarded launches alike.
+    if (( pipeline_has_codex )) && [[ -n "$codex_auth_path" ]]; then
+        fs_codex_cooldown_warn "$(dirname -- "$codex_auth_path")"
+    fi
     local claude_credentials_override="" claude_credentials_via="default"
     if [[ "$account_profile_via" != none ]]; then
         # fs_resolve_account_profile already refused a pinned path in no
@@ -11315,6 +11321,42 @@ k8s_record_claude_cooldown() {
     echo "fork-sandbox-k8s: Claude credential ${cred:-default} is cooled down until $until (usage limit: $msg)" >&2
 }
 
+# k8s_record_codex_cooldown <run_dir> <runner_mode>
+#
+# The k8s half of the codex home cooldown (docs/credential-balancing.md,
+# "Codex"). Only a composed (runner-mode) pod has a codex leg, and its
+# runner reports a codex usage-limit failure in summary.json:
+# codex_usage_limit_error, codex_usage_limit_at (the epoch the leg died)
+# and codex_usage_limit_reset (the reset derived in the pod, where codex's
+# zoneless "Try again at 3:30 PM" means what it says). The cooldown is
+# recorded here, in this machine's state, for the codex home whose login
+# the run was given (dirname of run.env's CODEX_AUTH_PATH), counted from
+# the failure. A recorded one adds codex_cooldown_until to summary.json and
+# prints one line. Best-effort: a failed record never fails the collect.
+k8s_record_codex_cooldown() {
+    local run_dir="$1" runner_mode="$2" msg failed_at reset auth home out until
+    [[ "$runner_mode" == 1 && -s "$run_dir/summary.json" ]] || return 0
+    msg="$(jq -r '.codex_usage_limit_error // empty | strings' \
+        "$run_dir/summary.json" 2>/dev/null || true)"
+    fs_codex_usage_limit_error "$msg" || return 0
+    failed_at="$(jq -r '.codex_usage_limit_at // empty | numbers | floor' \
+        "$run_dir/summary.json" 2>/dev/null || true)"
+    reset="$(jq -r '.codex_usage_limit_reset // empty | numbers | floor' \
+        "$run_dir/summary.json" 2>/dev/null || true)"
+    auth="$(read_env_value "$run_dir/run.env" CODEX_AUTH_PATH 2>/dev/null || true)"
+    home=default
+    [[ -n "$auth" ]] && home="$(dirname -- "$auth")"
+    out="$(fs_codex_cooldown_record "$home" "$msg" "$failed_at" "$reset")" || return 0
+    until="${out#*$'\t'}"
+    if jq --arg until "$until" '.codex_cooldown_until = $until' \
+        "$run_dir/summary.json" > "$run_dir/summary.json.part" 2>/dev/null; then
+        mv -f -- "$run_dir/summary.json.part" "$run_dir/summary.json"
+    else
+        rm -f -- "$run_dir/summary.json.part"
+    fi
+    echo "fork-sandbox-k8s: codex home $(_fs_codex_cooldown_key "$home") is cooled down until $until (usage limit: $msg)" >&2
+}
+
 # Preserve a terminal status when errexit stops collect before its normal
 # summary and exit-code writes. The exit-code sentinel is written last so a
 # status reader never sees it ahead of the summary.
@@ -11948,6 +11990,8 @@ cmd_collect() {
                                authorship_normalized,
                                agent_kit, harness_error, claude_usage_limit_error,
                                claude_usage_limit_at,
+                               codex_usage_limit_error, codex_usage_limit_at,
+                               codex_usage_limit_reset,
                                end_reason,
                                steps, refresh, report_from, finalize, dead_step}
                             | with_entries(select(.value != null))
@@ -12663,6 +12707,8 @@ cmd_collect() {
         k8s_record_claude_cooldown "$run_dir" "$runner_mode" \
             "$run_log_harness" "$run_log_claude_source" "$run_log_claude_via" \
             "$cooldown_evidence"
+        # Its codex twin, for the codex home the run's login came from.
+        k8s_record_codex_cooldown "$run_dir" "$runner_mode"
 
         fs_record_run_log "$run_dir"
 
