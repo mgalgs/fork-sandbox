@@ -3823,9 +3823,13 @@ rather than failing.
 A submit that finds every slot busy prints one line saying so (the number of
 slots, the cap) and one more with the seconds it waited once it gets a slot.
 It waits at most `K8S_PUSH_SLOT_WAIT` seconds (default `240`; a positive
-integer under `300`, because the pod's own 300-second `INPUTS_TIMEOUT` is
-already running while submit waits). When that runs out, `submit` fails with
-an error naming both keys and the usual failure cleanup runs.
+integer under `K8S_POD_INPUTS_TIMEOUT`, because the pod's own `INPUTS_TIMEOUT`
+is already running while submit waits). When that runs out, `submit` fails
+with an error naming both keys and the usual failure cleanup runs.
+`K8S_POD_INPUTS_TIMEOUT` (default `300`, a positive integer) is how long each
+agent pod waits for its push; set, it reaches the pod as `INPUTS_TIMEOUT`, so a
+large burst can queue longer (e.g. `900` with a slot wait of `840`) without
+adding slots.
 
 ## Limits
 

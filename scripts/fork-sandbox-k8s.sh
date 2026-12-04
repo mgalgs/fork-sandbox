@@ -1013,9 +1013,19 @@
 #                         small context/thread/attachment pushes are not.
 #   K8S_PUSH_SLOT_WAIT=   how long one submit waits for a free push slot
 #                         before failing, naming both keys. Optional;
-#                         defaults to 240; a positive integer under 300,
-#                         the pod's INPUTS_TIMEOUT, which is already
+#                         defaults to 240; a positive integer under
+#                         K8S_POD_INPUTS_TIMEOUT, which is already
 #                         running while submit waits.
+#   K8S_POD_INPUTS_TIMEOUT=
+#                         how long each agent pod waits for its repository
+#                         push before giving up (the entrypoint's
+#                         INPUTS_TIMEOUT). Optional; defaults to 300 (the
+#                         entrypoint's own default); a positive integer
+#                         (refused otherwise). Raise it, together with
+#                         K8S_PUSH_SLOT_WAIT, to let a burst of submits
+#                         queue longer for push slots without adding
+#                         slots. When set it reaches the pod as
+#                         INPUTS_TIMEOUT; unset renders nothing.
 #   GIT_USER_NAME=, GIT_USER_EMAIL=
 #                         identity the pod's commits land under. Optional;
 #                         default to a fixed fork-sandbox identity.
@@ -1724,11 +1734,16 @@ K8S_PUSH_CONCURRENCY="$(read_env_value "$k8s_env" K8S_PUSH_CONCURRENCY || true)"
 K8S_PUSH_CONCURRENCY="${K8S_PUSH_CONCURRENCY:-2}"
 K8S_PUSH_SLOT_WAIT="$(read_env_value "$k8s_env" K8S_PUSH_SLOT_WAIT || true)"
 K8S_PUSH_SLOT_WAIT="${K8S_PUSH_SLOT_WAIT:-240}"
-# The pod entrypoint's INPUTS_TIMEOUT default (fork-sandbox-k8s-entrypoint.sh),
-# counted from container start: a slot wait that reaches it can only end in a
-# pod that has already given up on its inputs, so K8S_PUSH_SLOT_WAIT must stay
-# under it.
-K8S_POD_INPUTS_TIMEOUT=300
+# How long the agent pod waits for its repository push: the entrypoint's
+# INPUTS_TIMEOUT (fork-sandbox-k8s-entrypoint.sh), counted from container
+# start. A slot wait that reaches it can only end in a pod that has already
+# given up on its inputs, so K8S_PUSH_SLOT_WAIT must stay under it. Unset, the
+# Job renders no INPUTS_TIMEOUT and the entrypoint's own default (300, the
+# value here) applies; set, it is passed to the pod explicitly.
+K8S_POD_INPUTS_TIMEOUT="$(read_env_value "$k8s_env" K8S_POD_INPUTS_TIMEOUT || true)"
+K8S_POD_INPUTS_TIMEOUT_SET=0
+[[ -z "$K8S_POD_INPUTS_TIMEOUT" ]] || K8S_POD_INPUTS_TIMEOUT_SET=1
+K8S_POD_INPUTS_TIMEOUT="${K8S_POD_INPUTS_TIMEOUT:-300}"
 # The namespace ResourceQuota's five limits, substituted into
 # manifests/k8s/00-namespace.yaml by cmd_install, which also validates them
 # (only install renders the quota, so no other verb fails over a bad one).
@@ -2065,10 +2080,16 @@ if [[ "${1-}" != check-grant && ! "$K8S_PUSH_CONCURRENCY" =~ ^[1-9][0-9]{0,2}$ ]
     echo "got '$K8S_PUSH_CONCURRENCY'." >&2
     exit 1
 fi
+if [[ "${1-}" != check-grant && ! "$K8S_POD_INPUTS_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    echo "Error: K8S_POD_INPUTS_TIMEOUT must be a positive integer of seconds" >&2
+    echo "(at most 999999), got '$K8S_POD_INPUTS_TIMEOUT'." >&2
+    exit 1
+fi
 if [[ "${1-}" != check-grant ]] && { [[ ! "$K8S_PUSH_SLOT_WAIT" =~ ^[1-9][0-9]{0,5}$ ]] \
     || (( K8S_PUSH_SLOT_WAIT >= K8S_POD_INPUTS_TIMEOUT )); }; then
     echo "Error: K8S_PUSH_SLOT_WAIT must be a positive integer of seconds under" >&2
-    echo "the pod's ${K8S_POD_INPUTS_TIMEOUT}s INPUTS_TIMEOUT, got '$K8S_PUSH_SLOT_WAIT'." >&2
+    echo "K8S_POD_INPUTS_TIMEOUT (the pod's INPUTS_TIMEOUT, ${K8S_POD_INPUTS_TIMEOUT}s)," >&2
+    echo "got '$K8S_PUSH_SLOT_WAIT'." >&2
     exit 1
 fi
 if [[ "${1-}" != check-grant ]]; then
@@ -8609,6 +8630,18 @@ CENV
 )"
     fi
 
+    # INPUTS_TIMEOUT, rendered only when K8S_POD_INPUTS_TIMEOUT is set in
+    # k8s.env: unset, the entrypoint's own default (the same 300 the slot-wait
+    # check above is measured against) applies and the Job is unchanged.
+    local inputs_timeout_env=""
+    if (( K8S_POD_INPUTS_TIMEOUT_SET )); then
+        inputs_timeout_env=$'\n'"$(cat <<CENV
+            - name: INPUTS_TIMEOUT
+              value: "$K8S_POD_INPUTS_TIMEOUT"
+CENV
+)"
+    fi
+
     # PI_HTTP_IDLE_TIMEOUT_MS, rendered only when K8S_PI_IDLE_TIMEOUT or its
     # K8S_PROXY_READ_TIMEOUT fallback (K8S_PI_IDLE_TIMEOUT_SRC, resolved
     # once at parse time above) is set -- converted to milliseconds here,
@@ -8845,7 +8878,7 @@ CENV
             - name: RUN_TTL
               value: "$K8S_RUN_TTL"
             - name: OUTBOX_MAX_BYTES
-              value: "$outbox_max_bytes"${model_discovery_env}${allow_unlisted_model_env}${pi_idle_timeout_env}${review_loop_env}${claude_env}${codex_env}${review_model_env}${pi_args_env}${claude_effort_env}${extra_refs_env}${session_harness_store_env}${resume_session_env}${session_id_env}${refresh_env}${run_dir_env}
+              value: "$outbox_max_bytes"${inputs_timeout_env}${model_discovery_env}${allow_unlisted_model_env}${pi_idle_timeout_env}${review_loop_env}${claude_env}${codex_env}${review_model_env}${pi_args_env}${claude_effort_env}${extra_refs_env}${session_harness_store_env}${resume_session_env}${session_id_env}${refresh_env}${run_dir_env}
             - name: FORK_SANDBOX_LEG_HANDOFF_DIR
               value: "$leg_handoff_dir"
           securityContext:
@@ -8975,7 +9008,7 @@ VYAML
             - name: RUN_TTL
               value: "$K8S_RUN_TTL"
             - name: OUTBOX_MAX_BYTES
-              value: "$outbox_max_bytes"${model_discovery_env}${allow_unlisted_model_env}${pi_idle_timeout_env}${review_loop_env}${claude_env}${review_model_env}${pi_args_env}${claude_effort_env}${extra_refs_env}${session_harness_store_env}${resume_session_env}${session_id_env}${refresh_env}${run_dir_env}
+              value: "$outbox_max_bytes"${inputs_timeout_env}${model_discovery_env}${allow_unlisted_model_env}${pi_idle_timeout_env}${review_loop_env}${claude_env}${review_model_env}${pi_args_env}${claude_effort_env}${extra_refs_env}${session_harness_store_env}${resume_session_env}${session_id_env}${refresh_env}${run_dir_env}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

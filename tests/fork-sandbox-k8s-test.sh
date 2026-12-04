@@ -385,7 +385,10 @@
 #     fails naming K8S_PUSH_SLOT_WAIT and K8S_PUSH_CONCURRENCY, and a wait
 #     that ends logs the seconds waited; an unusable slot directory warns
 #     and pushes ungated; malformed values of either key are refused before
-#     any kubectl call; and a real submit (stubbed kubectl and git) fails
+#     any kubectl call; K8S_POD_INPUTS_TIMEOUT unset renders no
+#     INPUTS_TIMEOUT, set (900, slot wait 840) reaches the pod as
+#     INPUTS_TIMEOUT, and a zero or non-integer value, or a slot wait at or
+#     over it, is refused naming both keys; and a real submit (stubbed kubectl and git) fails
 #     without pushing while every slot is held, and otherwise pushes with
 #     -c pack.threads=1 and releases its slot.
 #   - `peek <run-dir>`, driven against the same kind of stubbed kubectl the
@@ -28448,12 +28451,13 @@ else
 fi
 
 # 7. The keys' validation, before any cluster call.
-pushcap_refused() { # LABEL KEY=VAL NEEDLE
+pushcap_refused() { # LABEL KEY=VAL NEEDLE [KEY=VAL...]
     local label="$1" kv="$2" needle="$3" err stub_dir
+    shift 3
     stub_dir="$(newdir)"; tmpdirs+=("$stub_dir")
     printf '#!/usr/bin/env bash\necho called >> "%s/kubectl.log"\nexit 1\n' "$stub_dir" > "$stub_dir/kubectl"
     chmod +x "$stub_dir/kubectl"
-    if err="$(PATH="$stub_dir:$PATH" FORK_SANDBOX_CONFIG_DIR="$(agent_res_cfg "$kv")" \
+    if err="$(PATH="$stub_dir:$PATH" FORK_SANDBOX_CONFIG_DIR="$(agent_res_cfg "$kv" "$@")" \
         "$k8s_sh" submit --branch fs-k8s-test-pushcap-bad --model moonshotai/kimi-k3 \
         "$proj_dir" "$handoff_file" 2>&1 >/dev/null)"; then
         no "$label" "submit succeeded"
@@ -28476,11 +28480,39 @@ pushcap_refused "a fractional K8S_PUSH_CONCURRENCY is refused" K8S_PUSH_CONCURRE
 pushcap_refused "K8S_PUSH_SLOT_WAIT=0 is refused" K8S_PUSH_SLOT_WAIT=0 \
     "K8S_PUSH_SLOT_WAIT must be a positive integer"
 pushcap_refused "a K8S_PUSH_SLOT_WAIT at the pod's INPUTS_TIMEOUT is refused" K8S_PUSH_SLOT_WAIT=300 \
-    "under"$'\n'"the pod's 300s INPUTS_TIMEOUT"
+    "K8S_PUSH_SLOT_WAIT must be a positive integer of seconds under"$'\n'"K8S_POD_INPUTS_TIMEOUT (the pod's INPUTS_TIMEOUT, 300s)"
 if agent_res_render "$(agent_res_cfg K8S_PUSH_CONCURRENCY=3 K8S_PUSH_SLOT_WAIT=120)" >/dev/null; then
     ok "a valid K8S_PUSH_CONCURRENCY and K8S_PUSH_SLOT_WAIT are accepted"
 else
     no "a valid K8S_PUSH_CONCURRENCY and K8S_PUSH_SLOT_WAIT are accepted"
+fi
+# K8S_POD_INPUTS_TIMEOUT: the pod's INPUTS_TIMEOUT, configurable from k8s.env.
+pushcap_refused "K8S_POD_INPUTS_TIMEOUT=0 is refused" K8S_POD_INPUTS_TIMEOUT=0 \
+    "K8S_POD_INPUTS_TIMEOUT must be a positive integer"
+pushcap_refused "a non-integer K8S_POD_INPUTS_TIMEOUT is refused" K8S_POD_INPUTS_TIMEOUT=5m \
+    "K8S_POD_INPUTS_TIMEOUT must be a positive integer"
+pushcap_refused "a K8S_PUSH_SLOT_WAIT at a raised K8S_POD_INPUTS_TIMEOUT is refused" \
+    K8S_POD_INPUTS_TIMEOUT=900 "under"$'\n'"K8S_POD_INPUTS_TIMEOUT (the pod's INPUTS_TIMEOUT, 900s)" \
+    K8S_PUSH_SLOT_WAIT=900
+pushcap_refused "a K8S_PUSH_SLOT_WAIT over a lowered K8S_POD_INPUTS_TIMEOUT is refused" \
+    K8S_POD_INPUTS_TIMEOUT=200 "K8S_PUSH_SLOT_WAIT must be a positive integer of seconds under"
+pit_render="$(agent_res_render "$(agent_res_cfg)" || true)"
+# The render also carries the entrypoint script itself (its ConfigMap), which
+# names INPUTS_TIMEOUT, so look for the env entry, not the bare word.
+if [[ -n "$pit_render" && "$pit_render" == *'- name: OUTBOX_MAX_BYTES'* \
+    && "$pit_render" != *'- name: INPUTS_TIMEOUT'* ]]; then
+    ok "K8S_POD_INPUTS_TIMEOUT unset renders no INPUTS_TIMEOUT (the entrypoint's 300 applies)"
+else
+    no "K8S_POD_INPUTS_TIMEOUT unset renders no INPUTS_TIMEOUT (the entrypoint's 300 applies)" \
+        "$(grep -A1 -- '- name: INPUTS_TIMEOUT' <<< "$pit_render" || echo 'empty render')"
+fi
+pit_render="$(agent_res_render "$(agent_res_cfg K8S_POD_INPUTS_TIMEOUT=900 K8S_PUSH_SLOT_WAIT=840)" || true)"
+if [[ "$pit_render" == *'            - name: INPUTS_TIMEOUT
+              value: "900"'* ]]; then
+    ok "a raised K8S_POD_INPUTS_TIMEOUT with a slot wait under it reaches the pod as INPUTS_TIMEOUT"
+else
+    no "a raised K8S_POD_INPUTS_TIMEOUT with a slot wait under it reaches the pod as INPUTS_TIMEOUT" \
+        "$(grep -A1 INPUTS_TIMEOUT <<< "$pit_render" || echo 'no INPUTS_TIMEOUT in render')"
 fi
 
 # 8. The real submit goes through the gate: with the one slot held, submit

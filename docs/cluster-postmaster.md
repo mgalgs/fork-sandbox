@@ -680,7 +680,9 @@ Each wake's submit pushes the project's full history into its seat pod, and
 that push runs inside the postmaster container. At most
 `K8S_PUSH_CONCURRENCY` (default `2`) such pushes run at once; the rest wait up
 to `K8S_PUSH_SLOT_WAIT` seconds (default `240`) for a slot, so a burst of
-wakes cannot add up to the container's memory limit. See "Concurrent
+wakes cannot add up to the container's memory limit. That wait must stay under
+`K8S_POD_INPUTS_TIMEOUT` (default `300`), how long the seat pod waits for its
+push; raise both to let a large burst queue longer. See "Concurrent
 repository pushes" in [kubernetes-runs.md](kubernetes-runs.md).
 
 The postmaster container itself defaults to a `250m` / `512Mi` request and
