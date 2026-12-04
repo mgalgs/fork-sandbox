@@ -99,6 +99,15 @@
 # has cluster access, can ever finish the run, so waiting on it here would
 # be waiting on nothing, forever.
 #
+# A --k8s run still in its submit (proxy pod, Job, image pull, a queue
+# behind the namespace quota, then the inputs push) reads "starting" while
+# the submitting process, recorded as k8s_submit_pid in run.env, is alive,
+# however long that takes: --monitor and --monitor-terminal wait on it
+# silently, with none of a local run's 60-second "never started" verdict.
+# A submit that died before finishing the push reads "abandoned" at once
+# (--json: failed), and the text says the pod gives up on its own and
+# points at `rm --branch`, not `collect`, which resume/adopt would refuse.
+#
 # Why this is safe to blanket-approve. It reads and never writes, and it
 # accepts only a directory under
 # /var/tmp/claude-scratch/forks/claude-fork-sandbox.* (or the legacy
@@ -160,7 +169,8 @@ POLL_SECONDS=5
 HEARTBEAT_SECONDS=300
 # The runner writes its pid as its first act. Still no pid after this long and
 # it never ran at all — a tmux session that failed to start, say. Report that
-# rather than wait forever on a run that does not exist.
+# rather than wait forever on a run that does not exist. Local runs only: a
+# --k8s run's submit has no such bound (see the header).
 START_GRACE_SECONDS=60
 
 die() {
@@ -977,6 +987,14 @@ k8s_orphan_probe() {
     esac
 }
 
+# True for a --k8s run whose submit promised an inputs push
+# (INPUTS_PUSH_EXPECTED) and never finished it (no INPUTS_PUSH_COMPLETE):
+# resume/adopt refuse such a run, so "collect it" is the wrong advice.
+k8s_push_incomplete() {
+    [[ "$(run_env_get INPUTS_PUSH_EXPECTED)" == true \
+        && "$(run_env_get INPUTS_PUSH_COMPLETE)" != true ]]
+}
+
 # starting | running | abandoned | orphaned | done | failed
 run_state() {
     local rc pid
@@ -1033,11 +1051,27 @@ run_state() {
                 # that writer's own comment in fork-sandbox-k8s.sh) -- so a
                 # submit still pushing the pod's inputs has no
                 # k8s_client_pid yet even though it is very much alive, so
-                # it reads "starting" (-> queued), not "abandoned", until
-                # the push is far too old to still be in progress.
-                local submitted_at
+                # it reads "starting" (-> queued), not "abandoned". The
+                # submit records its own pid at run.env's first write
+                # (k8s_submit_pid and its start, the k8s_client_pid pair's
+                # meaning, liveness only): alive reads "starting" however
+                # long the image pull or a quota queue takes; dead reads
+                # "abandoned" at once, since it died before the pod got
+                # its inputs and the pod gives up on its own. A run.env
+                # from before that key falls back to "starting" until the
+                # push is far too old to still be in progress.
+                local submitted_at submit_pid submit_pid_start
+                submit_pid="$(run_env_get k8s_submit_pid)"
+                submit_pid="${submit_pid//[^0-9]/}"
+                submit_pid_start="$(run_env_get k8s_submit_pid_start)"
                 submitted_at="$(run_env_get SUBMITTED_AT)"
-                if [[ "$submitted_at" =~ ^[0-9]+$ ]] \
+                if [[ -n "$submit_pid" ]]; then
+                    if fs_k8s_driver_alive "$submit_pid" "$submit_pid_start"; then
+                        printf 'starting'
+                    else
+                        printf 'abandoned'
+                    fi
+                elif [[ "$submitted_at" =~ ^[0-9]+$ ]] \
                     && (( $(date +%s) - submitted_at > 7200 )); then
                     printf 'abandoned'
                 else
@@ -1349,7 +1383,11 @@ print_status_block() {
         printf 'last:     %s\n' "$last"
     fi
     if [[ "$state" == "abandoned" ]]; then
-        if [[ "$network" == "cluster" ]]; then
+        if [[ "$network" == "cluster" ]] && k8s_push_incomplete; then
+            printf '\nThe submit died before it finished pushing the run'"'"'s inputs into\n'
+            printf 'the pod, so there is nothing to collect; the pod gives up on its own.\n'
+            printf 'Remove the leftovers with: fork-sandbox-k8s.sh%s rm --branch %s\n' "$k8s_cluster_opt" "$branch"
+        elif [[ "$network" == "cluster" ]]; then
             printf '\nThe host-side k8s client is gone and it never wrote an exit code.\n'
             printf 'The pod may still be running. Collect it with:\n'
             printf '  fork-sandbox-k8s.sh%s collect --run-dir %s --branch %s %s\n' \
@@ -1700,7 +1738,11 @@ case "$mode" in
                         flush_result_if_terminal_only "$EVENT_FILE_COUNT"
                         printf 'abandoned: the runner is gone and wrote no exit code, after %s\n' \
                             "$(elapsed_human)"
-                        if [[ "$network" == "cluster" ]]; then
+                        if [[ "$network" == "cluster" ]] && k8s_push_incomplete; then
+                            printf 'The submit died before it finished pushing the run'"'"'s inputs into\n'
+                            printf 'the pod, so there is nothing to collect; the pod gives up on its own.\n'
+                            printf 'Remove the leftovers with: fork-sandbox-k8s.sh%s rm --branch %s\n' "$k8s_cluster_opt" "$branch"
+                        elif [[ "$network" == "cluster" ]]; then
                             printf 'The host-side k8s client is gone. The pod may still be running.\n'
                             printf 'Collect it with: fork-sandbox-k8s.sh%s collect --run-dir %s --branch %s %s\n' \
                                 "$k8s_cluster_opt" "$run_dir" "$branch" "$origin_repo"
@@ -1737,7 +1779,14 @@ case "$mode" in
                     exit 0
                     ;;
                 starting)
-                    if (( $(elapsed_seconds) > START_GRACE_SECONDS )); then
+                    # Local runs only. A cluster run's "starting" is a
+                    # submit run_state() has confirmed alive (a dead one
+                    # already reads "abandoned"), or one from before
+                    # k8s_submit_pid with run_state()'s own long cap: an
+                    # image pull or a quota queue can take minutes, so
+                    # wait on it silently.
+                    if [[ "$network" != "cluster" ]] \
+                            && (( $(elapsed_seconds) > START_GRACE_SECONDS )); then
                         printf 'never started: no runner process after %s\n' \
                             "$(elapsed_human)"
                         printf 'The tmux session probably never started. Run it by hand with\n'

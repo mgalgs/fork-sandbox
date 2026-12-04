@@ -1291,6 +1291,109 @@ out="$(timeout 10 "$status" --monitor-terminal "$rd_new" 2>&1)"
 [[ "$out" == *"fork-sandbox-k8s.sh collect --run-dir "* ]] \
     || { echo "monitor-terminal's abandoned block did not name the collect remedy: $out"; exit 1; }
 
+# 7c. A plain --k8s run still in its submit: network=cluster, no
+# k8s_client_pid yet (k8s_record_client_pid runs only at the end of the
+# push), INPUTS_PUSH_EXPECTED without INPUTS_PUSH_COMPLETE. The submit
+# records its own pid at run.env's first write; while it is alive the run
+# is "starting" however long the image pull or a quota queue takes, and
+# --monitor-terminal must wait on it silently -- not call it "never
+# started" after the local runner's 60-second grace and exit, which is
+# what it did to a healthy run pulling a large image.
+submit_env() {
+    # $1 branch, $2 submit pid ("" for none), $3 its start, $4 push complete
+    cat > "$rd_new/run.env" <<EOF
+version=1
+branch=$1
+origin_repo=/tmp/origin
+clone_dir=/work/clone
+started_at=$(( $(date +%s) - 300 ))
+mode=run
+network=cluster
+K8S_CLUSTER=lab
+SUBMITTED_AT=$(( $(date +%s) - 300 ))
+INPUTS_PUSH_EXPECTED=true
+EOF
+    [[ -z "$2" ]] || printf 'k8s_submit_pid=%s\nk8s_submit_pid_start=%s\n' "$2" "$3" >> "$rd_new/run.env"
+    [[ "$4" != true ]] || printf 'INPUTS_PUSH_COMPLETE=true\n' >> "$rd_new/run.env"
+}
+new_run_dir
+submit_env test-k8s-submitting "$$" "$own_start" false
+out="$("$status" "$rd_new" 2>&1)"
+[[ "$out" == "state:    starting"* ]] \
+    || { echo "a live k8s submit was not read as starting: $out"; exit 1; }
+[[ "$("$status" --json "$rd_new" | jq -r .state)" == "queued" ]] \
+    || { echo "a live k8s submit's --json state was not queued"; exit 1; }
+rc=0
+out="$(timeout 8 "$status" --monitor-terminal "$rd_new" 2>&1)" || rc=$?
+[[ "$out" != *"never started"* ]] \
+    || { echo "monitor-terminal called a live k8s submit past 60s never started: $out"; exit 1; }
+(( rc == 124 )) \
+    || { echo "monitor-terminal exited (rc=$rc) on a live k8s submit instead of waiting: $out"; exit 1; }
+
+# 7d. The recorded submit is dead and the push never completed: the pod
+# never got its inputs and gives up on its own, so "abandoned" at once
+# (--json: failed), with text that says so and points at rm, not at
+# collect (resume/adopt refuse such a run).
+new_run_dir
+submit_env test-k8s-submit-died "$dead_pid" "12345" false
+out="$("$status" "$rd_new" 2>&1)"
+[[ "$out" == "state:    abandoned"* ]] \
+    || { echo "a dead k8s submit with the push incomplete was not abandoned: $out"; exit 1; }
+[[ "$out" == *"submit died before it finished pushing"* && "$out" == *"gives up on its own"* ]] \
+    || { echo "a dead k8s submit's abandoned text did not say the push never completed: $out"; exit 1; }
+[[ "$out" == *"fork-sandbox-k8s.sh --cluster lab rm --branch test-k8s-submit-died"* ]] \
+    || { echo "a dead k8s submit's abandoned text did not name rm with --cluster: $out"; exit 1; }
+[[ "$out" != *" collect "* ]] \
+    || { echo "a dead k8s submit's abandoned text still suggested collect: $out"; exit 1; }
+[[ "$("$status" --json "$rd_new" | jq -r .state)" == "failed" ]] \
+    || { echo "a dead k8s submit's --json state was not failed"; exit 1; }
+rc=0
+out="$(timeout 10 "$status" --monitor-terminal "$rd_new" 2>&1)" || rc=$?
+(( rc == 0 )) \
+    || { echo "monitor-terminal did not exit on a dead k8s submit (rc=$rc): $out"; exit 1; }
+[[ "$out" == *"abandoned: the runner is gone and wrote no exit code"* \
+    && "$out" == *"submit died before it finished pushing"* \
+    && "$out" == *"fork-sandbox-k8s.sh --cluster lab rm --branch test-k8s-submit-died"* ]] \
+    || { echo "monitor-terminal's dead-submit block was wrong: $out"; exit 1; }
+[[ "$out" != *" collect "* && "$out" != *"never started"* ]] \
+    || { echo "monitor-terminal's dead-submit block suggested collect or never started: $out"; exit 1; }
+
+# 7e. A dead submit pid once INPUTS_PUSH_COMPLETE=true (a bare submit
+# exits normally right after its push) is ignored: the output is exactly
+# what the same run.env without the submit keys gives.
+new_run_dir
+submit_env test-k8s-submit-pushed "$dead_pid" "12345" true
+with_keys="$("$status" "$rd_new" 2>&1; "$status" --json "$rd_new" 2>&1)"
+sed -i '/^k8s_submit_pid/d' "$rd_new/run.env"
+without_keys="$("$status" "$rd_new" 2>&1; "$status" --json "$rd_new" 2>&1)"
+[[ "${with_keys//[0-9]/N}" == "${without_keys//[0-9]/N}" ]] \
+    || { echo "a dead submit pid after a complete push changed status: $with_keys // $without_keys"; exit 1; }
+[[ "$with_keys" == *"collect --run-dir"* ]] \
+    || { echo "a pushed run's abandoned text lost the collect remedy: $with_keys"; exit 1; }
+
+# 7f. A run.env with no submit pid keys (written before them) keeps
+# run_state()'s old answer: "starting" until 7200 s past SUBMITTED_AT,
+# then "abandoned".
+new_run_dir
+submit_env test-k8s-submit-legacy "" "" false
+out="$("$status" "$rd_new" 2>&1)"
+[[ "$out" == "state:    starting"* ]] \
+    || { echo "a legacy pushing k8s run was not starting: $out"; exit 1; }
+sed -i "s/^SUBMITTED_AT=.*/SUBMITTED_AT=$(( $(date +%s) - 7300 ))/" "$rd_new/run.env"
+out="$("$status" "$rd_new" 2>&1)"
+[[ "$out" == "state:    abandoned"* ]] \
+    || { echo "a legacy k8s run pushing for over 7200s was not abandoned: $out"; exit 1; }
+
+# 7g. A local run still "starting" past the 60-second grace keeps today's
+# "never started" verdict and text.
+new_run_dir
+sed -i "s/^started_at=.*/started_at=$(( $(date +%s) - 300 ))/" "$rd_new/run.env"
+rc=0
+out="$(timeout 10 "$status" --monitor-terminal "$rd_new" 2>&1)" || rc=$?
+(( rc == 0 )) && [[ "$out" == "never started: no runner process after 5m"* ]] \
+    && [[ "$out" == *"The tmux session probably never started. Run it by hand with"*"$rd_new/run.sh, or relaunch."* ]] \
+    || { echo "a local run past the start grace lost its never-started verdict (rc=$rc): $out"; exit 1; }
+
 # 8. The default status block's own "tmux:" line, for a composed --k8s run
 # dir (network=cluster): no tmux session was ever started for one (see
 # fork-sandbox.sh's own run.env writer, which skips `session=` in
@@ -1735,4 +1838,4 @@ json="$("$status" --json "$rd_new")"
 [[ "$(printf '%s' "$json" | jq -r .state)" == "working" ]] \
     || { echo "json state wrong for a live driver with the reap-pending mark set (no summary.json yet): $json"; exit 1; }
 
-echo "123 passed, 0 failed"
+echo "128 passed, 0 failed"
