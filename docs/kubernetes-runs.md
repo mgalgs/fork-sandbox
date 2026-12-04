@@ -647,6 +647,12 @@ takes: `mktemp -d` under the same
   A `run.env` with neither key (written by a `submit` that predates the marker,
   possibly still live on a cluster) is adopted exactly as before, which is
   what makes the change safe to roll out with seats in flight.
+- `run.env`'s first write also carries `k8s_submit_pid` and
+  `k8s_submit_pid_start`: the submitting process (a bare `submit`, or the one
+  inside `run`/`resume`) and its start time, with the same meaning as the
+  `k8s_client_pid` pair. They are a liveness signal for `status` only, never
+  a kill target, and are read only while the push is incomplete. A bare
+  `submit` still records no `k8s_client_pid`.
 - `task-meta.json` -- present only with `--task-meta`, the same flag and
   the same meaning as the local path's own (see "Recommended --task-meta
   fields" in `sandbox-run-log.py`'s header). `--task-meta` used to be
@@ -1064,6 +1070,18 @@ can ever finish it. Looping here would be waiting on nothing, forever,
 which is exactly the silent-hang `--monitor-terminal` exists to avoid on
 every other terminal state; `orphaned` ends the watch at once instead, with
 a line naming the `adopt` command to run.
+
+**`--monitor`/`--monitor-terminal` wait on a submit for as long as it
+lives.** A plain `--k8s` run has no recorded driver until its submit has
+pushed the pod's inputs, and getting there (proxy pod, Job, a first image
+pull, a queue behind the namespace quota) can take minutes. `status` reads
+such a run as `starting` while `k8s_submit_pid` is alive, and the monitor
+waits silently, without the 60-second "never started" verdict a local run
+gets. A submit that died before finishing the push reads `abandoned` at
+once (`--json`: `failed`), and the text says the pod gives up on its own
+and names `rm --branch` for the leftovers rather than `collect`, which
+`resume`/`adopt` refuse for such a run. A `run.env` from before these keys
+reads `starting` until 7200 seconds after `SUBMITTED_AT`, as before.
 
 What this does not do, by design: it does not make the driver itself
 survive a restart (a daemon, a controller, an in-cluster collector would
