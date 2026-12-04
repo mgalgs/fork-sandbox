@@ -108,7 +108,19 @@
 #                        with sealed. Chosen independently of --harness: it
 #                        is a separate flag, not derived from the harness
 #                        name.
-# --dry-run:             resolve and print the harness and model, then exit
+# --model-endpoint <url>:
+#                        the self-hosted endpoint a sealed pi run talks to,
+#                        replacing MODEL_ENDPOINT in model.env for this run
+#                        only (model.env's other keys still apply). Every
+#                        leg gets it as agent-sandboxed's --endpoint, and
+#                        summary.json and the run log record it as
+#                        model_endpoint. Unlike --endpoint, which names a
+#                        --k8s proxy entry, it takes a URL (http:// or
+#                        https://, with a host), and only on a local run
+#                        whose every seat is pi with --network sealed;
+#                        anything else is refused before anything is
+#                        created.
+# --dry-run:            resolve and print the harness and model, then exit
 #                        without creating a clone, run directory or session.
 # --claude-args "...":   extra arguments passed verbatim to the claude CLI
 # --effort <level>:      the coding leg's --effort: low, medium, high, xhigh
@@ -2066,6 +2078,9 @@ k8s_timeout=""
 k8s_keep=false
 k8s_outbox_dir=""
 k8s_endpoint=""
+# --model-endpoint: a sealed pi run's endpoint URL, in place of model.env's
+# MODEL_ENDPOINT. Empty when not given.
+model_endpoint_arg=""
 k8s_endpoint_given=false
 k8s_image=""
 k8s_allow_ns_raw=()
@@ -2385,6 +2400,10 @@ while [[ "${1:-}" == -* ]]; do
                     exit 1
                     ;;
             esac
+            shift 2
+            ;;
+        --model-endpoint)
+            model_endpoint_arg="${2:?--model-endpoint requires a URL}"
             shift 2
             ;;
         --wait)
@@ -3860,6 +3879,72 @@ if [[ "$maintainer_harness_given" == true \
     exit 1
 fi
 
+# --model-endpoint: one URL in place of model.env's MODEL_ENDPOINT, for a
+# run whose every seat is sealed pi. Checked here, ahead of the --k8s
+# dispatch and the dry-run exit, so a misplaced value is refused before
+# anything is created. The URL shape is the one configure accepts for
+# MODEL_ENDPOINT, plus a non-empty host; no whitespace, since the value is
+# one argv word all the way to agent-sandboxed.
+#
+# Every seat, not some: a run that mixes a sealed pi seat with any other
+# would leave which legs the URL applies to a guess, and the endpoint is
+# recorded as the run's own, so a guess would mislabel the run. A seat that
+# never runs a leg (the phantom implement seat of a maintain-only
+# read-only pipeline, or of a composed pipeline) is not counted.
+model_endpoint=""
+all_seats_sealed_pi=false
+# Prints the first seat of this run that is NOT sealed pi, as
+# "<seat> (<harness>, network <network>)", or nothing when all are.
+fs_first_unsealed_seat() {
+    local -a seats=()
+    local k agent
+    if [[ "$preset_is_legacy_shaped" == true ]]; then
+        if [[ ! ( "$preset_read_only" == true && "$preset_ro_review" != true ) ]]; then
+            seats+=("code seat|$harness|$network")
+        fi
+        [[ -n "$review_harness" ]] && seats+=("review seat|$review_harness|${review_network:-}")
+        [[ -n "$fix_harness" ]] && seats+=("review fix seat|$fix_harness|${fix_network:-}")
+        [[ -n "$mntfix_harness" ]] && seats+=("maintain fix seat|$mntfix_harness|${mntfix_network:-}")
+        [[ -n "$maintainer_harness" ]] && seats+=("maintainer seat|$maintainer_harness|${maintainer_network:-}")
+    else
+        for ((k = 1; k <= preset_step_count; k++)); do
+            agent="${preset_step_agent[$k]}"
+            seats+=("step $k|${preset_agent_harness[$agent]}|${preset_agent_network[$agent]:-}")
+            if [[ -n "${preset_step_fix_harness[$k]:-}" ]]; then
+                seats+=("step $k fix seat|${preset_step_fix_harness[$k]}|${preset_step_fix_network[$k]:-}")
+            fi
+        done
+    fi
+    local seat name h n
+    for seat in "${seats[@]}"; do
+        IFS='|' read -r name h n <<< "$seat"
+        [[ "$h" == "pi-local" ]] && { h=pi; n=sealed; }
+        if [[ "$h" != pi || "$n" != sealed ]]; then
+            printf '%s (%s, network %s)' "$name" "$h" "${n:-pinned}"
+            return 0
+        fi
+    done
+}
+model_endpoint_unsealed="$(fs_first_unsealed_seat)"
+[[ "$k8s_mode" != true && -z "$model_endpoint_unsealed" ]] && all_seats_sealed_pi=true
+if [[ -n "$model_endpoint_arg" ]]; then
+    if [[ "$k8s_mode" == true ]]; then
+        echo "Error: --model-endpoint applies to a local sealed pi run only, not --k8s (which names its endpoint with --endpoint)." >&2
+        exit 1
+    fi
+    if [[ -n "$model_endpoint_unsealed" ]]; then
+        echo "Error: --model-endpoint needs every seat to be pi with --network sealed, but the $model_endpoint_unsealed is not." >&2
+        exit 1
+    fi
+    model_endpoint_re='^https?://[^/?#:[:space:]][^/?#[:space:]]*([/?#][^[:space:]]*)?$'
+    if [[ ! "$model_endpoint_arg" =~ $model_endpoint_re ]]; then
+        echo "Error: --model-endpoint takes an absolute http:// or https:// URL with a host, not '$model_endpoint_arg'." >&2
+        exit 1
+    fi
+    fs_reject_unsafe_chars "$model_endpoint_arg" || exit 1
+    model_endpoint="$model_endpoint_arg"
+fi
+
 # The agent kit: machine-level extra skills, bound like the review kit (see
 # review_kit_flags below). The list is AGENT_KIT_SKILLS in kit.env, then every
 # --kit-skill in the order given. Repeats are dropped, first one wins, and so
@@ -5263,6 +5348,7 @@ if [[ "$dry_run" == true ]]; then
     else
         printf 'harness=%s\nmodel=%s\n' "$harness" "$model"
     fi
+    [[ -z "$model_endpoint" ]] || printf 'model_endpoint=%s\n' "$model_endpoint"
     [[ -z "$review_model" ]] || printf 'review_model=%s\n' "$review_model"
     [[ "$review_harness_given" != true ]] || printf 'review_harness=%s\n' "$review_harness"
     if [[ "$maintainer_loop_cap" != "0" ]]; then
@@ -5851,9 +5937,13 @@ pi-local)
     # Fail before the clone, not after it: agent-sandboxed would refuse the
     # same thing, but by then this script has staged a run directory, cloned
     # the repo and started the services. --model does not stand in for the
-    # config file: it names the model, and there is no flag here that can
-    # carry an endpoint.
-    if [[ ! -f "$config_dir/model.env" ]]; then
+    # config file: it names the model. --model-endpoint does: it is the
+    # endpoint, handed to agent-sandboxed as its own --endpoint, which wins
+    # over model.env's MODEL_ENDPOINT there. The run's other model.env keys
+    # still come from the file when it exists.
+    if [[ -n "$model_endpoint" ]]; then
+        harness_flags+=(--endpoint "$model_endpoint")
+    elif [[ ! -f "$config_dir/model.env" ]]; then
         echo "Error: harness pi with network sealed needs an endpoint to" >&2
         echo "talk to. It is a fact about this machine's network, so it" >&2
         echo "lives in a config file:" >&2
@@ -10004,6 +10094,11 @@ fs_emit_run_sh_preamble() {
     printf 'harness=%q\n' "$preamble_harness"
     printf 'harness_version=%q\n' "$preamble_harness_version"
     printf 'network=%q\n' "$network"
+    # The endpoint record: --model-endpoint's URL (empty without it, when the
+    # runner reads the one agent-sandboxed reports instead), and whether
+    # every seat is sealed pi, which is the only shape that records one.
+    printf 'model_endpoint=%q\n' "$model_endpoint"
+    printf 'all_seats_sealed_pi=%q\n' "$([[ "$all_seats_sealed_pi" == true ]] && echo 1 || echo 0)"
     printf 'usage_source=%q\n' "$preamble_usage_source"
     printf 'harness_env_file=%q\n' "$preamble_harness_env_file"
     printf 'codex_auth_src=%q\n' "${codex_auth_src:-}"

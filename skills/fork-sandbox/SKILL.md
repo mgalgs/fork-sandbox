@@ -500,6 +500,12 @@ socket. Read `agent-sandboxed`'s header for how that works.
   repo: the endpoint is a fact about one machine's network, and this
   checkout is shared with machines that must not reach it. A missing config
   file fails before the clone, with the lines to create it.
+  `--model-endpoint <url>` replaces `MODEL_ENDPOINT` for one run (say, to
+  compare two self-hosted models, each on its own server); model.env's other
+  keys still apply, every leg uses the URL, and summary.json and the run log
+  record it as `model_endpoint`. Unlike `--endpoint`, which names a `--k8s`
+  proxy entry, it takes a URL, and only on a local run whose every seat is
+  sealed pi.
 - **Nothing can be fetched.** No `npm install`, no `pip install`, no
   `git fetch`, no doc lookup. A suite that needs dependencies must get them
   the usual way — `node_modules` copy-in, `provision-ro` for a venv,

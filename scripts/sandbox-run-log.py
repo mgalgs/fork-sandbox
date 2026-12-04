@@ -60,6 +60,12 @@ Network (isolation):
   network` answers the isolation question, and `stats --by harness` stops
   splitting one binary across two names.
 
+Model endpoint (model_endpoint):
+  Present only on a run whose every seat was pi with --network sealed: the
+  self-hosted endpoint URL its legs talked to, --model-endpoint's value or
+  model.env's MODEL_ENDPOINT, as agent-sandboxed reported it. null when the
+  run never reported one. `stats --by model_endpoint` compares endpoints.
+
 Agent kit (agent_kit):
   The extra skills the run was launched with (kit.env and --kit-skill), as a
   list of names; an empty list on a run with none. `stats --by agent_kit`
@@ -312,6 +318,7 @@ SUMMARY_FIELDS = [
     "harness_version",
     "network",
     "model",
+    "model_endpoint",
     "image",
     "image_source",
     "usage_source",

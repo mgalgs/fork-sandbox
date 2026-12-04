@@ -1435,6 +1435,25 @@ if [[ -z "$model" && -s "$sandbox_log" ]]; then
         "$sandbox_log" | head -n1)"
 fi
 
+# summary.json's model_endpoint, recorded only when every seat of the run is
+# sealed pi (the launcher's all_seats_sealed_pi), so one URL describes every
+# leg. The endpoint agent-sandboxed itself reports in that same banner is
+# what the run actually talked to, whether it came from --model-endpoint or
+# model.env; --model-endpoint's own value stands in when no banner made it
+# into the log. Null, never a guess, when neither exists. The ${:-}
+# defaults cover a run.sh written before these two preamble lines existed.
+record_model_endpoint=""
+if [[ "${all_seats_sealed_pi:-0}" == 1 ]]; then
+    if [[ -s "$sandbox_log" ]]; then
+        record_model_endpoint="$(sed -n \
+            's/^agent-sandboxed: pi against [^ ]* at \([^ ]*\) (.*/\1/p' \
+            "$sandbox_log" | head -n1)"
+    fi
+    if [[ -z "$record_model_endpoint" && -n "${model_endpoint:-}" ]]; then
+        record_model_endpoint="${model_endpoint%/}"
+    fi
+fi
+
 # run.env/summary.json's flat harness/harness_version/model fields, same
 # exception as the launcher's own $record_harness/$record_model (which wrote
 # run.env's first copy of these three): a maintain-only read-only pipeline's
@@ -5203,6 +5222,8 @@ jq -n \
     --arg harness "$record_harness" \
     --arg harness_version "$record_harness_version" \
     --arg network "$network" \
+    --argjson all_seats_sealed_pi "$( [[ "${all_seats_sealed_pi:-0}" == 1 ]] && echo true || echo false )" \
+    --arg model_endpoint "$record_model_endpoint" \
     --arg usage_source "$usage_source" \
     --argjson usage "$run_usage" \
     --argjson agy_summary "$agy_summary_json" \
@@ -5306,6 +5327,12 @@ jq -n \
     # their presence is how a caller tells a resumable run from one whose
     # transcript died with the sandbox.
     + (if $agy_summary == null then {} else {agy: $agy_summary} end)
+    # Absent, not null, unless every seat of the run is sealed pi: the one
+    # endpoint all of its legs talked to (see record_model_endpoint), null
+    # when the run never said which.
+    + (if $all_seats_sealed_pi then {
+        model_endpoint: (if $model_endpoint == "" then null else $model_endpoint end),
+    } else {} end)
     + (if $session_state == "" then {} else {
         session_state: $session_state,
         session_id: (if $session_id == "" then null else $session_id end),
