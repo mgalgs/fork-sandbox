@@ -224,6 +224,47 @@ credential and the expiry. Its `summary.json` and run log row carry
 `claude_credential_cooldown_until`, an ISO UTC timestamp. The key is absent
 on every other run.
 
+### Codex
+
+A codex leg gets the same cooldown, for its codex login. Only these
+things differ from the Claude cooldown above:
+
+- **Trigger.** Any codex leg (code, review, maintain, fix, any pipeline
+  seat, local or `--k8s`) whose harness error is a codex usage-limit,
+  rate-limit or credits-exhausted message. The patterns live in one
+  function, `fs_codex_usage_limit_error` in `scripts/fork-sandbox-lib.sh`.
+  They are matched loosely, so a transient 429 counts too: codex retries
+  those itself before it gives up. A codex error is never leg-retried.
+- **Key and state.** The canonical codex home the run took its login from:
+  the profile's codex home, or `${CODEX_HOME:-~/.codex}`, or the directory
+  of `FORK_SANDBOX_CODEX_AUTH_FILE`. The state lives in
+  `codex-cooldowns.json`, beside `claude-cooldowns.json`. Deleting it
+  clears every codex cooldown.
+- **Expiry.** Taken from the first of these that gives a reset after the
+  failure:
+  1. The reset the message states: codex's `Try again at 3:30 PM`, or
+     `Try again at Dec 7th, 2026 3:30 PM`, or `Try again in 2 days 3 hours`.
+     codex prints the time in its own local zone and does not name the
+     zone.
+  2. The reset of the newest rate-limit snapshot whose window is at or
+     past 100% (`rate_limits.primary`/`secondary`, with `used_percent`
+     plus `resets_at` or `resets_in_seconds`). Snapshots are read from
+     the leg's own event stream and from the rollout logs written during
+     the leg.
+  3. 60 minutes.
+
+  The reset is worked out where codex ran: in the runner, or inside the
+  pod, so the zoneless time is read in codex's own zone. A pod reports it
+  as `codex_usage_limit_reset`, beside `codex_usage_limit_error` and
+  `codex_usage_limit_at`, in its `summary.json`. A pod keeps no rollout
+  logs, so in a pod the snapshot comes from the event stream alone.
+- **At launch.** Nothing is filtered or refused, because codex has one
+  login per profile and no balancer. A run with a codex leg whose codex
+  home is cooling down prints one warning line, naming the home and the
+  expiry, and then launches.
+- **Recording.** The key in `summary.json` and the run log row is
+  `codex_cooldown_until`.
+
 ## Recording (`run.env`, `summary.json`, and the run log)
 
 A run with a claude leg gets two extra keys, wherever that run's outcome is
@@ -237,7 +278,9 @@ recorded — `run.env`, `summary.json`, and the JSONL row
   single credential, or its first after a crashed hook).
 
 A run whose claude leg died on a usage limit also records
-`claude_credential_cooldown_until` (see the cooldown section above).
+`claude_credential_cooldown_until` (see the cooldown section above); one
+whose codex leg died on a codex usage limit records `codex_cooldown_until`
+(see "Codex" there).
 
 Every run also records `account_profile` and `account_profile_via`
 (`flag` | `session` | `default` | `none`) — see
