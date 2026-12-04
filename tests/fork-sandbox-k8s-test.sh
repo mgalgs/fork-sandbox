@@ -18577,6 +18577,36 @@ else
         "rc=$svc_t18_val_bad_rc: $svc_t18_val_bad_out"
 fi
 
+# The parser reads the SELECTED cluster's file, as fork-sandbox-k8s.sh does:
+# with FORK_SANDBOX_K8S_CLUSTER=home it applies k8s-home.env's registry
+# rules, not the default k8s.env's (which here would refuse the spec).
+svc_cl_dir="$(mk_image_config 'K8S_SERVICE_REGISTRIES=quay.example')"
+cp "$svc_allow_dir/k8s.env" "$svc_cl_dir/k8s-home.env"
+svc_cl_out=""; svc_cl_rc=0
+svc_cl_out="$(env FORK_SANDBOX_CONFIG_DIR="$svc_cl_dir" FORK_SANDBOX_K8S_CLUSTER=home \
+    python3 "$svc_parse_py" "$svc_validate_dir/allow.yaml" 2>&1)" || svc_cl_rc=$?
+if (( svc_cl_rc == 0 )) \
+    && grep -qF 'image refs: K8S_SERVICE_REGISTRY=registry.example' <<< "$svc_cl_out"; then
+    ok "services parser: a named cluster's registry rules come from k8s-home.env"
+else
+    no "services parser: a named cluster's registry rules come from k8s-home.env" \
+        "rc=$svc_cl_rc: $svc_cl_out"
+fi
+svc_cl_def_rc=0
+env FORK_SANDBOX_CONFIG_DIR="$svc_cl_dir" python3 "$svc_parse_py" \
+    "$svc_validate_dir/allow.yaml" >/dev/null 2>&1 || svc_cl_def_rc=$?
+check "services parser: with no cluster selected, k8s.env is still the file read" \
+    "refused" "$( (( svc_cl_def_rc != 0 )) && echo refused || echo accepted)"
+svc_cl_bad_out=""; svc_cl_bad_rc=0
+svc_cl_bad_out="$(env FORK_SANDBOX_CONFIG_DIR="$svc_cl_dir" FORK_SANDBOX_K8S_CLUSTER=../home \
+    python3 "$svc_parse_py" "$svc_validate_dir/allow.yaml" 2>&1)" || svc_cl_bad_rc=$?
+if (( svc_cl_bad_rc != 0 )) && [[ "$svc_cl_bad_out" == *"cluster name '../home'"* ]]; then
+    ok "services parser: a cluster name that is not a DNS label is refused"
+else
+    no "services parser: a cluster name that is not a DNS label is refused" \
+        "rc=$svc_cl_bad_rc: $svc_cl_bad_out"
+fi
+
 # T19 (R19): a malformed K8S_SERVICE_REGISTRY (unqualified) or
 # K8S_SERVICE_REGISTRIES (an entry with a '/') is a k8s.env error, naming
 # the config file, in both modes -- never the spec.

@@ -552,13 +552,29 @@ def read_env_key(file, key):
     return None
 
 
+CLUSTER_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
+
+
 def k8s_env_path():
     """The site's k8s.env, resolved the same way fork-sandbox-k8s.sh finds
-    it: $FORK_SANDBOX_CONFIG_DIR or ~/.config/fork-sandbox."""
+    it: $FORK_SANDBOX_CONFIG_DIR or ~/.config/fork-sandbox, then k8s.env --
+    or k8s-NAME.env when FORK_SANDBOX_K8S_CLUSTER names a cluster (the k8s
+    script exports it for --cluster, so a run's parse reads that run's
+    cluster file). The name becomes part of a path, so it is held to the
+    same DNS-label shape the k8s script enforces."""
     config_dir = (os.environ.get("FORK_SANDBOX_CONFIG_DIR") or
                   os.path.join(os.path.expanduser("~"),
                                ".config", "fork-sandbox"))
-    return os.path.join(config_dir, "k8s.env")
+    cluster = os.environ.get("FORK_SANDBOX_K8S_CLUSTER", "")
+    if not cluster:
+        return os.path.join(config_dir, "k8s.env")
+    if len(cluster) > 63 or not CLUSTER_NAME_RE.match(cluster):
+        sys.stderr.write(
+            f"Error: cluster name '{cluster}' (FORK_SANDBOX_K8S_CLUSTER) is "
+            "not valid: at most 63 lowercase letters, digits and '-', "
+            "starting and ending with a letter or digit.\n")
+        sys.exit(1)
+    return os.path.join(config_dir, f"k8s-{cluster}.env")
 
 
 def looks_like_registry_host(segment):
