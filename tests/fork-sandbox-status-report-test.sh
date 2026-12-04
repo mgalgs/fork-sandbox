@@ -1358,6 +1358,32 @@ out="$(timeout 10 "$status" --monitor-terminal "$rd_new" 2>&1)" || rc=$?
 [[ "$out" != *" collect "* && "$out" != *"never started"* ]] \
     || { echo "monitor-terminal's dead-submit block suggested collect or never started: $out"; exit 1; }
 
+# 7d2. The same dead-looking submit pid, but a live process holds the run's
+# .submit.lock: a reader in another pid namespace (sharing the run dir's
+# volume) sees the submit's pid as dead, and the held lock is what says the
+# submit is alive. It reads "starting" (--json: queued), never "abandoned";
+# once the lock is released the same run dir reads "abandoned" again.
+new_run_dir
+submit_env test-k8s-submit-other-ns "$dead_pid" "12345" false
+: > "$rd_new/.submit.lock"
+(
+    exec {lock_fd}>>"$rd_new/.submit.lock"
+    flock "$lock_fd"
+    exec sleep 30
+) &
+lock_holder=$!
+sleep 0.5
+out="$("$status" "$rd_new" 2>&1)"
+json_state="$("$status" --json "$rd_new" | jq -r .state)"
+kill "$lock_holder" 2>/dev/null; wait "$lock_holder" 2>/dev/null || true
+[[ "$out" == "state:    starting"* ]] \
+    || { echo "a held submit lock behind a dead submit pid was not starting: $out"; exit 1; }
+[[ "$json_state" == "queued" ]] \
+    || { echo "a held submit lock behind a dead submit pid was not queued: $json_state"; exit 1; }
+out="$("$status" "$rd_new" 2>&1)"
+[[ "$out" == "state:    abandoned"* ]] \
+    || { echo "a released submit lock did not fall back to abandoned: $out"; exit 1; }
+
 # 7e. A dead submit pid once INPUTS_PUSH_COMPLETE=true (a bare submit
 # exits normally right after its push) is ignored: the output is exactly
 # what the same run.env without the submit keys gives.

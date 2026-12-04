@@ -9110,6 +9110,36 @@ else
     no "run's submit records its own pid (the run process) at run.env's first write" "$(cat "$adopt_rd_order/run.env" 2>/dev/null)"
 fi
 
+# A bare submit holds DIR/.submit.lock (exclusive) through its push, so a
+# status reader in another pid namespace -- one that sees k8s_submit_pid as
+# dead -- still reads the submit as alive; and it releases the lock once
+# INPUTS_PUSH_COMPLETE is written. A kubectl wrapper probes the lock, from
+# a fresh open of the file, at the push's final `.inputs-complete` touch.
+submit_lock_wrap="$(newdir)"; tmpdirs+=("$submit_lock_wrap")
+cat > "$submit_lock_wrap/kubectl" <<WRAP
+#!/usr/bin/env bash
+if [[ "\$*" == *inputs-complete* ]]; then
+    for f in /proc/\$\$/fd/*; do
+        t="\$(readlink "\$f" 2>/dev/null)" || continue
+        [[ "\$t" == */.submit.lock ]] || continue
+        rc=0; flock -E 3 -n -s "\$t" true || rc=\$?
+        echo "submit-lock-probe rc=\$rc" >> "$submit_lock_wrap/probe.log"
+    done
+fi
+exec "$runstub_dir/kubectl" "\$@"
+WRAP
+chmod +x "$submit_lock_wrap/kubectl"
+submit_lock_rd="$(RESUME_EXTRA_PATH="$submit_lock_wrap" resume_submit fs-k8s-test-submit-lock)"
+submit_lock_after=0
+flock -E 3 -n -x "$submit_lock_rd/.submit.lock" true || submit_lock_after=$?
+if [[ "$(cat "$submit_lock_wrap/probe.log" 2>/dev/null)" == "submit-lock-probe rc=3" ]] \
+    && (( submit_lock_after == 0 )); then
+    ok "a submit holds .submit.lock through its push and releases it after"
+else
+    no "a submit holds .submit.lock through its push and releases it after" \
+        "probe=$(cat "$submit_lock_wrap/probe.log" 2>/dev/null) after=$submit_lock_after"
+fi
+
 # The ordinary path: driver confirmed dead, adopt re-attaches exactly as
 # resume does (same wait, collect, run-log row), and records ITSELF as
 # this run's driver going forward -- the stale dead pid is gone from

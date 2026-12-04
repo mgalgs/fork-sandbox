@@ -9327,6 +9327,10 @@ EOF
     # precisely so this line, the only writer of it, decides.
     local run_env_redirect=">"
     [[ -n "$run_dir_flag" ]] && run_env_redirect=">>"
+    # Before k8s_submit_pid becomes visible: a status reader in another pid
+    # namespace cannot see that pid, and this held lock is what tells it
+    # the submit is alive (see k8s_take_submit_lock).
+    k8s_take_submit_lock "$run_dir"
     local submit_started_at
     submit_started_at="$(date +%s)"
     {
@@ -9945,6 +9949,7 @@ EOF
     # The pod has been told its inputs are complete: see
     # INPUTS_PUSH_EXPECTED above and cmd_resume's check of the pair.
     printf 'INPUTS_PUSH_COMPLETE=true\n' >> "$run_dir/run.env"
+    k8s_release_submit_lock
 
     # Everything this run needs now exists and is up -- nothing left for
     # the cleanup trap above to protect, for either harness.
@@ -10631,6 +10636,7 @@ k8s_claude_keeper_start() {
     (
         exec >/dev/null
         [[ -z "$K8S_DRIVER_LOCK_FD" ]] || exec {K8S_DRIVER_LOCK_FD}>&-
+        [[ -z "$K8S_SUBMIT_LOCK_FD" ]] || exec {K8S_SUBMIT_LOCK_FD}>&-
         cred_dir="$(dirname -- "$cred_file")"
         sync_lock1="$cred_dir/.oauth_refresh.lock"
         sync_lock2="$("$FS_REALPATH" -m "$cred_dir").lock"
@@ -10768,6 +10774,7 @@ k8s_codex_keeper_start() {
     (
         exec >/dev/null
         [[ -z "$K8S_DRIVER_LOCK_FD" ]] || exec {K8S_DRIVER_LOCK_FD}>&-
+        [[ -z "$K8S_SUBMIT_LOCK_FD" ]] || exec {K8S_SUBMIT_LOCK_FD}>&-
         last_hash="" warned_hash=""
         while kill -0 "$parent_pid" 2>/dev/null; do
             if [[ "$managed" != 1 ]] \
@@ -13008,6 +13015,38 @@ k8s_push_slot_release() {
     K8S_PUSH_SLOT_FD=""
     flock -u "$fd" 2>/dev/null || true
     exec {fd}>&-
+}
+
+# DIR/.submit.lock, held exclusively by cmd_submit from just before
+# run.env's first write (the one carrying k8s_submit_pid) until
+# INPUTS_PUSH_COMPLETE is written. It backs up k8s_submit_pid the way
+# .driver.lock backs up k8s_client_pid: fork-sandbox-status.sh reads a
+# held lock as a live submit before it trusts the pid, because a reader in
+# another pid namespace sharing the run dir's volume sees any recorded pid
+# as dead. Best-effort and liveness only: it never refuses a submit, and a
+# filesystem that cannot flock leaves the pid as the only signal, as
+# before this lock existed. Background children must close
+# K8S_SUBMIT_LOCK_FD, or they keep a dead submit's lock held.
+K8S_SUBMIT_LOCK_FD=""
+
+k8s_take_submit_lock() {
+    local run_dir="$1" fd
+    [[ -z "$K8S_SUBMIT_LOCK_FD" ]] || return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    { exec {fd}>>"$run_dir/.submit.lock"; } 2>/dev/null || return 0
+    if flock -n -x "$fd" 2>/dev/null; then
+        K8S_SUBMIT_LOCK_FD="$fd"
+    else
+        exec {fd}>&-
+    fi
+    return 0
+}
+
+k8s_release_submit_lock() {
+    [[ -n "$K8S_SUBMIT_LOCK_FD" ]] || return 0
+    flock -u "$K8S_SUBMIT_LOCK_FD" 2>/dev/null || true
+    exec {K8S_SUBMIT_LOCK_FD}>&-
+    K8S_SUBMIT_LOCK_FD=""
 }
 
 # DIR/.driver.lock, held exclusively by whichever process drives a run

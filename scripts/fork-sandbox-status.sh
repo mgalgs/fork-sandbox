@@ -125,8 +125,8 @@
 # anywhere this boundary would otherwise exclude.
 #
 # It runs no git and no other program except fork-sandbox-format.sh, flock
-# (a shared, non-blocking probe of a --k8s run's .driver.lock, on a
-# read-only fd) and, narrowly, kubectl: a --k8s run whose driver is
+# (a shared, non-blocking probe of a --k8s run's .driver.lock or
+# .submit.lock, on a read-only fd) and, narrowly, kubectl: a --k8s run whose driver is
 # confirmed dead (see above)
 # gets exactly one bounded, read-only `kubectl get pod`, every call carrying
 # --request-timeout, to tell "orphaned" apart from "failed" -- see
@@ -445,7 +445,7 @@ resolve_run_file() {
     local name="$1" path="$run_dir/$1"
     RUN_FILE_PATH=""
     case "$name" in
-        run.env|events.jsonl|sandbox.log|exit-code|summary.txt|summary.json|pid|handoff.md|review-loop.json|maintainer-loop.json|plan.md|tidy.json|.driver.lock|.reap-pending|clone-pruned|pipeline.json) ;;
+        run.env|events.jsonl|sandbox.log|exit-code|summary.txt|summary.json|pid|handoff.md|review-loop.json|maintainer-loop.json|plan.md|tidy.json|.driver.lock|.submit.lock|.reap-pending|clone-pruned|pipeline.json) ;;
         step-[0-9]*-loop.json)
             [[ "$name" =~ ^step-[0-9]+-loop\.json$ ]] || die "'$name' is not a fork-sandbox run file" ;;
         # One file per leg, named by the runner. The leg kinds are
@@ -1066,7 +1066,11 @@ run_state() {
                 submit_pid_start="$(run_env_get k8s_submit_pid_start)"
                 submitted_at="$(run_env_get SUBMITTED_AT)"
                 if [[ -n "$submit_pid" ]]; then
-                    if fs_k8s_driver_alive "$submit_pid" "$submit_pid_start"; then
+                    # The held .submit.lock first: a reader in another pid
+                    # namespace sees any recorded pid as dead, the same
+                    # gap driver_lock_held covers for k8s_client_pid.
+                    if fs_k8s_driver_alive "$submit_pid" "$submit_pid_start" \
+                        || run_lock_held .submit.lock; then
                         printf 'starting'
                     else
                         printf 'abandoned'
@@ -1176,8 +1180,15 @@ run_finalizer_alive() {
 # short of a clear "held" (no file, no flock, an unsupported filesystem)
 # reads as not held, leaving the pid check the only answer.
 driver_lock_held() {
+    run_lock_held .driver.lock
+}
+
+# The same probe for any run-dir lock file $1: .driver.lock above, or
+# .submit.lock, which cmd_submit (fork-sandbox-k8s.sh, k8s_take_submit_lock)
+# holds from run.env's first write until the push completes.
+run_lock_held() {
     local fd rc=0
-    resolve_run_file .driver.lock || return 1
+    resolve_run_file "$1" || return 1
     command -v flock >/dev/null 2>&1 || return 1
     { exec {fd}<"$RUN_FILE_PATH"; } 2>/dev/null || return 1
     flock -E 3 -n -s "$fd" || rc=$?
