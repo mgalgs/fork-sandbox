@@ -22555,7 +22555,9 @@ printf 'arg=%s\n' "$@"
 STUB
 chmod +x "$rd_codex_bin/codex"
 rd_codex_leg_out="$(newdir)/leg.txt"; tmpdirs+=("$(dirname "$rd_codex_leg_out")")
-PATH="$rd_codex_bin:$PATH" CODEX_PROXY_BASE_URL=http://codex-proxy.invalid/v1 \
+rd_codex_leg_home="$(newdir)"; tmpdirs+=("$rd_codex_leg_home")
+HOME="$rd_codex_leg_home" KUBERNETES_SERVICE_HOST=192.0.2.10 \
+    PATH="$rd_codex_bin:$PATH" CODEX_PROXY_BASE_URL=http://codex-proxy.invalid/v1 \
     "$repo_dir/scripts/fork-sandbox-k8s-leg.sh" --harness codex \
     --model gpt-5.6-sol --clone "$proj_dir" -- \
     -c model_reasoning_effort=high > "$rd_codex_leg_out"
@@ -22568,6 +22570,64 @@ if grep -q '^placeholder=sandbox$' "$rd_codex_leg_out" \
 else
     no "the Codex leg uses a placeholder, proxy URL and seat effort" \
         "$(cat "$rd_codex_leg_out")"
+fi
+# The same provider lands in the pod codex home's config.toml, so a codex
+# the leg itself starts (`codex review`) reaches the proxy too.
+rd_codex_cfg="$rd_codex_leg_home/.codex/config.toml"
+codex_cfg_get() {
+    python3 -c 'import sys, tomllib, json
+d = tomllib.load(open(sys.argv[1], "rb"))
+print(json.dumps(d, sort_keys=True))' "$1" 2>/dev/null
+}
+check "a pod codex leg writes the provider into its codex home's config.toml" \
+    '{"model_provider": "fork_sandbox", "model_providers": {"fork_sandbox": {"base_url": "http://codex-proxy.invalid/v1", "env_key": "FORK_SANDBOX_CODEX_PLACEHOLDER", "name": "fork-sandbox", "requires_openai_auth": false, "supports_websockets": false, "wire_api": "responses"}}}' \
+    "$(codex_cfg_get "$rd_codex_cfg")"
+if grep -qiE 'token|bearer|auth\.json|= *"sandbox"' "$rd_codex_cfg"; then
+    no "the written config.toml carries no token" "$(cat "$rd_codex_cfg")"
+else
+    ok "the written config.toml carries no token"
+fi
+# An existing config.toml is merged: its other settings are kept, its own
+# provider settings lose to the proxy's.
+rd_codex_merge_home="$(newdir)"; tmpdirs+=("$rd_codex_merge_home")
+mkdir -p "$rd_codex_merge_home/codex"
+printf '%s\n' 'model = "gpt-5.6-sol"' 'model_provider = "openai"' \
+    'model_providers.fork_sandbox.base_url = "http://stale.invalid"' '' \
+    '[model_providers.fork_sandbox]' 'base_url = "http://stale2.invalid"' '' \
+    '[model_providers.fork_sandbox.http_headers]' 'X-Stale = "1"' '' \
+    '[profiles.fast]' 'model = "gpt-5.6-mini"' > "$rd_codex_merge_home/codex/config.toml"
+HOME="$rd_codex_merge_home" CODEX_HOME="$rd_codex_merge_home/codex" KUBERNETES_SERVICE_HOST=192.0.2.10 \
+    PATH="$rd_codex_bin:$PATH" CODEX_PROXY_BASE_URL=http://codex-proxy.invalid/v1 \
+    "$repo_dir/scripts/fork-sandbox-k8s-leg.sh" --harness codex \
+    --model gpt-5.6-sol --clone "$proj_dir" -- < /dev/null > /dev/null 2>&1
+check "an existing config.toml in CODEX_HOME is merged, the provider winning" \
+    '{"model": "gpt-5.6-sol", "model_provider": "fork_sandbox", "model_providers": {"fork_sandbox": {"base_url": "http://codex-proxy.invalid/v1", "env_key": "FORK_SANDBOX_CODEX_PLACEHOLDER", "name": "fork-sandbox", "requires_openai_auth": false, "supports_websockets": false, "wire_api": "responses"}}, "profiles": {"fast": {"model": "gpt-5.6-mini"}}}' \
+    "$(codex_cfg_get "$rd_codex_merge_home/codex/config.toml")"
+# A codex home holding a login is an operator's, never the pod's: untouched.
+rd_codex_real_home="$(newdir)"; tmpdirs+=("$rd_codex_real_home")
+mkdir -p "$rd_codex_real_home/.codex"
+printf '{"tokens":{}}\n' > "$rd_codex_real_home/.codex/auth.json"
+printf 'model = "mine"\n' > "$rd_codex_real_home/.codex/config.toml"
+rd_codex_real_err="$(HOME="$rd_codex_real_home" KUBERNETES_SERVICE_HOST=192.0.2.10 \
+    PATH="$rd_codex_bin:$PATH" CODEX_PROXY_BASE_URL=http://codex-proxy.invalid/v1 \
+    "$repo_dir/scripts/fork-sandbox-k8s-leg.sh" --harness codex \
+    --model gpt-5.6-sol --clone "$proj_dir" -- < /dev/null 2>&1 >/dev/null)"
+check "a codex home holding a login keeps its config.toml untouched" 'model = "mine"' \
+    "$(cat "$rd_codex_real_home/.codex/config.toml")"
+case "$rd_codex_real_err" in
+    *"holds a codex login"*) ok "...and the leg says why it skipped the write" ;;
+    *) no "...and the leg says why it skipped the write" "$rd_codex_real_err" ;;
+esac
+# Off a pod (no KUBERNETES_SERVICE_HOST), nothing is written at all.
+rd_codex_host_home="$(newdir)"; tmpdirs+=("$rd_codex_host_home")
+env -u KUBERNETES_SERVICE_HOST HOME="$rd_codex_host_home" \
+    PATH="$rd_codex_bin:$PATH" CODEX_PROXY_BASE_URL=http://codex-proxy.invalid/v1 \
+    "$repo_dir/scripts/fork-sandbox-k8s-leg.sh" --harness codex \
+    --model gpt-5.6-sol --clone "$proj_dir" -- < /dev/null > /dev/null 2>&1
+if [[ ! -e "$rd_codex_host_home/.codex" ]]; then
+    ok "off a pod the leg never writes a codex home"
+else
+    no "off a pod the leg never writes a codex home" "$(ls -la "$rd_codex_host_home/.codex")"
 fi
 refuses "legacy --harness codex remains refused by name" \
     "--harness codex requires a composed --run-dir run" \

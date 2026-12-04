@@ -2731,6 +2731,17 @@ uses a custom Responses provider with a placeholder bearer and the run's
 id, refresh token or `auth.json`. Codex `turn.completed` usage reaches the
 run log through the ordinary runner.
 
+The provider is passed as `-c` overrides and is also written into the leg's
+`${CODEX_HOME:-$HOME/.codex}/config.toml` (the pod's own fresh home) before
+codex starts. A codex process the leg starts itself, such as an agent
+running `codex review`, does not get its parent's `-c` flags; it reads the
+same provider from that file. If a `config.toml` is already there, the
+provider settings are merged in and win, and everything else in the file
+is kept. No token is written to the file: the provider names the
+placeholder's env var, and every child process inherits it. The write
+happens only inside a pod, and never on a codex home that holds an
+`auth.json`.
+
 A separate per-run proxy forwards only Responses and compaction requests to
 `https://chatgpt.com/backend-api/codex`. It overwrites Authorization and
 `ChatGPT-Account-Id` with the host sign-in access token and account id from

@@ -27,11 +27,80 @@
 # harness's own argv, in the position each harness expects them (see
 # below); this script interprets only a claude leg's --resume, to rerun
 # fresh when the resume finds no transcript.
+#
+# A codex leg's model provider (the per-run proxy) is passed as `-c`
+# overrides AND written into the leg's ${CODEX_HOME:-$HOME/.codex}/config.toml
+# before codex starts (codex_write_provider_config), because a codex
+# process the leg itself starts -- an agent running `codex review` -- gets
+# none of its parent's `-c` flags and would otherwise fall back to the
+# default endpoint, which the pod cannot reach. The token is not written:
+# the provider names an env var (env_key), whose value is a fixed
+# non-secret placeholder that every child inherits. The write happens only
+# in a pod (KUBERNETES_SERVICE_HOST set) on a codex home holding no
+# auth.json -- the pod's own fresh home never holds one -- so an operator's
+# real codex home is never touched, even if this script runs off-cluster.
 
 set -euo pipefail
 
 usage() {
     echo "Usage: fork-sandbox-k8s-leg.sh --harness claude|pi|codex --model MODEL --clone DIR -- [EXTRA_ARG...]" >&2
+}
+
+# codex_write_provider_config <codex-home> <base-url>: writes the
+# fork_sandbox provider, exactly the settings the `-c` overrides below
+# carry, into <codex-home>/config.toml, merging with any config.toml
+# already there: its other content is kept, and its own model_provider
+# and [model_providers.fork_sandbox] (table, subtables or dotted root
+# keys) are replaced, so these settings win. Skipped, with a note, off a
+# pod or on a codex home that holds an auth.json (a real login's home,
+# never one fork-sandbox made for the pod). Never fatal: the `-c` flags
+# still carry the provider for the leg itself.
+codex_write_provider_config() {
+    local home="$1" url="$2" cfg tmp esc marker
+    marker='# fork-sandbox-k8s-leg: per-run codex provider'
+    if [[ -z "${KUBERNETES_SERVICE_HOST:-}" ]]; then
+        echo "fork-sandbox-k8s-leg: not in a pod; leaving $home/config.toml alone" >&2
+        return 0
+    fi
+    if [[ -e "$home/auth.json" ]]; then
+        echo "fork-sandbox-k8s-leg: $home holds a codex login, so it is not this pod's; leaving its config.toml alone" >&2
+        return 0
+    fi
+    cfg="$home/config.toml"
+    esc="${url//\\/\\\\}"
+    esc="${esc//\"/\\\"}"
+    (
+        umask 077
+        mkdir -p -- "$home" || exit 1
+        tmp="$(mktemp "$home/.config.toml.XXXXXX")" || exit 1
+        {
+            printf '%s\n' "$marker"
+            printf 'model_provider = "fork_sandbox"\n'
+            if [[ -f "$cfg" ]]; then
+                awk -v marker="$marker" '
+                    BEGIN { root = 1; skip = 0 }
+                    $0 == marker { next }
+                    /^[[:space:]]*\[/ {
+                        root = 0
+                        h = $0; gsub(/[[:space:]"]/, "", h)
+                        skip = (h ~ /^\[model_providers\.fork_sandbox(\.|\])/)
+                        if (skip) next
+                    }
+                    skip { next }
+                    root && /^[[:space:]]*model_provider[[:space:]]*=/ { next }
+                    root && /^[[:space:]]*"?model_providers"?\."?fork_sandbox"?\./ { next }
+                    { print }' "$cfg"
+            fi
+            printf '\n[model_providers.fork_sandbox]\n'
+            printf 'name = "fork-sandbox"\n'
+            printf 'base_url = "%s"\n' "$esc"
+            printf 'env_key = "FORK_SANDBOX_CODEX_PLACEHOLDER"\n'
+            printf 'wire_api = "responses"\n'
+            printf 'requires_openai_auth = false\n'
+            printf 'supports_websockets = false\n'
+        } > "$tmp" && mv -f -- "$tmp" "$cfg" || { rm -f -- "$tmp"; exit 1; }
+    ) || echo "fork-sandbox-k8s-leg: could not write $cfg; only the -c flags carry the provider" >&2
+    return 0
 }
 
 harness="" model="" clone_dir=""
@@ -153,6 +222,7 @@ case "$harness" in
         ;;
     codex)
         : "${CODEX_PROXY_BASE_URL:?CODEX_PROXY_BASE_URL must be set for a codex leg}"
+        codex_write_provider_config "${CODEX_HOME:-$HOME/.codex}" "$CODEX_PROXY_BASE_URL"
         # A custom Responses provider takes a fixed placeholder bearer.
         # The per-run proxy replaces it with the host's access token.
         # This home is wiped between legs by leg-loop.sh; no real Codex
