@@ -22556,7 +22556,7 @@ STUB
 chmod +x "$rd_codex_bin/codex"
 rd_codex_leg_out="$(newdir)/leg.txt"; tmpdirs+=("$(dirname "$rd_codex_leg_out")")
 rd_codex_leg_home="$(newdir)"; tmpdirs+=("$rd_codex_leg_home")
-HOME="$rd_codex_leg_home" KUBERNETES_SERVICE_HOST=192.0.2.10 \
+env -u CODEX_HOME HOME="$rd_codex_leg_home" KUBERNETES_SERVICE_HOST=192.0.2.10 \
     PATH="$rd_codex_bin:$PATH" CODEX_PROXY_BASE_URL=http://codex-proxy.invalid/v1 \
     "$repo_dir/scripts/fork-sandbox-k8s-leg.sh" --harness codex \
     --model gpt-5.6-sol --clone "$proj_dir" -- \
