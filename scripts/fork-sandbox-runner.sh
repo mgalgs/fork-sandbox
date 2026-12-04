@@ -1374,6 +1374,7 @@ if [[ "$rc" != "0" && "$harness" == codex && -n "$session_state" \
     && -n "$resume_session" ]] \
     && grep -qiE "$CODEX_RESUME_FAIL_RE" "$sandbox_log"; then
     echo "fork-sandbox: codex resume failed, retrying fresh (session $resume_session)" >&2
+    _fs_resume_retry_started="$(date +%s)"
     if [[ -n "$formatter" ]]; then
         fs_run_lock_closed "${cont_sandbox_cmd[@]}" < "$handoff" \
             2> >(tee -a "$sandbox_log" >&2) \
@@ -1385,6 +1386,16 @@ if [[ "$rc" != "0" && "$harness" == codex && -n "$session_state" \
             | tee -a "$events"
     fi
     rc="${PIPESTATUS[0]:-1}"
+    # This rerun runs outside fs_run_claude_leg_with_retry, so the codex
+    # usage-limit check that driver ran saw only the failed resume (a
+    # stderr-only "no rollout found", which never matches). Run it on the
+    # rerun's own result too; $events was appended to, not truncated, so
+    # fs_harness_error's last terminal event is the rerun's. Guarded so a
+    # cooldown the first attempt already recorded is never recorded twice.
+    if [[ "$rc" != 0 && -z "$codex_usage_limit_error" ]]; then
+        fs_note_codex_leg_error "$harness" "$(fs_harness_error "$harness" "$events")" \
+            "$events" "$_fs_resume_retry_started"
+    fi
 fi
 # The implement leg is leg 1. Archive right after its exit code is known,
 # same as every later leg below.

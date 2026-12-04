@@ -208,6 +208,8 @@ printf '{"tokens":{"access_token":"e30.eyJleHAiOjQxMDI0NDQ4MDB9.sig","refresh_to
 # A claude-sandboxed stub standing in for a codex leg: it writes a rollout
 # with a full primary window into the sessions dir it is bound, then dies
 # with a turn.failed usage-limit message ($STUB_MSG) and exit 1.
+# $STUB_SESSIONS names a --session-state dir, which the runner binds in
+# place of codex-sessions, for the stub to write its rollout into instead.
 stub="$(mktemp -d /var/tmp/claude-scratch/fs-codex-cooldown-stub.XXXXXX)"
 tmpdirs+=("$stub")
 cat > "$stub/claude-sandboxed" <<'STUB'
@@ -215,7 +217,8 @@ cat > "$stub/claude-sandboxed" <<'STUB'
 cat >/dev/null
 prev="" sess=""
 for a in "$@"; do
-    [[ "$prev" == --bind-rw-at && "$a" == */codex-sessions ]] && sess="$a"
+    [[ "$prev" == --bind-rw-at && ( "$a" == */codex-sessions \
+        || ( -n "${STUB_SESSIONS:-}" && "$a" == "$STUB_SESSIONS" ) ) ]] && sess="$a"
     prev="$a"
 done
 if [[ -n "$sess" && -n "${STUB_RESET:-}" ]]; then
@@ -224,6 +227,17 @@ if [[ -n "$sess" && -n "${STUB_RESET:-}" ]]; then
         '{timestamp: "2026-12-03T09:00:00Z", payload: {type: "token_count",
           rate_limits: {primary: {used_percent: 100, resets_at: $r}}}}' \
         > "$sess/2026/12/03/rollout-x.jsonl"
+fi
+# $STUB_RESUME_FAIL: an attempt carrying the resume splice dies the way
+# codex does on a missing rollout (stderr only, exit 1), so the runner's
+# fresh rerun is the attempt that reaches $STUB_MSG.
+if [[ -n "${STUB_RESUME_FAIL:-}" ]]; then
+    for a in "$@"; do
+        if [[ "$a" == resume ]]; then
+            echo "Error: thread/resume: thread/resume failed: no rollout found for thread id 00000000-0000-0000-0000-000000000000 (code -32600)" >&2
+            exit 1
+        fi
+    done
 fi
 printf '%s\n' '{"type":"thread.started","thread_id":"t"}'
 if [[ -n "${STUB_MSG:-}" ]]; then
@@ -311,6 +325,26 @@ if [[ -n "$rd3" ]]; then
     check "...and it carries no codex cooldown keys" "false" \
         "$(jq -r 'has("codex_usage_limit_error") or has("codex_cooldown_until")' "$rd3/summary.json")"
 fi
+
+printf '\n== a fresh rerun after a failed codex resume is checked too ==\n'
+rm -f -- "$codex_file"
+resume_state="$(mktemp -d /var/tmp/claude-scratch/fs-codex-cooldown-state.XXXXXX)"; tmpdirs+=("$resume_state")
+# shellcheck disable=SC2119
+out4="$(STUB_RESUME_FAIL=1 STUB_SESSIONS="$resume_state" STUB_RESET="$snap_reset" \
+    STUB_MSG="You've hit your usage limit. Try again later." \
+    launch --session-state "$resume_state" \
+    --resume-session 0123abcd-4567-89ab-cdef-0123456789ab)"
+rd4="$(run_dir_of "$out4")"; [[ -n "$rd4" ]] && tmpdirs+=("$rd4")
+contains "the resume failed and was rerun fresh" "codex resume failed, retrying fresh" "$out4"
+check "the rerun's usage limit puts the codex home on a cooldown" "$snap_reset" \
+    "$(jq -r --arg k "$codex_home" '.[$k].until // empty' "$codex_file" 2>/dev/null)"
+if [[ -n "$rd4" && -s "$rd4/summary.json" ]]; then
+    check "...and summary.json carries it" "$want_iso|You've hit your usage limit. Try again later." \
+        "$(jq -r '"\(.codex_cooldown_until)|\(.codex_usage_limit_error)"' "$rd4/summary.json")"
+else
+    no "the resumed usage-limit run left a summary.json" "$out4"
+fi
+check "...recorded once" "1" "$(printf '%s\n' "$out4" | grep -c 'is cooled down until')"
 
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 (( fail == 0 ))
