@@ -204,16 +204,14 @@ refused "refused when a sealed pi run has a claude review seat" "the review seat
 refused "refused when a sealed pi run has a networked pi maintainer seat" "the maintainer seat (pi, network pinned)" \
     --harness pi --network sealed --maintainer-loop 1 --maintainer-harness pi \
     --maintainer-model vendor/model --model-endpoint "$ep_a"
-url="--model-endpoint takes an absolute http:// or https:// URL with a host"
+url="--model-endpoint takes an absolute http:// URL with a host"
 for bad in model-a.invalid:8001/v1 ftp://model-a.invalid/v1 http:// "http:///v1" \
-    "http://model-a.invalid:8001/v1 x" "/v1"; do
+    "http://model-a.invalid:8001/v1 x" "/v1" https://model-a.invalid/v1; do
     refused "refused with the non-URL value '$bad'" "$url" \
         --harness pi --network sealed --model-endpoint "$bad"
 done
 refused "refused with a value carrying a quote" "single quote" \
     --harness pi --network sealed --model-endpoint "http://model-a.invalid/v1'x"
-ok_https="$(dry --harness pi --network sealed --model-endpoint https://model-a.invalid/v1)"
-contains "an https:// URL is accepted" "model_endpoint=https://model-a.invalid/v1" "$ok_https"
 
 # A preset whose seats mix is refused as a whole; one whose every seat is
 # sealed pi is accepted.

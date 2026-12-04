@@ -115,8 +115,9 @@
 #                        leg gets it as agent-sandboxed's --endpoint, and
 #                        summary.json and the run log record it as
 #                        model_endpoint. Unlike --endpoint, which names a
-#                        --k8s proxy entry, it takes a URL (http:// or
-#                        https://, with a host), and only on a local run
+#                        --k8s proxy entry, it takes a URL (http://, with
+#                        a host: the sealed bridge cannot carry https),
+#                        and only on a local run
 #                        whose every seat is pi with --network sealed;
 #                        anything else is refused before anything is
 #                        created.
@@ -3882,9 +3883,10 @@ fi
 # --model-endpoint: one URL in place of model.env's MODEL_ENDPOINT, for a
 # run whose every seat is sealed pi. Checked here, ahead of the --k8s
 # dispatch and the dry-run exit, so a misplaced value is refused before
-# anything is created. The URL shape is the one configure accepts for
-# MODEL_ENDPOINT, plus a non-empty host; no whitespace, since the value is
-# one argv word all the way to agent-sandboxed.
+# anything is created. http:// only: agent-sandboxed refuses an https
+# endpoint (its sealed bridge cannot carry one), and catching that here
+# saves a clone. A non-empty host; no whitespace, since the value is one
+# argv word all the way to agent-sandboxed.
 #
 # Every seat, not some: a run that mixes a sealed pi seat with any other
 # would leave which legs the URL applies to a guess, and the endpoint is
@@ -3936,9 +3938,9 @@ if [[ -n "$model_endpoint_arg" ]]; then
         echo "Error: --model-endpoint needs every seat to be pi with --network sealed, but the $model_endpoint_unsealed is not." >&2
         exit 1
     fi
-    model_endpoint_re='^https?://[^/?#:[:space:]][^/?#[:space:]]*([/?#][^[:space:]]*)?$'
+    model_endpoint_re='^http://[^/?#:[:space:]][^/?#[:space:]]*([/?#][^[:space:]]*)?$'
     if [[ ! "$model_endpoint_arg" =~ $model_endpoint_re ]]; then
-        echo "Error: --model-endpoint takes an absolute http:// or https:// URL with a host, not '$model_endpoint_arg'." >&2
+        echo "Error: --model-endpoint takes an absolute http:// URL with a host (a sealed run's bridge cannot carry https), not '$model_endpoint_arg'." >&2
         exit 1
     fi
     fs_reject_unsafe_chars "$model_endpoint_arg" || exit 1
