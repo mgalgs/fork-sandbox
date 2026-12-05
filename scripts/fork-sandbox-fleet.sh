@@ -497,8 +497,8 @@ cluster_harness_ok() {
 # Why cluster_harness_ok refused harness $1, as the tail of an error line.
 cluster_harness_refusal() {
     case "$1" in
-        claude) echo "claude seats need a claude credential installed -- set K8S_POSTMASTER_CLAUDE_CREDENTIALS_FILE (or K8S_POSTMASTER_CLAUDE_SECRET) and re-run install --postmaster" ;;
-        codex) echo "codex seats need a managed codex login installed -- set K8S_POSTMASTER_CODEX_SECRET and re-run install --postmaster" ;;
+        claude) echo "claude seats need a claude credential installed -- set K8S_POSTMASTER_CLAUDE_CREDENTIALS_FILE, K8S_POSTMASTER_CLAUDE_CREDENTIAL_POOL or K8S_POSTMASTER_CLAUDE_SECRET and re-run install --postmaster (run by hand, this check needs FORK_SANDBOX_CLUSTER_CLAUDE=1, which install sets when it ships one)" ;;
+        codex) echo "codex seats need a managed codex login installed -- set K8S_POSTMASTER_CODEX_SECRET and re-run install --postmaster (run by hand, this check needs FORK_SANDBOX_CLUSTER_CODEX=1, which install sets when it ships one)" ;;
         *) echo "a cluster postmaster runs only pi, claude or codex seats" ;;
     esac
 }
