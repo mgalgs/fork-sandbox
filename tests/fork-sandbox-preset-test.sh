@@ -6624,11 +6624,27 @@ accepts "--review-brief of exactly 64 KiB is accepted" \
 
 # --k8s: a legacy-shaped spec carrying a brief takes the composed runner
 # (the legacy cluster path renders no host prompts); without one it is
-# unchanged.
-rb_k8s_out="$(HOME="$k8s_dryrun_home" "$launcher" --dry-run --k8s --pipeline csonnet1-ropus1 \
+# unchanged. Its reviewer sits pi: a legacy-shaped spec with a reviewer on
+# any other harness runs composed on --k8s brief or no brief.
+cat > "$presets_dir/rb-pi-review.yaml" <<'EOF'
+agents:
+  coder:
+    harness: claude
+    model: sonnet
+  reviewer:
+    harness: pi
+    model: moonshotai/kimi-k3
+pipeline:
+  - action: code
+    agent: coder
+  - action: review
+    repeat: 1
+    agent: reviewer
+EOF
+rb_k8s_out="$(HOME="$k8s_dryrun_home" "$launcher" --dry-run --k8s --preset rb-pi-review \
     --review-brief "$rb_file" "$k8s_dryrun_proj" "$k8s_dryrun_handoff" 2>"$err")" || true
 contains "--k8s --review-brief runs a legacy-shaped spec in runner mode" "$rb_k8s_out" "k8s=runner"
-rb_k8s_plain="$(HOME="$k8s_dryrun_home" "$launcher" --dry-run --k8s --pipeline csonnet1-ropus1 \
+rb_k8s_plain="$(HOME="$k8s_dryrun_home" "$launcher" --dry-run --k8s --preset rb-pi-review \
     "$k8s_dryrun_proj" "$k8s_dryrun_handoff" 2>&1)" || true
 lacks "--k8s without --review-brief keeps a legacy-shaped spec off runner mode" \
     "$rb_k8s_plain" "k8s=runner"
@@ -6700,7 +6716,8 @@ refuses "--wake-reply is refused on a run with no review step" \
     --pipeline csonnet --wake-reply
 refuses "--wake-reply is refused on a plain single-leg run" \
     "--wake-reply needs a run with a review or maintain step" --wake-reply
-wr_k8s_out="$(HOME="$k8s_dryrun_home" "$launcher" --dry-run --k8s --pipeline csonnet1-ropus1 \
+# The pi-reviewer spec, so only --wake-reply can be what turns it composed.
+wr_k8s_out="$(HOME="$k8s_dryrun_home" "$launcher" --dry-run --k8s --preset rb-pi-review \
     --wake-reply "$k8s_dryrun_proj" "$k8s_dryrun_handoff" 2>"$err")" || true
 contains "--k8s --wake-reply runs a legacy-shaped spec in runner mode" "$wr_k8s_out" "k8s=runner"
 
