@@ -547,9 +547,7 @@ own credential, if needed, belongs in the existing `K8S_POSTMASTER_HOOKS_SECRET`
 See [credential-balancing.md](credential-balancing.md) for the contract.
 
 With the single-file form, one token serves every claude seat in the cluster,
-and every seat bills that subscription. A claude seat's in-pod review loop still runs pi: `--k8s
---harness claude` requires `--review-harness pi`, unchanged by this
-feature.
+and every seat bills that subscription.
 
 **Rotation** is the same as any other config change: replace the file at
 `K8S_POSTMASTER_CLAUDE_CREDENTIALS_FILE` and re-run `install --postmaster`.

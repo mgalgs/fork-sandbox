@@ -1417,23 +1417,36 @@ the JSON back and printing an unmissable summary when the loop ended in
 one place a `--review-loop` run on this path can report a review that never
 approved, given that the exit code cannot.
 
-**`--review-model` is supported, asymmetrically between the two harnesses.**
-The pod's `~/.pi/agent/models.json` lists every distinct id among `MODEL`
-and `REVIEW_MODEL` (`fork-sandbox-k8s-entrypoint.sh`'s `jq` block dedupes
-them), so both the coding leg's model and the review leg's can be resolved
-by `--model` without a second provider entry. On `--harness pi`,
-`--review-model` is optional — a `--review-loop` with none given falls back
-to the coding leg's own `MODEL` for the review leg too. On `--harness
-claude`, it is effectively required: `fork-sandbox.sh`'s own `--k8s` gate
-refuses a `--review-loop` on a claude run unless `--review-harness pi` is
-given explicitly together with a review model (the combined `pi/<id>` form
-or `--review-model`), because the review leg there is *always* pi against
-an OpenRouter id, never claude — naming `--review-harness pi` states the
-operator's intent (that the id belongs to the pi/OpenRouter table, not
-claude's) and routes alias lookup there, but validates nothing about the
-id itself: an operator's habit-typed `--review-model opus`, which would
-mean a claude model locally, is still forwarded verbatim and only fails
-pod-side, on the first review leg, after the coding leg has already run.
+**This loop runs pi only.** The pod's `~/.pi/agent/models.json` lists
+every distinct id among `MODEL` and `REVIEW_MODEL`
+(`fork-sandbox-k8s-entrypoint.sh`'s `jq` block dedupes them), so both the
+coding leg's model and the review leg's resolve without a second provider
+entry. On `--harness pi`, `--review-model` is optional: a `--review-loop`
+with none falls back to the coding leg's own `MODEL`. On `--harness
+claude`, this loop is reached only by naming `--review-harness pi` with a
+review model (the combined `pi/<id>` form or `--review-model`). That name
+routes the id to the pi/OpenRouter table but validates nothing about it,
+so a claude name such as `--review-model opus` given there fails pod-side,
+on the first review leg.
+
+**A claude review leg runs through the composed walker instead.** `--k8s
+--harness claude --review-loop N` with any other review harness — none
+given (it defaults to the implement harness, as locally), `claude`,
+`claude/<model>` or `codex` — is translated at launch into a composed
+pipeline: a claude code step on `--model`, a review step on the review
+seat with loop cap N, and fix legs on the code seat. `--maintainer-loop`
+with `--maintainer-model` (and optionally `--maintainer-harness`) adds a
+maintain step the same way. From there it runs exactly as the matching
+`--pipeline` would; see "Composed pipelines on `--k8s`" below. `--effort`
+lands on the code seat, as locally. `--refresh-at` and `--refresh-max` are
+refused there, since a composed `--k8s` run has no context refresh, so
+lean on the model's own window. A legacy-shaped `--preset`/`--pipeline`
+whose review step is not pi (`--pipeline csonnet-rsonnet`, say) goes the
+same way. Flags cannot add a claude review loop or a maintainer loop on
+top of a preset that lacks one; put the step in the preset instead.
+
+    fork-sandbox run --k8s --harness claude --model opus \
+        --review-model opus --review-loop 1 <repo> <handoff>
 
 ## Composed pipelines on `--k8s`
 
@@ -1919,12 +1932,13 @@ round does not make. Until it does, treat a `--review-loop` run's review
 and fix verdicts as advisory, the same caution the paragraph above used
 to state for the composed shape.
 
-**The fixed-skeleton (legacy) shapes above — `--harness`, `--review-loop`,
-`--review-harness pi` — are untouched.** They dispatch exactly as they
-always have, byte-identical argv to `fork-sandbox-k8s.sh`; this feature
-adds a second path through the same early `--k8s` handling, selected only
-when the preset or pipeline spec is composed, and falls through to the
-unchanged legacy exec otherwise.
+**The fixed-skeleton (legacy) shapes above — `--harness`, and
+`--review-loop` with a pi reviewer — are untouched.** They dispatch exactly
+as they always have, byte-identical argv to `fork-sandbox-k8s.sh`. The
+composed path is selected when the preset or pipeline spec is composed, or
+when the flags ask for a seat the legacy pod loop cannot run (a non-pi
+reviewer, or a maintainer); everything else falls through to the unchanged
+legacy exec.
 
 **`FORK_SANDBOX_K8S_WORK_DIR`** overrides the pod work directory the
 generated `run.sh` bakes `clone_dir=`/`outbox_dir=` against (default
@@ -2739,12 +2753,11 @@ three refusals safe. Env used for the measurement:
 `TERM=dumb`, a synthetic `HOME` — the same env the entrypoint's claude
 branch launches with.
 
-**The review loop stays pi, even on a claude run.** `--k8s --harness claude
---review-loop` requires `--review-harness pi` given explicitly, plus a
-review model — see "The cluster review loop" below for why the coding leg
-and the review leg can run different harnesses on the same pod, and
-`fork-sandbox.sh`'s own `--k8s` gate for why `--review-harness pi` must be
-named rather than inferred.
+**Claude review legs share this proxy.** `--k8s --harness claude
+--review-loop` with a claude reviewer runs as a composed pipeline, so its
+review, fix and maintain legs reach Anthropic through this same per-run
+proxy and token as the coding leg. Only `--review-harness pi` keeps the
+older pod-side pi loop; see "The cluster review loop" below.
 
 ### 1c. proxy, per-run, for codex — **Status: built for composed seats.**
 
