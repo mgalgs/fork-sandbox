@@ -4626,13 +4626,13 @@ if [[ "$k8s_mode" == true ]]; then
         exit 1
     fi
     # The single-leg cluster path has no maintainer tier: its pod review
-    # loop is the only review it carries. A --harness claude run with
-    # --maintainer-loop never reaches this block -- it was translated into
-    # a composed pipeline (k8s-harness-claude, near the top), whose shared
-    # runner seats the maintain step in the pod. A --harness pi run cannot
-    # be translated the same way (a composed pi seat has no --endpoint
-    # model discovery), so its maintainer flags stay refused, all three by
-    # name at once rather than accepted and dropped.
+    # loop is the only review it carries. A flag-only --harness claude run
+    # with --maintainer-loop never reaches this block -- it was translated
+    # into a composed pipeline (k8s-harness-claude, near the top), whose
+    # shared runner seats the maintain step in the pod. A --harness pi run
+    # cannot be translated the same way (a composed pi seat has no
+    # --endpoint model discovery), so its maintainer flags stay refused,
+    # all three by name at once rather than accepted and dropped.
     if [[ "$harness" == pi ]] \
         && [[ -n "$maintainer_loop_arg" || "$maintainer_harness_given" == true || -n "$maintainer_model" ]]; then
         echo "Error: --maintainer-loop is not supported with --k8s --harness pi," >&2
@@ -4640,6 +4640,15 @@ if [[ "$k8s_mode" == true ]]; then
         echo "cluster pi run has no maintainer tier -- the pod's own review loop" >&2
         echo "is the only review it carries. Use --harness claude, or a" >&2
         echo "--pipeline/--preset whose pi seats name their models." >&2
+        exit 1
+    fi
+    # Still set here on a claude run only when a legacy-shaped preset named
+    # no maintain step and the flag added one: the translation skips preset
+    # runs, so this would reach the single-leg path and be dropped there.
+    if [[ -n "$maintainer_loop_arg" ]]; then
+        echo "Error: --maintainer-loop cannot add a maintainer tier to preset" >&2
+        echo "'$preset_name' on --k8s. The single-leg cluster path has none; add a" >&2
+        echo "maintain step to the preset (or --pipeline) so it runs composed." >&2
         exit 1
     fi
     # --harness claude: a maintainer flag without --maintainer-loop was not
@@ -4682,6 +4691,17 @@ if [[ "$k8s_mode" == true ]]; then
         if [[ "$review_harness_given" == true && -z "$review_loop_arg" ]]; then
             echo "Error: --review-harness only applies to review legs and requires" >&2
             echo "--review-loop." >&2
+            exit 1
+        fi
+        # A non-pi review loop still here came from flags layered on a
+        # legacy-shaped preset, which the translation skips. The single-leg
+        # pod loop would run pi with a claude model name.
+        if [[ -n "$review_loop_arg" && "$review_harness" != pi ]]; then
+            echo "Error: --review-loop on top of preset '$preset_name' would review" >&2
+            echo "with ${review_harness:-claude} on --k8s, and the single-leg cluster" >&2
+            echo "path's review loop runs pi only. Add a review step to the preset" >&2
+            echo "(or --pipeline) so it runs composed, or pass --review-harness pi" >&2
+            echo "with an OpenRouter --review-model." >&2
             exit 1
         fi
     fi

@@ -14139,6 +14139,37 @@ if HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" \
 else
     no "--k8s a legacy-shaped preset with a pi reviewer keeps the single-leg path" "$(cat "$k8s_cc_out")"
 fi
+# Flags layered on a legacy-shaped preset skip the translation, so a
+# non-pi review loop or a maintainer loop they add would otherwise reach
+# the single-leg path: pi reviewing on a claude model name, or no
+# maintainer at all.
+cat > "$k8s_cc_presets/code-only.yaml" <<'EOF'
+agents:
+  coder:
+    harness: claude
+    model: sonnet
+pipeline:
+  - action: code
+    agent: coder
+EOF
+refuses "--k8s a code-only claude preset with --review-loop --review-model opus is refused" \
+    "single-leg cluster" \
+    env HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" \
+    FORK_SANDBOX_PRESETS_DIR="$k8s_cc_presets" "$fs_sh" --k8s --dry-run \
+    --preset code-only --review-loop 1 --review-model opus \
+    "$k8s_flag_claude_proj" "$k8s_flag_handoff"
+refuses "--k8s a pi-reviewer preset with --review-harness claude is refused" \
+    "single-leg cluster" \
+    env HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" \
+    FORK_SANDBOX_PRESETS_DIR="$k8s_cc_presets" "$fs_sh" --k8s --dry-run \
+    --preset pi-review --review-harness claude --review-model opus \
+    "$k8s_flag_claude_proj" "$k8s_flag_handoff"
+refuses "--k8s a code-only claude preset with --maintainer-loop is refused" \
+    "cannot add a maintainer tier" \
+    env HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" \
+    FORK_SANDBOX_PRESETS_DIR="$k8s_cc_presets" "$fs_sh" --k8s --dry-run \
+    --preset code-only --maintainer-loop 1 --maintainer-model opus \
+    "$k8s_flag_claude_proj" "$k8s_flag_handoff"
 
 claude_review_out="$(newdir)/claude-review.yaml"; tmpdirs+=("$(dirname "$claude_review_out")")
 if HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
