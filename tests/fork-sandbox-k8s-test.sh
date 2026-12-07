@@ -13967,21 +13967,178 @@ refuses "--k8s --harness pi --review-harness is refused (the pod's review loop i
     --harness pi --model moonshotai/kimi-k3 --review-loop 2 --review-harness pi \
     --review-model opus unused-project unused-handoff
 
-refuses "--k8s --harness claude --review-loop without --review-harness pi is refused" \
-    "needs" \
+# --k8s --harness claude with a review loop on any harness but pi, or with
+# a maintainer loop, is translated into a composed pipeline (preset
+# k8s-harness-claude) the shared runner seats in the pod: a claude code
+# step, the review/maintain steps from the flags, and each loop's fix legs
+# on the code seat. Real fixtures: a composed --dry-run runs the launcher's
+# project/handoff checks before its listing.
+k8s_cc_out="$(newdir)/claude-composed.out"; tmpdirs+=("$(dirname "$k8s_cc_out")")
+k8s_cc_dry() {
+    HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
+        --branch fs-k8s-flag-test-claude-composed "$@" \
+        "$k8s_flag_claude_proj" "$k8s_flag_handoff" > "$k8s_cc_out" 2>&1
+}
+# k8s_cc_expect <label> <flags...> -- <expected line...>: the dry-run is
+# accepted and lists every expected line verbatim.
+k8s_cc_expect() {
+    local label="$1" line missing=""; shift
+    local -a flags=()
+    while [[ "$1" != -- ]]; do flags+=("$1"); shift; done; shift
+    if ! k8s_cc_dry "${flags[@]}"; then
+        no "$label" "$(cat "$k8s_cc_out")"; return
+    fi
+    for line in "$@"; do
+        grep -qxF -- "$line" "$k8s_cc_out" || missing+=" [$line]"
+    done
+    if [[ -z "$missing" ]]; then ok "$label"; else no "$label" "missing:$missing in: $(cat "$k8s_cc_out")"; fi
+}
+k8s_cc_expect "--k8s --harness claude --model opus --review-model opus --review-loop 1 runs composed: claude code, claude opus review x1, fix on the code seat" \
+    --harness claude --model opus --review-model opus --review-loop 1 -- \
+    preset=k8s-harness-claude k8s=runner "k8s_step_1=code claude opus" \
+    "k8s_step_2=review claude opus" "k8s_step_2_repeat=1" "k8s_step_2_fix=claude opus"
+k8s_cc_expect "--k8s --harness claude --review-model differs from --model: the fix seat stays on the code model" \
+    --harness claude --model sonnet --review-model opus --review-loop 1 -- \
+    k8s=runner "k8s_step_1=code claude sonnet" "k8s_step_2=review claude opus" \
+    "k8s_step_2_fix=claude sonnet" "s2fix_agent=coder"
+k8s_cc_expect "--k8s --harness claude --review-loop without --review-model reviews on --model, as locally" \
+    --harness claude --model sonnet --review-loop 2 -- \
+    k8s=runner "k8s_step_2=review claude sonnet" "k8s_step_2_repeat=2" "k8s_step_2_fix=claude sonnet"
+k8s_cc_expect "--k8s --harness claude --review-harness claude/opus (combined form) seats an opus reviewer" \
+    --harness claude --model sonnet --review-harness claude/opus --review-loop 1 -- \
+    k8s=runner "k8s_step_2=review claude opus" "k8s_step_2_fix=claude sonnet"
+k8s_cc_expect "--k8s --harness claude/sonnet (combined form) seats the code step" \
+    --harness claude/sonnet --review-model opus --review-loop 1 -- \
+    k8s=runner "k8s_step_1=code claude sonnet" "k8s_step_2=review claude opus"
+k8s_cc_expect "--k8s --harness claude --maintainer-loop 1 --maintainer-model opus adds a maintain step" \
+    --harness claude --model sonnet --maintainer-loop 1 --maintainer-model opus -- \
+    k8s=runner "k8s_step_1=code claude sonnet" "k8s_step_2=maintain claude opus" \
+    "k8s_step_2_repeat=1" "k8s_step_2_fix=claude sonnet"
+k8s_cc_expect "--k8s --harness claude with both loops runs code, review, maintain in that order" \
+    --harness claude --model sonnet --review-loop 3 \
+    --maintainer-loop 2 --maintainer-harness claude/opus -- \
+    k8s=runner "k8s_step_2=review claude sonnet" "k8s_step_2_repeat=3" \
+    "k8s_step_3=maintain claude opus" "k8s_step_3_repeat=2" "k8s_step_3_fix=claude sonnet"
+k8s_cc_expect "--k8s --harness claude with a pi review loop and a maintainer loop runs composed" \
+    --harness claude --model sonnet --review-harness pi --review-model moonshotai/kimi-k3 \
+    --review-loop 1 --maintainer-loop 1 --maintainer-model opus -- \
+    k8s=runner "k8s_step_2=review pi moonshotai/kimi-k3" "k8s_step_2_fix=claude sonnet" \
+    "k8s_step_3=maintain claude opus"
+k8s_cc_expect "--k8s --harness claude --effort lands on the code seat (and so its fix legs), as locally" \
+    --harness claude --model sonnet --review-loop 1 --effort high -- \
+    k8s=runner "s1_claude_args=--effort high" "s2fix_claude_args=--effort high"
+if k8s_cc_dry --harness claude --model sonnet --review-loop 1 --effort high \
+    && ! grep -q '^s2_claude_args=' "$k8s_cc_out"; then
+    ok "--k8s --harness claude --effort does not reach the review seat"
+else
+    no "--k8s --harness claude --effort does not reach the review seat" "$(cat "$k8s_cc_out")"
+fi
+k8s_cc_session_dir="$(mktemp -d /var/tmp/claude-scratch/fs-k8s-flag-test-session.XXXXXX)"
+tmpdirs+=("$k8s_cc_session_dir")
+k8s_cc_expect "--k8s --harness claude --session-state carries through to the composed step-1 seat" \
+    --harness claude --model sonnet --review-loop 1 --session-state "$k8s_cc_session_dir" -- \
+    k8s=runner "session_state=$(realpath "$k8s_cc_session_dir")"
+refuses "--k8s --harness claude --maintainer-loop without --maintainer-model is refused as locally" \
+    "--maintainer-loop needs a model for its legs" \
+    env HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
+    --harness claude --model sonnet --maintainer-loop 1 \
+    "$k8s_flag_claude_proj" "$k8s_flag_handoff"
+refuses "--k8s --harness claude --review-loop with no --model still needs a model" \
+    "--k8s --harness claude needs --model" \
+    env HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
+    --harness claude --review-loop 1 unused-project unused-handoff
+for k8s_cc_refused in "--pi-args --verbose" "--refresh-at 0.5" "--refresh-max 3"; do
+    # shellcheck disable=SC2086  # flag and value
+    refuses "--k8s --harness claude --review-loop refuses ${k8s_cc_refused%% *} by name" \
+        "${k8s_cc_refused%% *} cannot be combined with --k8s --harness claude" \
+        env HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
+        --harness claude --model sonnet --review-loop 1 $k8s_cc_refused \
+        unused-project unused-handoff
+done
+refuses "--k8s --harness claude --maintainer-loop with --review-model and no --review-loop is refused" \
+    "--review-model only applies to review legs" \
     env FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
-    --harness claude --model sonnet --review-loop 2 \
+    --harness claude --model sonnet --maintainer-loop 1 --maintainer-model opus \
+    --review-model opus unused-project unused-handoff
+refuses "--k8s --harness claude --claude-args with a review loop is still refused as no route on --k8s" \
+    "--claude-args is not supported with --k8s" \
+    env FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
+    --harness claude --model sonnet --review-loop 1 --claude-args --verbose \
     unused-project unused-handoff
-refuses "--k8s --harness claude --review-harness claude is refused as pi-only, regardless of --review-loop" \
-    "pi-only" \
+refuses "--k8s --harness claude --review-harness without --review-loop is refused as locally" \
+    "--review-harness only applies to review legs and requires" \
     env FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
     --harness claude --model sonnet --review-harness claude \
     unused-project unused-handoff
-refuses "--k8s --harness claude --review-loop --review-harness claude is refused as pi-only" \
-    "pi-only" \
+refuses "--k8s --harness claude --maintainer-model without --maintainer-loop is refused as locally" \
+    "--maintainer-model only applies to maintainer legs and requires" \
     env FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
-    --harness claude --model sonnet --review-loop 2 --review-harness claude \
+    --harness claude --model sonnet --maintainer-model opus \
     unused-project unused-handoff
+refuses "--k8s --harness pi --maintainer-loop is still refused" \
+    "--maintainer-loop is not supported with --k8s --harness pi" \
+    env FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
+    --harness pi --model moonshotai/kimi-k3 --maintainer-loop 1 --maintainer-model opus \
+    unused-project unused-handoff
+
+# A legacy-shaped pipeline (one code step, one review step) whose reviewer
+# is not pi runs composed on --k8s: the single-leg pod review loop is
+# pi-shaped. A pi reviewer keeps the single-leg path.
+k8s_cc_expect "--k8s --pipeline csonnet-rsonnet runs composed" \
+    --pipeline csonnet-rsonnet -- \
+    k8s=runner "k8s_step_1=code claude sonnet" "k8s_step_2=review claude sonnet"
+k8s_cc_presets="$(newdir)"; tmpdirs+=("$k8s_cc_presets")
+cat > "$k8s_cc_presets/claude-review.yaml" <<'EOF'
+agents:
+  coder:
+    harness: claude
+    model: sonnet
+  elder:
+    harness: claude
+    model: opus
+pipeline:
+  - action: code
+    agent: coder
+  - action: review
+    repeat: 2
+    agent: elder
+EOF
+cat > "$k8s_cc_presets/pi-review.yaml" <<'EOF'
+agents:
+  coder:
+    harness: claude
+    model: sonnet
+  elder:
+    harness: pi
+    model: moonshotai/kimi-k3
+pipeline:
+  - action: code
+    agent: coder
+  - action: review
+    repeat: 2
+    agent: elder
+EOF
+if HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" \
+    FORK_SANDBOX_PRESETS_DIR="$k8s_cc_presets" "$fs_sh" --k8s --dry-run \
+    --preset claude-review --branch fs-k8s-flag-test-claude-review-preset \
+    "$k8s_flag_claude_proj" "$k8s_flag_handoff" > "$k8s_cc_out" 2>&1 \
+    && grep -qxF k8s=runner "$k8s_cc_out" \
+    && grep -qxF "k8s_step_2=review claude opus" "$k8s_cc_out" \
+    && grep -qxF "k8s_step_2_repeat=2" "$k8s_cc_out"; then
+    ok "--k8s a legacy-shaped preset with a claude reviewer runs composed"
+else
+    no "--k8s a legacy-shaped preset with a claude reviewer runs composed" "$(cat "$k8s_cc_out")"
+fi
+if HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" \
+    FORK_SANDBOX_PRESETS_DIR="$k8s_cc_presets" "$fs_sh" --k8s --dry-run \
+    --preset pi-review --branch fs-k8s-flag-test-pi-review-preset \
+    "$k8s_flag_claude_proj" "$k8s_flag_handoff" > "$k8s_cc_out" 2>&1 \
+    && ! grep -qxF k8s=runner "$k8s_cc_out" \
+    && grep -A1 'name: REVIEW_MODEL' "$k8s_cc_out" | grep -q 'value: "moonshotai/kimi-k3"'; then
+    ok "--k8s a legacy-shaped preset with a pi reviewer keeps the single-leg path"
+else
+    no "--k8s a legacy-shaped preset with a pi reviewer keeps the single-leg path" "$(cat "$k8s_cc_out")"
+fi
 
 claude_review_out="$(newdir)/claude-review.yaml"; tmpdirs+=("$(dirname "$claude_review_out")")
 if HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
@@ -14001,6 +14158,12 @@ if grep -q 'name: REVIEW_MODEL' "$claude_review_out" \
 else
     no "--k8s --harness claude forwards --review-model through to the rendered Job env" \
         "not found in $claude_review_out"
+fi
+if ! grep -qxF k8s=runner "$claude_review_out" && grep -q 'kind: Job' "$claude_review_out"; then
+    ok "--k8s --harness claude with a pi review loop keeps the single-leg path"
+else
+    no "--k8s --harness claude with a pi review loop keeps the single-leg path" \
+        "$(head -20 "$claude_review_out")"
 fi
 rm -f "$k8s_test_tmp"/fs-k8s-flag-test-claude-review.err
 

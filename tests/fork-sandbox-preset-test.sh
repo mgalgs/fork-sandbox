@@ -562,15 +562,18 @@ EOF
 refuses "a preset's compiled values meet the --k8s refusals like flags do" \
     "--claude-args is not supported with --k8s" \
     --preset cargs-legacy --k8s
+# A pi reviewer: a legacy-shaped preset whose reviewer sits any other
+# harness runs composed on --k8s (see "rargs-claude" below), where a seat's
+# own arguments have a route.
 cat > "$presets_dir/rargs-legacy.yaml" <<'EOF'
 agents:
   coder:
     harness: claude
     model: haiku
   elder:
-    harness: claude
-    model: opus
-    claude-args: --effort high
+    harness: pi
+    model: moonshotai/kimi-k3
+    pi-args: --thinking low
 pipeline:
   - action: code
     agent: coder
@@ -686,6 +689,27 @@ k8s_composed_dryrun() {
 
 k8s_composed_dryrun "a composed pipeline preset dispatches through --k8s" \
     --preset composed --k8s
+# A legacy-shaped preset with a claude reviewer goes composed on --k8s (the
+# single-leg pod review loop runs pi only), so the reviewer's own
+# claude-args ride its seat instead of being refused.
+cat > "$presets_dir/rargs-claude.yaml" <<'EOF'
+agents:
+  coder:
+    harness: claude
+    model: haiku
+  elder:
+    harness: claude
+    model: opus
+    claude-args: --effort high
+pipeline:
+  - action: code
+    agent: coder
+  - action: review
+    repeat: 1
+    agent: elder
+EOF
+k8s_composed_dryrun "a legacy-shaped preset with a claude reviewer runs composed on --k8s" \
+    --preset rargs-claude --k8s
 for codex_spec in csol csol-rsonnet1 csol-rsonnet1-mastra1; do
     k8s_composed_dryrun "Codex pipeline $codex_spec uses the composed cluster runner" \
         --pipeline "$codex_spec" --k8s

@@ -159,8 +159,11 @@
 #                        to that harness's model provider -- a tradeoff left
 #                        to the caller's judgement. The reverse -- a
 #                        sealed review leg reviewing a networked
-#                        implement harness -- is fine and silent. Refused
-#                        with --k8s.
+#                        implement harness -- is fine and silent. On
+#                        --k8s, refused with --harness pi; with --harness
+#                        claude, any review harness but pi turns the run
+#                        into a composed pipeline (see "--k8s --harness
+#                        claude" under --k8s).
 # --maintainer-loop <N>:
 #                        after the review loop -- or after the session,
 #                        when there is no --review-loop -- an OUTER pass:
@@ -197,8 +200,11 @@
 #                        conflicts, same as --harness/--model. A sealed
 #                        implement leg with a networked --maintainer-harness
 #                        warns and proceeds, the same tradeoff as
-#                        --review-harness. Refused with --k8s and
-#                        --review-only.
+#                        --review-harness. Refused with --review-only,
+#                        and on --k8s with --harness pi; with --k8s
+#                        --harness claude, --maintainer-loop turns the
+#                        run into a composed pipeline (see "--k8s
+#                        --harness claude" under --k8s).
 # --preset <name>:       load agents and a pipeline from
 #                        ~/.config/fork-sandbox/presets/<name>.yaml and apply
 #                        them as this run's launch configuration: which agent
@@ -225,9 +231,11 @@
 #                        walker in one pod). On --k8s a legacy-shaped
 #                        pipeline (one code step, then at most one review
 #                        step, then at most one maintain step, in that
-#                        order) with no maintain step, no codex seat and no
+#                        order) with no maintain step, no codex seat, no
+#                        review step on a harness other than pi, and no
 #                        --review-brief, --wake-reply or --finalize-script
-#                        still takes the single-leg cluster path. Needs PyYAML.
+#                        still takes the single-leg cluster path, whose pod
+#                        review loop runs pi only. Needs PyYAML.
 #                        See docs/presets.md for the file format.
 # --pipeline <spec>:     a preset written inline, in the composition-name
 #                        grammar: -joined <stage><model>[<harness>][<N>]
@@ -569,9 +577,10 @@
 #                        Default FS_TIDY_TIMEOUT_SECS (30 minutes). A run
 #                        with no maintain step, or whose maintain step
 #                        never becomes eligible for a tidy leg, ignores
-#                        this harmlessly -- which is also what --k8s does
-#                        with it, since the cluster path has no maintainer
-#                        tier (and so no tidy leg) to attach to at all.
+#                        this harmlessly -- which is also what a
+#                        single-leg --k8s run does with it, since that path
+#                        has no maintainer tier (and so no tidy leg) to
+#                        attach to at all. A composed --k8s run carries it.
 # --review-brief <file>: the caller's own instructions for every leg after
 #                        the code leg, appended to every review, maintain
 #                        and fix leg's prompt under "Caller's instructions
@@ -663,7 +672,20 @@
 #                        token. Composed codex seats use their own per-run
 #                        proxy, and --harness codex [--model M] runs as a
 #                        one-step composed run (one codex code step), the
-#                        same run --pipeline would build. Most other
+#                        same run --pipeline would build. --harness claude
+#                        with a --review-loop on any review harness but pi,
+#                        or with --maintainer-loop, runs as a composed run
+#                        too (preset k8s-harness-claude): a claude code
+#                        step, then a review step on --review-harness
+#                        (default the implement harness) and
+#                        --review-model (default --model when no
+#                        --review-harness is named), then a maintain step
+#                        on --maintainer-harness/--maintainer-model, each
+#                        loop's fix legs on the code seat, --effort on the
+#                        code seat. There --pi-args, --refresh-at and
+#                        --refresh-max are refused by name. A --harness
+#                        claude run with a pi review loop and no maintainer
+#                        loop keeps the single-leg path. Most other
 #                        flags describe LOCAL sandbox machinery this run
 #                        never touches and are refused by name rather than
 #                        silently dropped -- see
@@ -900,9 +922,11 @@
 # silently ran the implement model would judge the work as its author does,
 # which is the point the tier exists to avoid. The loop records itself in
 # <run-dir>/maintainer-loop.json the way review-loop.json does, and its
-# cost folds into total_cost_usd the same way. Refused with --k8s (the
-# cluster path has no maintainer tier yet) and with --review-only (there is
-# no coding leg whose branch a maintainer would review).
+# cost folds into total_cost_usd the same way. Refused with --review-only
+# (there is no coding leg whose branch a maintainer would review) and with
+# --k8s --harness pi (the single-leg cluster path has no maintainer tier).
+# With --k8s --harness claude the run is translated into a composed
+# pipeline, whose shared runner seats the maintain step in the pod.
 #
 # The tidy leg. Coding and fix legs commit at natural points and never
 # curate their own history (see history_owner and fs_emit_headless_turn_para
@@ -1214,19 +1238,21 @@
 # the outside -- no error, no missing output, just a run that looks like it
 # honored a flag it never saw.
 #
-# --review-loop is the one capability in that list that IS carried: --k8s
-# passes it through to fork-sandbox-k8s.sh run, which runs the loop POD-SIDE
-# after the coding leg, always as pi against the model proxy -- see
-# fork-sandbox-k8s-review-loop.sh and docs/kubernetes-runs.md. --review-model
-# is carried too, on both harnesses: models.json lists every distinct id
-# among --model and --review-model, so the review leg can run a different
-# pi model than the coding leg used. --review-harness stays refused outright
-# for --harness pi (there is nothing to switch: the review loop already is
-# pi) but is required, and must be 'pi', for --harness claude with
-# --review-loop -- claude never reviews itself in the pod, so a mixed run
-# needs pi's review leg named explicitly, and named as an OpenRouter id via
-# --review-model, since a habit-typed --model-shaped value like "opus" would
-# otherwise only fail after a paid coding leg instead of at validation.
+# --review-loop is the one capability in that list that IS carried: on the
+# single-leg path --k8s passes it through to fork-sandbox-k8s.sh run, which
+# runs the loop POD-SIDE after the coding leg, as pi against the model
+# proxy -- see fork-sandbox-k8s-review-loop.sh and docs/kubernetes-runs.md.
+# --review-model is carried too, on both harnesses: models.json lists every
+# distinct id among --model and --review-model, so the review leg can run a
+# different pi model than the coding leg used. --review-harness stays
+# refused outright for --harness pi (there is nothing to switch: that review
+# loop already is pi). For --harness claude, --review-harness pi with an
+# OpenRouter --review-model keeps that single-leg pi review loop; any other
+# review harness (including the default, the implement harness itself), or
+# a --maintainer-loop, is translated into a composed pipeline instead,
+# whose shared runner seats claude review, maintain and fix legs in the
+# pod on the run's own per-run claude proxy -- see "--k8s --harness
+# claude" near the preset handling.
 #
 # --context-secret is k8s-only and rides the same dispatch: forwarded raw
 # into k8s_argv below, refused on the local path (a local sandbox has no
@@ -2639,6 +2665,177 @@ if [[ "$k8s_mode" == true && "$harness_given" == true && -z "$preset_name" \
     model_given=false
     unset k8s_codex_model k8s_codex_refused
 fi
+# --k8s --harness claude[/<model>] with no preset, and either a review loop
+# on a harness other than pi or a maintainer loop: the single-leg cluster
+# path's pod review loop runs pi only and has no maintainer tier, but a
+# composed run seats claude (and pi and codex) review, maintain and fix
+# legs in the pod through the shared runner. So, like --k8s --harness
+# codex above, this is translated into the composed pipeline the local
+# path would run from the same flags: a claude code step on --model; a
+# review step (--review-loop N) on --review-harness, defaulting to the
+# implement harness, with --review-model, defaulting to --model when no
+# --review-harness was given (the local review seat's own fallback); a
+# maintain step (--maintainer-loop K) on --maintainer-harness, defaulting
+# to the implement harness, with the required --maintainer-model. No
+# fix_agent: each loop's fix legs default to the code step's agent, the
+# seat the local path's fix legs run on. --effort lands on the code
+# agent's claude-args, which is where the local path puts it (the code and
+# fix legs, never a review or maintainer leg). --session-state and friends
+# pass through untouched: a composed run wires them into its step-1
+# claude code seat. A claude run with a pi reviewer and no maintainer loop
+# is not translated: it keeps the single-leg path.
+#
+# Left untranslated, so the refusal that names the flag's real problem
+# fires further down: --claude-args (no route on any --k8s run),
+# --review-only (no review loop to run beside it), and an agy seat (no
+# agy on the cluster).
+k8s_claude_rh="claude"
+[[ "$review_harness_given" == true ]] && k8s_claude_rh="${review_harness_spec%%/*}"
+k8s_claude_mh="claude"
+[[ "$maintainer_harness_given" == true ]] && k8s_claude_mh="${maintainer_harness_spec%%/*}"
+if [[ "$k8s_mode" == true && "$harness_given" == true && -z "$preset_name" \
+    && -z "$pipeline_spec" && -z "$claude_extra_args" && "$review_only" != true \
+    && ( "$harness_spec" == claude || "$harness_spec" == claude/* ) \
+    && "$k8s_claude_rh" != agy && "$k8s_claude_mh" != agy ]] \
+    && { [[ -n "$review_loop_arg" && "$k8s_claude_rh" != pi && "$k8s_claude_rh" != pi-local ]] \
+        || [[ -n "$maintainer_loop_arg" ]]; }; then
+    k8s_claude_refused=""
+    if [[ -n "$pi_extra_args" ]]; then k8s_claude_refused="--pi-args"
+    elif [[ "$refresh_at_given" == true ]]; then k8s_claude_refused="--refresh-at"
+    elif [[ -n "$refresh_max_arg" ]]; then k8s_claude_refused="--refresh-max"
+    fi
+    if [[ -n "$k8s_claude_refused" ]]; then
+        echo "Error: $k8s_claude_refused cannot be combined with --k8s --harness claude" >&2
+        echo "and a non-pi --review-harness or a --maintainer-loop. That run is a" >&2
+        echo "composed pipeline (a claude code step, then its review and maintain" >&2
+        echo "steps), and a composed --k8s run has no seat for that flag." >&2
+        exit 1
+    fi
+    # The code seat's model: the combined form or --model, given once.
+    k8s_claude_model=""
+    [[ "$harness_spec" == claude/* ]] && k8s_claude_model="${harness_spec#claude/}"
+    if [[ "$model_given" == true ]]; then
+        if [[ -n "$k8s_claude_model" ]]; then
+            echo "Error: combined harness model '$k8s_claude_model' conflicts with" >&2
+            echo "--model '$model_option'. Drop one of the two model values." >&2
+            exit 1
+        fi
+        k8s_claude_model="$model_option"
+    fi
+    if [[ -z "$k8s_claude_model" ]]; then
+        echo "Error: --k8s --harness claude needs --model. A local claude run" >&2
+        echo "can fall back to the claude CLI's own default, but the pod's" >&2
+        echo "entrypoint has no such fallback -- pass a Claude Code model" >&2
+        echo "name, such as opus or sonnet." >&2
+        exit 1
+    fi
+    # The same coherence and shape rules the local path applies to these
+    # flags (further down, past the point this translation clears them).
+    k8s_claude_review_model=""
+    if [[ -n "$review_loop_arg" ]]; then
+        if [[ ! "$review_loop_arg" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Error: --review-loop takes a positive integer — the maximum" >&2
+            echo "number of review-then-fix iterations — not '$review_loop_arg'." >&2
+            exit 1
+        fi
+        if [[ "$review_harness_given" == true ]]; then
+            if [[ "$review_harness_spec" == */* ]]; then
+                if [[ -n "$review_model" ]]; then
+                    echo "Error: combined review-harness model '${review_harness_spec#*/}'" >&2
+                    echo "conflicts with --review-model '$review_model'. Drop one of the two" >&2
+                    echo "model values." >&2
+                    exit 1
+                fi
+                k8s_claude_review_model="${review_harness_spec#*/}"
+            else
+                k8s_claude_review_model="$review_model"
+            fi
+            if [[ "$k8s_claude_rh" == pi && -z "$k8s_claude_review_model" ]]; then
+                echo "Error: --review-harness pi needs a model, either in the combined" >&2
+                echo "harness/model form (--review-harness pi/moonshotai/kimi-k3) or via" >&2
+                echo "--review-model. There is no default." >&2
+                exit 1
+            fi
+        else
+            k8s_claude_review_model="${review_model:-$k8s_claude_model}"
+        fi
+    elif [[ -n "$review_model" ]]; then
+        echo "Error: --review-model only applies to review legs and requires" >&2
+        echo "--review-loop." >&2
+        exit 1
+    elif [[ "$review_harness_given" == true ]]; then
+        echo "Error: --review-harness only applies to review legs and requires" >&2
+        echo "--review-loop." >&2
+        exit 1
+    fi
+    k8s_claude_mnt_model=""
+    if [[ -n "$maintainer_loop_arg" ]]; then
+        if [[ ! "$maintainer_loop_arg" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Error: --maintainer-loop takes a positive integer — the maximum" >&2
+            echo "number of maintainer-then-fix iterations — not '$maintainer_loop_arg'." >&2
+            exit 1
+        fi
+        k8s_claude_mnt_model="$maintainer_model"
+        if [[ "$maintainer_harness_given" == true && "$maintainer_harness_spec" == */* ]]; then
+            if [[ -n "$maintainer_model" ]]; then
+                echo "Error: combined maintainer-harness model '${maintainer_harness_spec#*/}'" >&2
+                echo "conflicts with --maintainer-model '$maintainer_model'. Drop one of" >&2
+                echo "the two model values." >&2
+                exit 1
+            fi
+            k8s_claude_mnt_model="${maintainer_harness_spec#*/}"
+        fi
+        if [[ -z "$k8s_claude_mnt_model" ]]; then
+            echo "Error: --maintainer-loop needs a model for its legs -- either" >&2
+            echo "--maintainer-model, or in the combined harness/model form" >&2
+            echo "(--maintainer-harness pi/moonshotai/kimi-k3). Unlike --review-model" >&2
+            echo "there is no default: the maintainer's verdict is the run's last" >&2
+            echo "word, so it must come from a model you named." >&2
+            exit 1
+        fi
+    elif [[ -n "$maintainer_model" ]]; then
+        echo "Error: --maintainer-model only applies to maintainer legs and requires" >&2
+        echo "--maintainer-loop." >&2
+        exit 1
+    elif [[ "$maintainer_harness_given" == true ]]; then
+        echo "Error: --maintainer-harness only applies to maintainer legs and requires" >&2
+        echo "--maintainer-loop." >&2
+        exit 1
+    fi
+    preset_synth_doc="$(jq -n \
+        --arg model "$k8s_claude_model" --arg effort "$effort_arg" \
+        --arg rloop "$review_loop_arg" --arg rh "$k8s_claude_rh" \
+        --arg rmodel "$k8s_claude_review_model" \
+        --arg mloop "$maintainer_loop_arg" --arg mh "$k8s_claude_mh" \
+        --arg mmodel "$k8s_claude_mnt_model" '
+        def seat($h; $m): {harness: $h} + (if $m == "" then {} else {model: $m} end);
+        {agents: ({coder: ({harness: "claude", model: $model}
+                    + (if $effort == "" then {} else {"claude-args": ("--effort " + $effort)} end))}
+                + (if $rloop == "" then {} else {reviewer: seat($rh; $rmodel)} end)
+                + (if $mloop == "" then {} else {maintainer: seat($mh; $mmodel)} end)),
+         pipeline: ([{action: "code", agent: "coder"}]
+                + (if $rloop == "" then [] else
+                    [{action: "review", agent: "reviewer", repeat: ($rloop | tonumber)}] end)
+                + (if $mloop == "" then [] else
+                    [{action: "maintain", agent: "maintainer", repeat: ($mloop | tonumber)}] end))}')"
+    preset_name="k8s-harness-claude"
+    preset_label="--k8s --harness claude"
+    harness_spec="claude"
+    harness_given=false
+    model_option=""
+    model_given=false
+    review_loop_arg=""
+    review_model=""
+    review_harness_spec=""
+    review_harness_given=false
+    maintainer_loop_arg=""
+    maintainer_model=""
+    maintainer_harness_spec=""
+    maintainer_harness_given=false
+    effort_arg=""
+    unset k8s_claude_model k8s_claude_review_model k8s_claude_mnt_model k8s_claude_refused
+fi
+unset k8s_claude_rh k8s_claude_mh
 # --pipeline is a preset written inline in the composition-name grammar: it
 # is compiled to a preset document and from there runs the --preset path
 # unchanged, named by its spec.
@@ -2893,13 +3090,16 @@ if [[ -n "$preset_name" ]]; then
     fi
 
     # The legacy --k8s path execs away to fork-sandbox-k8s.sh's own single-
-    # leg skeleton, which has no maintainer tier at all (see --k8s's own
-    # outright refusal of --maintainer-loop, below) -- so a legacy-shaped,
-    # non-read-only preset carrying a maintain step (2-step code+maintain or
-    # 3-step code+review+maintain) cannot be honoured there. On --k8s only,
-    # treat it as composed instead, exactly like any other preset the legacy
-    # path cannot run. Codex seats also need the composed proxy, including
-    # a Codex fix seat on a review step. Every check and build step keys off
+    # leg skeleton, which has no maintainer tier at all (see the --k8s
+    # block's refusal of --maintainer-loop with --harness pi, below) -- so a
+    # legacy-shaped, non-read-only preset carrying a maintain step (2-step
+    # code+maintain or 3-step code+review+maintain) cannot be honoured there.
+    # On --k8s only, treat it as composed instead, exactly like any other
+    # preset the legacy path cannot run. Its pod review loop runs pi only,
+    # so a review step seated on any other harness goes composed too, where
+    # the shared runner seats a claude (or codex) reviewer in the pod; a pi
+    # reviewer keeps the legacy path. Codex seats also need the composed
+    # proxy, including a Codex fix seat on a review step. Every check and build step keys off
     # preset_is_legacy_shaped, not a separate "on --k8s" bit, so flipping it
     # here -- before the legacy-only translation just below ever reads a
     # maintain step's agent into the scalar maintainer_loop_arg/
@@ -2925,6 +3125,10 @@ if [[ -n "$preset_name" ]]; then
             preset_k8s_agent="${preset_step_agent[$preset_k8s_shape_k]}"
             if [[ ( "${preset_step_action[$preset_k8s_shape_k]}" == maintain \
                     && "$preset_read_only" != true ) \
+                || ( "${preset_step_action[$preset_k8s_shape_k]}" == review \
+                    && "$preset_read_only" != true \
+                    && "${preset_agent_harness[$preset_k8s_agent]}" != pi \
+                    && "${preset_agent_harness[$preset_k8s_agent]}" != pi-local ) \
                 || "${preset_agent_harness[$preset_k8s_agent]}" == codex \
                 || "${preset_step_fix_harness[$preset_k8s_shape_k]:-}" == codex ]]; then
                 preset_is_legacy_shaped=false
@@ -4421,14 +4625,33 @@ if [[ "$k8s_mode" == true ]]; then
         echo "--review-loop." >&2
         exit 1
     fi
-    # The maintainer tier is local-only this round: the cluster path carries
-    # the pod review loop and nothing above it yet, so rather than accept
-    # the flags and drop them, refuse all three of them by name at once.
-    if [[ -n "$maintainer_loop_arg" || "$maintainer_harness_given" == true || -n "$maintainer_model" ]]; then
-        echo "Error: --maintainer-loop is not yet supported with --k8s, nor" >&2
-        echo "are its --maintainer-harness and --maintainer-model flags. The" >&2
-        echo "cluster path has no maintainer tier yet -- the pod's own review" >&2
-        echo "loop is the only review it carries." >&2
+    # The single-leg cluster path has no maintainer tier: its pod review
+    # loop is the only review it carries. A --harness claude run with
+    # --maintainer-loop never reaches this block -- it was translated into
+    # a composed pipeline (k8s-harness-claude, near the top), whose shared
+    # runner seats the maintain step in the pod. A --harness pi run cannot
+    # be translated the same way (a composed pi seat has no --endpoint
+    # model discovery), so its maintainer flags stay refused, all three by
+    # name at once rather than accepted and dropped.
+    if [[ "$harness" == pi ]] \
+        && [[ -n "$maintainer_loop_arg" || "$maintainer_harness_given" == true || -n "$maintainer_model" ]]; then
+        echo "Error: --maintainer-loop is not supported with --k8s --harness pi," >&2
+        echo "nor are its --maintainer-harness and --maintainer-model flags. A" >&2
+        echo "cluster pi run has no maintainer tier -- the pod's own review loop" >&2
+        echo "is the only review it carries. Use --harness claude, or a" >&2
+        echo "--pipeline/--preset whose pi seats name their models." >&2
+        exit 1
+    fi
+    # --harness claude: a maintainer flag without --maintainer-loop was not
+    # translated, and is the same coherence error it is locally.
+    if [[ -n "$maintainer_model" && -z "$maintainer_loop_arg" ]]; then
+        echo "Error: --maintainer-model only applies to maintainer legs and requires" >&2
+        echo "--maintainer-loop." >&2
+        exit 1
+    fi
+    if [[ "$maintainer_harness_given" == true && -z "$maintainer_loop_arg" ]]; then
+        echo "Error: --maintainer-harness only applies to maintainer legs and requires" >&2
+        echo "--maintainer-loop." >&2
         exit 1
     fi
     if [[ -n "$fix_harness" || -n "$mntfix_harness" || "$code_repeat" != "1" \
@@ -4449,23 +4672,18 @@ if [[ "$k8s_mode" == true ]]; then
         fi
     else
         # harness == claude here -- pi-local and codex were already refused
-        # above, before this point.
-        if [[ "$review_harness_given" == true && "$review_harness" != "pi" ]]; then
-            echo "Error: --review-harness $review_harness is not supported with" >&2
-            echo "--k8s --harness claude. The pod's review loop is pi-only;" >&2
-            echo "pass --review-harness pi." >&2
+        # above, before this point. A review loop on any harness but pi was
+        # translated into a composed pipeline (k8s-harness-claude, near the
+        # top) and never reaches this block; what does is the single-leg
+        # path's own shape, a claude code leg with a pi review loop, whose
+        # model the unconditional --review-harness pi check above already
+        # required. That leaves --review-harness without --review-loop, the
+        # same coherence error it is locally.
+        if [[ "$review_harness_given" == true && -z "$review_loop_arg" ]]; then
+            echo "Error: --review-harness only applies to review legs and requires" >&2
+            echo "--review-loop." >&2
             exit 1
         fi
-        if [[ -n "$review_loop_arg" && "$review_harness_given" != true ]]; then
-            echo "Error: --k8s --harness claude --review-loop needs" >&2
-            echo "--review-harness pi and an OpenRouter review model, e.g." >&2
-            echo "--review-harness pi --review-model moonshotai/kimi-k3." >&2
-            exit 1
-        fi
-        # review_harness_given == true && review_harness == "pi" here, the
-        # only combination left. Line ~1393, which runs unconditionally
-        # before this whole --k8s block, already refused --review-harness pi
-        # with no model, so review_model is guaranteed non-empty already.
     fi
     # Which Claude credential the pod's claude CLI authenticates as:
     # --claude-credentials, else CLAUDE_CREDENTIALS in claude.env, else a
@@ -5344,6 +5562,9 @@ if [[ "$dry_run" == true ]]; then
                     printf 'k8s_step_%s_fix=%s %s\n' "$k8s_dry_k" \
                         "${preset_step_fix_harness[$k8s_dry_k]}" \
                         "$k8s_dry_fix_model"
+                    # The loop's cap, which the seat lines above do not show.
+                    printf 'k8s_step_%s_repeat=%s\n' "$k8s_dry_k" \
+                        "${preset_step_max[$k8s_dry_k]}"
                 fi
             done
         fi

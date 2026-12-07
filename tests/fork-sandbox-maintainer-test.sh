@@ -249,9 +249,11 @@ check "--harness claude + --maintainer-harness pi-local is accepted" \
     "maintainer_harness=pi" "$out"
 [[ -s "$err" ]] && no "--harness claude + --maintainer-harness pi-local prints no error" "$(cat "$err")"
 
-# 12. --k8s refuses the maintainer tier by name, all three flags at once.
-# --k8s defaults --harness to pi, which needs its own model, so give it one
-# -- the refusal under test is the maintainer one, reached after that.
+# 12. --k8s --harness pi refuses the maintainer tier by name, all three
+# flags at once (--k8s --harness claude runs it as a composed pipeline;
+# see fork-sandbox-k8s-test.sh). --k8s defaults --harness to pi, which
+# needs its own model, so give it one -- the refusal under test is the
+# maintainer one, reached after that.
 for flags in \
     "--maintainer-loop 2 --maintainer-model x" \
     "--maintainer-harness claude --maintainer-model x" \
@@ -262,7 +264,7 @@ do
         no "--k8s $flags is refused"
     else
         contains "--k8s $flags is refused" \
-            "not yet supported with --k8s" "$(cat "$err")"
+            "not supported with --k8s --harness pi" "$(cat "$err")"
     fi
 done
 
