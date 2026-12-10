@@ -284,6 +284,17 @@ if [[ -n "${STUB_SIGNAL_PARENT:-}" ]]; then
         [[ "$_sig" != KILL ]] || exit 1
     fi
 fi
+# STUB_CONTEXT_LOG: every file under a --context-ro directory, as
+# "<path>=<content>" lines, read at launch time.
+if [[ -n "${STUB_CONTEXT_LOG:-}" ]]; then
+    _ctx_args=("$@")
+    for (( _i = 0; _i < ${#_ctx_args[@]}; _i++ )); do
+        [[ "${_ctx_args[$_i]}" == --context-ro ]] || continue
+        (cd "${_ctx_args[$(( _i + 1 ))]}" && find . -type f | LC_ALL=C sort | while IFS= read -r _f; do
+            printf '%s=%s\n' "$_f" "$(cat -- "$_f")"
+        done) >> "$STUB_CONTEXT_LOG"
+    done
+fi
 run_dir="$(mktemp -d "$STUB_RUN_PREFIX/run.XXXXXX")"
 
 # A `--k8s` invocation stands in for the whole `fork-sandbox-k8s.sh run`

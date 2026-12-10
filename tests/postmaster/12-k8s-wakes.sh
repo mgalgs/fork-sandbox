@@ -71,6 +71,81 @@ check "k8s case3b: --context-secret forwarded with the grant's Secret name" prev
 check "k8s case3b: the k8s seat also carries --k8s" 1 "$(grep -c -- '^--k8s$' "$STUB_ARGV_LOG")"
 check "k8s case3b: no --context-ro is forwarded" 0 "$(grep -c -- '^--context-ro$' "$STUB_ARGV_LOG")"
 
+# ---- case 3d: a thread's context bundle (mail context-upload) ----
+# With no grant context, a k8s seat's submit carries a copy of the bundle,
+# staged in its wake dir, as --context-ro; a grant's own --context-ro wins;
+# a thread with neither carries none; closing the thread removes it.
+
+new_scratch_root FORK_SANDBOX_MAIL_ROOT
+export FORK_SANDBOX_MAIL_ROOT
+PM_STATE_DIR="$FORK_SANDBOX_MAIL_ROOT/.postmaster"
+export STUB_CONTEXT_LOG="$work/context.log"
+cb_src="$work/cb-src"; rm -rf -- "$cb_src"; mkdir -p -- "$cb_src/wheels"
+printf 'wheel bytes' > "$cb_src/wheels/pkg.whl"
+tar cf "$work/cb.tar" -C "$cb_src" .
+
+cb_mid="$(send_msg '@carol' '@karen' 'bundle topic' 'first' 8)"
+cb_tid="$(thread_of "$cb_mid")"
+"$MAIL" context-upload "$cb_tid" --tar "$work/cb.tar" >/dev/null 2>&1
+: > "$STUB_ARGV_LOG"; : > "$STUB_CONTEXT_LOG"
+once
+check "k8s case3d: a bundle-only thread's seat gets one --context-ro" 1 \
+    "$(grep -c -- '^--context-ro$' "$STUB_ARGV_LOG")"
+cb_ctx_arg="$(argv_after --context-ro "$STUB_ARGV_LOG")"
+contains "k8s case3d: the --context-ro is a copy in the wake dir" "$cb_ctx_arg" "$K8S_WAKE_ROOT/pm-k8s-wake."
+check "k8s case3d: the copy holds the bundle at launch" "./wheels/pkg.whl=wheel bytes" "$(cat "$STUB_CONTEXT_LOG")"
+check "k8s case3d: the bundle itself stays in the store" "wheel bytes" \
+    "$(cat "$PM_STATE_DIR/context/$cb_tid/wheels/pkg.whl" 2>/dev/null)"
+
+send_msg '@carol' '@karen' 'no bundle topic' 'first' 8 >/dev/null
+: > "$STUB_ARGV_LOG"
+once
+check "k8s case3d: a thread with neither grant context nor bundle carries no --context-ro" 0 \
+    "$(grep -c -- '^--context-ro$' "$STUB_ARGV_LOG")"
+check "k8s case3d: (and its seat did spawn)" 1 "$(grep -c -- '^--k8s$' "$STUB_ARGV_LOG")"
+
+cb_grant_dir="$(mktemp -d /var/tmp/claude-scratch/forks/pm-k8s-test-ctx.XXXXXX)"
+tmpdirs+=("$cb_grant_dir")
+printf '%s\n' 'grant ctx body' > "$work/body.tmp"
+cb3_mid="$("$MAIL" send --from '@carol' --to '@karen' --subject 'grant and bundle' \
+    --body "$work/body.tmp" --hops 8 --context-ro "$cb_grant_dir" 2>/dev/null)"
+cb3_tid="$(thread_of "$cb3_mid")"
+"$MAIL" context-upload "$cb3_tid" --tar "$work/cb.tar" >/dev/null 2>&1
+: > "$STUB_ARGV_LOG"
+once
+check "k8s case3d: grant --context-ro + bundle: one --context-ro" 1 "$(grep -c -- '^--context-ro$' "$STUB_ARGV_LOG")"
+check "k8s case3d: grant --context-ro + bundle: the grant's directory wins" "$cb_grant_dir" \
+    "$(argv_after --context-ro "$STUB_ARGV_LOG")"
+
+# A hand-placed --context-secret grant beside a bundle (both refused by
+# the mail tool) forwards the Secret alone.
+mkdir -p -- "$PM_STATE_DIR/grants"
+printf 'CONTEXT_SECRET=ctx\n' > "$PM_STATE_DIR/grants/$cb_tid.env"
+: > "$STUB_ARGV_LOG"
+reply_msg '@carol' "$cb_mid" "again" --to '@karen' >/dev/null
+once
+check "k8s case3d: secret + bundle: no --context-ro" 0 "$(grep -c -- '^--context-ro$' "$STUB_ARGV_LOG")"
+check "k8s case3d: secret + bundle: the Secret is forwarded" ctx "$(argv_after --context-secret "$STUB_ARGV_LOG")"
+contains "k8s case3d: secret + bundle: the bundle is reported ignored" "$(cat "$work/once.out")" \
+    "pm context-bundle-ignored thread=${cb_tid:0:8} reason=context-secret"
+rm -f -- "$PM_STATE_DIR/grants/$cb_tid.env"
+
+reply_msg '@ci-demo' "$cb_mid" "merged" --to '@karen' --upstream-state closed >/dev/null
+once
+check "k8s case3d: closing the thread removes its bundle" 0 \
+    "$([[ -e "$PM_STATE_DIR/context/$cb_tid" ]] && echo 1 || echo 0)"
+contains "k8s case3d: the removal is logged" "$(cat "$work/once.out")" "pm context-bundle-removed thread=${cb_tid:0:8}"
+check "k8s case3d: another thread's bundle is untouched" 1 \
+    "$([[ -d "$PM_STATE_DIR/context/$cb3_tid" ]] && echo 1 || echo 0)"
+reply_msg '@ci-demo' "$cb_mid" "reopened" --to '@karen' --upstream-state open >/dev/null
+: > "$STUB_ARGV_LOG"
+once
+check "k8s case3d: a reopened thread does not get the bundle back" 0 \
+    "$([[ -e "$PM_STATE_DIR/context/$cb_tid" ]] && echo 1 || echo 0)"
+check "k8s case3d: and its seat spawns with no --context-ro" "1 0" \
+    "$(grep -c -- '^--k8s$' "$STUB_ARGV_LOG") $(grep -c -- '^--context-ro$' "$STUB_ARGV_LOG")"
+unset STUB_CONTEXT_LOG
+
 # ---- case 3c: SEAT_RESOURCES= reaches only the seat it names ----
 # The grant names two k8s seats (karen, kara). Karen's wake gets karen's
 # cpu/memory, alone, as --agent-resources; kim, a k8s seat the grant does

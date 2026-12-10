@@ -415,6 +415,8 @@
 #     whose k8s wait timed out). Its harvested mail is archived and wakes no
 #     one. Pending retries and held seats are dropped when they come due,
 #     with a refuse event, and do not keep the thread from going quiescent;
+#   - removes the thread's context bundle (`mail context-upload`), with a
+#     `context-bundle-removed` event; reopening does not bring it back;
 #   - leaves mail delivery to the archive untouched.
 # The thread reopens on a non-fleet `open`, or on any non-fleet message that
 # records an X-Upstream-Head; routing is then as before the close. Plain
@@ -1079,6 +1081,17 @@
 # arrived (default 7200, see PM_GRANT_PENDING_TIMEOUT_DEFAULT for why;
 # 0 turns the quiet hold off), when pm_held_pass flags it exactly as a hold
 # without the header is flagged. A grant releases it the ordinary way.
+#
+# A thread's context bundle (`mail context-upload`, at
+# .postmaster/context/<thread-id>/) reaches every k8s seat spawned on the
+# thread as --context-ro, unless the grant names a --context-ro of its own
+# (which wins). It is copied, under the context lock, into the wake's own
+# dir ($FORK_SANDBOX_POSTMASTER_K8S_WAKE_ROOT, which must sit under the
+# forks scratch root, as the submit requires of any --context-ro), and that
+# copy is what the submit pushes. A bundle beside a grant --context-secret
+# (both refused by the mail tool) is ignored, event context-bundle-ignored.
+# A bundle is not a grant: it neither releases nor causes a hold. Local
+# seats do not get it.
 #
 # REPLY HARVEST
 #
@@ -4678,6 +4691,44 @@ pm_seat_flag_unless_closed() {
     pm_upstream_closed "$1" || pm_seat_flag "$@"
 }
 
+# A thread's context bundle (`mail context-upload`) lives at
+# .postmaster/context/<tid>/; fork-sandbox-mail.sh replaces it by renaming
+# under an exclusive flock on .postmaster/context/.lock. Copies the bundle
+# of thread $1 to the new directory $2 under a shared lock on the same
+# file, so the copy is the old bundle or the new one, never part of
+# either, and a later replace or removal cannot touch it. The copy, not the
+# store path, goes to the k8s submit: its --context-ro must sit under the
+# forks scratch root, and the submit reads it after this pass returns.
+# Returns 2, copying nothing, when the bundle went away first.
+pm_context_bundle_stage() {
+    local tid="$1" dest="$2" ctx_dir="$MAIL_ROOT/.postmaster/context" lock_fd rc=0
+    exec {lock_fd}>"$ctx_dir/.lock" || return 1
+    flock -s "$lock_fd" || rc=1
+    if (( rc == 0 )) && [[ ! -d "$ctx_dir/$tid" ]]; then
+        rc=2
+    elif (( rc == 0 )); then
+        { mkdir -- "$dest" && cp -R --reflink=auto -- "$ctx_dir/$tid/." "$dest/"; } || rc=1
+    fi
+    exec {lock_fd}>&-
+    return "$rc"
+}
+
+# Removes thread $1's context bundle, if any, under the context lock (see
+# pm_context_bundle_stage). A closed thread is finished: reopening it does
+# not bring the bundle back.
+pm_context_bundle_remove() {
+    local tid="$1" ctx_dir="$MAIL_ROOT/.postmaster/context" lock_fd aside=""
+    [[ -d "$ctx_dir/$tid" ]] || return 0
+    exec {lock_fd}>"$ctx_dir/.lock" || return 1
+    flock "$lock_fd"
+    if [[ -d "$ctx_dir/$tid" ]]; then
+        aside="$(mktemp -d "$ctx_dir/.old.XXXXXX")" && mv -T -- "$ctx_dir/$tid" "$aside/bundle"
+    fi
+    exec {lock_fd}>&-
+    [[ -z "$aside" ]] || rm -rf -- "$aside"
+    pm_event "context-bundle-removed thread=${tid:0:8}"
+}
+
 # Moves thread <tid> to upstream state <closed|open> on message <mid>. A
 # redundant transition changes nothing and emits nothing. Closing clears the
 # thread's needs-operator flag (journaled by pm_unflag like any other clear);
@@ -4702,6 +4753,7 @@ pm_set_upstream_state() {
         pm_finalize_holds_reflag "$tid"
     else
         pm_unflag "$tid"
+        pm_context_bundle_remove "$tid" || true
     fi
     return 0
 }
@@ -6147,6 +6199,7 @@ pm_spawn_wake() {
         # -- an optional grant still shapes network/context access when
         # present.
         local grant_file="$MAIL_ROOT/.postmaster/grants/$tid.env" g_line
+        local context_ro="" context_secret=""
         if [[ -e "$grant_file" ]] && pm_thread_no_grant "$tid"; then
             # A no-grant thread's grant file is never forwarded (defence in
             # depth: `mail grant` refuses to write one).
@@ -6171,12 +6224,33 @@ pm_spawn_wake() {
                     spawn_args+=(--agent-resources "${g_line#*=}")
                 fi
             done < <(sed -n 's/^SEAT_RESOURCES=//p' "$grant_file")
-            local context_ro
             context_ro="$(fs_pm_env_get "$grant_file" CONTEXT_RO)"
             [[ -n "$context_ro" ]] && spawn_args+=(--context-ro "$context_ro")
-            local context_secret
             context_secret="$(fs_pm_env_get "$grant_file" CONTEXT_SECRET)"
             [[ -n "$context_secret" ]] && spawn_args+=(--context-secret "$context_secret")
+        fi
+        # The thread's context bundle (`mail context-upload`), when the
+        # grant names no context of its own: passed as --context-ro, a
+        # copy staged in this wake's own dir (see pm_context_bundle_stage).
+        if [[ -z "$context_ro" && -d "$MAIL_ROOT/.postmaster/context/$tid" ]]; then
+            if [[ -n "$context_secret" ]]; then
+                # Refused at upload and at grant time; a hand-placed pair
+                # would make the submit refuse both.
+                pm_event "context-bundle-ignored thread=${tid:0:8} reason=context-secret"
+            else
+                local stage_rc=0
+                pm_context_bundle_stage "$tid" "$wake_dir/context" || stage_rc=$?
+                case "$stage_rc" in
+                    0) spawn_args+=(--context-ro "$wake_dir/context") ;;
+                    2) ;;
+                    *)
+                        echo "Error: postmaster: staging thread $tid's context bundle for $agent failed" >&2
+                        pm_seat_flag "$tid" "$agent" "spawn failed for $agent: $mid"
+                        rm -rf -- "$wake_dir"
+                        return 0
+                        ;;
+                esac
+            fi
         fi
 
         # fs-argv: element 0 is the launcher itself, then its arguments,
