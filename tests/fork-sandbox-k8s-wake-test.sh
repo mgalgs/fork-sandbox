@@ -274,6 +274,41 @@ STUB
     fi
 }
 
+# ---- case: a staged context dir is there for the launch, gone after ----
+# The postmaster stages a thread's context bundle as <wake-dir>/context for
+# the launch's --context-ro; a finished wake dir must not keep that copy.
+{
+    root=""
+    setup_root root
+    mkdir -p -- "$root/wake/context/sub"
+    printf 'w\n' > "$root/wake/context/sub/a.whl"
+    cat > "$root/bin/ctx-launcher.sh" <<STUB
+#!/usr/bin/env bash
+[[ -f "$root/wake/context/sub/a.whl" ]] && echo present > "$root/ctx-seen"
+exit 0
+STUB
+    chmod +x -- "$root/bin/ctx-launcher.sh"
+    write_nul "$root/wake/fs-argv" "$root/bin/ctx-launcher.sh" --branch "test-branch-ctx"
+    : > "$root/wake/env"
+    ( "$root/bin/fork-sandbox-k8s-wake.sh" "$root/wake" )
+    check "context: the launch saw the staged context" present "$(cat -- "$root/ctx-seen" 2>/dev/null)"
+    check "context: the staged context is removed once the launch ends" 0 \
+        "$([[ -e "$root/wake/context" ]] && echo 1 || echo 0)"
+    check "context: the wake still finishes" 0 "$(cat -- "$root/wake/exit-code" 2>/dev/null || echo MISSING)"
+
+    # An adopted wake removes it too.
+    root=""
+    setup_root root
+    mkdir -p -- "$root/wake/context" "$root/k8srun"
+    printf 'w\n' > "$root/wake/context/a.whl"
+    write_nul "$root/wake/fs-argv" "$root/bin/launcher.sh" --branch "test-branch-ctx-adopt"
+    : > "$root/wake/env"
+    printf '%s' "$root/k8srun" > "$root/wake/k8s-run-dir"
+    ( "$root/bin/fork-sandbox-k8s-wake.sh" --adopt "$root/wake" ) >/dev/null 2>&1
+    check "context: an adopted wake removes the staged context" 0 \
+        "$([[ -e "$root/wake/context" ]] && echo 1 || echo 0)"
+}
+
 # ---- case: an inherited stale FORK_SANDBOX_* var is scrubbed, not leaked ----
 {
     root=""

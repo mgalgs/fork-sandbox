@@ -4706,6 +4706,7 @@ pm_seat_flag_unless_closed() {
 # either, and a later replace or removal cannot touch it. The copy, not the
 # store path, goes to the k8s submit: its --context-ro must sit under the
 # forks scratch root, and the submit reads it after this pass returns.
+# fork-sandbox-k8s-wake.sh removes the copy once its launch has ended.
 # Returns 2, copying nothing, when the bundle went away first.
 pm_context_bundle_stage() {
     local tid="$1" dest="$2" ctx_dir="$MAIL_ROOT/.postmaster/context" lock_fd rc=0

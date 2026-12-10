@@ -28,6 +28,11 @@
 #             context variables are unset first, so values left over in a
 #             long-lived tmux server's environment cannot outlive the
 #             postmaster that set them.
+#   context   optional: a directory the caller staged for the launch's
+#             --context-ro (the postmaster's copy of a thread's context
+#             bundle). The submit tars it into the pod at launch, so once
+#             the launch (or an adopted resume) has ended this script
+#             removes it -- a finished wake dir keeps no bundle copy.
 #
 # Foreground mode (no --detach) blocks until the launch finishes and
 # leaves, in <wake-dir>:
@@ -172,6 +177,10 @@ fs_k8s_wake_apply_env() {
 # attempt is never mistaken for this one's. Exits with the final rc.
 fs_k8s_wake_finish() {
     local wake_dir="$1" rc="$2" branch="$3" run_dir_hint="${4-}" log_offset="${5-0}"
+
+    # The staged context copy (see the header) has been pushed or is no
+    # longer needed; a failed removal must not cost the harvest its result.
+    rm -rf -- "$wake_dir/context" 2>/dev/null || true
 
     local k8s_run_dir="$run_dir_hint"
     if [[ -z "$k8s_run_dir" ]]; then
