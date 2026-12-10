@@ -192,6 +192,13 @@
 #                file exists for it; the file was not forwarded (no grant
 #                flag at all). `mail grant` refuses such a thread, so
 #                this only fires for a file placed by hand.
+#   context-bundle-ignored thread, reason=context-secret -- a k8s seat
+#                woke on a thread holding a context bundle (`mail
+#                context-upload`) whose grant names --context-secret; only
+#                the Secret was forwarded. The mail tool refuses that pair,
+#                so this only fires for files placed by hand.
+#   context-bundle-removed thread -- the thread was closed
+#                (X-Upstream-State: closed) and its context bundle removed.
 #   held-release thread, agent, trigger=<short-id> -- a held `backend: k8s`
 #                seat (reason=no-grant above) was released by pm_held_pass:
 #                its grant file showed up, or its seat stopped resolving

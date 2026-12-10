@@ -146,6 +146,9 @@ Under `$FORK_SANDBOX_MAIL_ROOT` (default
                                                    seats' services hook (see
                                                    "A thread's services-hook
                                                    environment" below)
+<root>/.postmaster/context/<thread-id>/          the thread's context bundle
+                                                   (see "A thread's context
+                                                   bundle" below)
 ```
 
 A thread id is the Message-ID of the message that started it, so a thread
@@ -1122,6 +1125,81 @@ refused together with `--no-grant` and with any of the six grant flags,
 and on `reply`; `grant <thread-id> <values>` works on such a thread as on
 any other, and is what ends the wait.
 
+### A thread's context bundle: `context-upload`
+
+```bash
+fork-sandbox-mail.sh context-upload <thread-id> --tar FILE
+fork-sandbox-mail.sh context-upload <thread-id> --clear
+```
+
+A thread's seats can be handed a read-only directory of files without a
+host path: the caller uploads a tar, and the store keeps it, extracted, as
+the thread's **context bundle** at
+`$MAIL_ROOT/.postmaster/context/<thread-id>/`. The usual use is a bundle of
+Python wheels the seats install offline, since seat pods have no internet.
+Over the mail API it is the only way to do this (`--context-ro` is refused
+there): `fork-sandbox mail --remote context-upload <thread-id> --tar FILE`
+streams the tar to the server's upload endpoint (see docs/mail-api.md).
+
+The bundle belongs to the thread, not to its grant, and is not a grant: it
+neither satisfies nor causes a `grant: required` hold. When the postmaster
+spawns a `backend: k8s` seat on the thread:
+
+- a grant's own `--context-ro` wins when set, and the bundle is not used;
+- otherwise the bundle, when there is one, is passed as `--context-ro`,
+  exactly as a grant's directory would be (mounted read-only at
+  `/work/context`). What is passed is a copy taken into the wake's own
+  directory under `$FORK_SANDBOX_POSTMASTER_K8S_WAKE_ROOT` (which, like any
+  `--context-ro`, must sit under `/var/tmp/claude-scratch/forks/`), so a
+  later re-upload or removal never changes a submit in flight;
+- a thread with neither gets no `--context-ro`, as before.
+
+Local seats do not get the bundle.
+
+Rules:
+
+- The thread must exist. The tar goes through
+  `fork-sandbox-k8s-context-extract.sh`, the same guard a pod runs on a
+  pushed context: an archive holding a symlink or hard link, a device,
+  FIFO or socket, an absolute path, or a `..` component is refused whole
+  (exit 1) and nothing changes on disk — the previous bundle, if any, stays
+  as it was.
+- Extraction goes into a fresh directory beside the bundle, which is then
+  renamed into place under a lock the postmaster's copy also takes, so a
+  seat spawning mid-upload gets the old bundle or the new one, never part of
+  either. A re-upload replaces the bundle wholesale.
+- `--clear` removes the bundle (exit 0 whether or not there was one). The
+  postmaster removes it too when the thread is closed
+  (`X-Upstream-State: closed`, see "Upstream closed" below), with a
+  `context-bundle-removed thread=<8>` event; reopening the thread does not
+  bring it back.
+- A bundle is a `--context-ro`, which cannot be combined with
+  `--context-secret`: `context-upload` on a thread whose grant names
+  `--context-secret` is refused (exit 2), and so is `grant --context-secret`
+  on a thread that holds a bundle (exit 2). A pair placed by hand anyway is
+  resolved at spawn in favour of the Secret, with a
+  `context-bundle-ignored thread=<8> reason=context-secret` event.
+
+Two caps, both read from the environment of whoever runs the verb (on a
+postmaster host, the postmaster's environment; over the API, the server's),
+refuse an upload before the bundle changes, with an error naming the cap and
+its key (exit 1):
+
+| key | default | what it caps |
+|---|---|---|
+| `FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES` | 268435456 (256 MiB) | one upload's tar stream |
+| `FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES` | 4294967296 (4 GiB) | every thread's bundle together, by `du -sb`; the bundle being replaced counts as freed, and `--clear` or a close frees it |
+
+The per-upload default is the cap the k8s submit applies when it pushes a
+`--context-ro` directory into a pod (`CONTEXT_MAX_BYTES`, 256 MiB), and it
+is also the maximum: a larger value is refused by name. Because an accepted
+bundle must never fail at push, the extracted bundle is also checked the
+way the submit will see it — re-tarred, it must fit the per-upload cap, in
+at most 20000 entries (the pod-side extractor's entry cap). A compressed
+tar can pass the stream cap and fail that check; it is refused all the same.
+The total cap is checked against the tar's size before anything is written,
+then against the extracted bundle's size before it is renamed into place.
+
 ### The grant file as a read contract
 
 Path: `$MAIL_ROOT/.postmaster/grants/<thread-id>.env`. Written atomically
@@ -1555,6 +1633,9 @@ From the moment the closing message is routed, the thread is **closed**:
   that never produced `summary.json`, whose run dir vanished, or whose k8s
   wait timed out. If it exits 0 and its harvest posts mail, that mail is
   archived and wakes no one.
+- **The context bundle goes.** A context bundle the thread holds (see "A
+  thread's context bundle" above) is removed, event
+  `context-bundle-removed thread=<8>`. Reopening does not bring it back.
 - **Mail still delivers.** The archive is unaffected; only wakes stop.
 
 The thread **reopens** on a non-fleet `X-Upstream-State: open`, or on any
@@ -1852,6 +1933,10 @@ in the project repo and was left out of a k8s wake; see "Prior heads in a
 seat's clone"),
 `grant-ignored` (thread — a k8s seat woke on a `--no-grant` thread that
 has a grant file; the file was not forwarded),
+`context-bundle-ignored` (thread, reason=context-secret — a k8s seat woke
+on a thread whose bundle sits beside a grant `--context-secret`; only the
+Secret was forwarded), `context-bundle-removed` (thread — the thread was
+closed and its context bundle removed; see "A thread's context bundle"),
 `previous-transcript` (thread, agent, staged=yes|no, reason=missing|oversized|copy
 when no — a follow seat's fresh session on a new review target; see "A
 new version is a fresh session"),
@@ -3201,6 +3286,8 @@ marker**, so strip leading whitespace first, then test for `> `.
 | `FORK_SANDBOX_HANDLER_TIMEOUT` | `300` (seconds) | router (`handler: exec` wake) |
 | `FORK_SANDBOX_HOOKS_DIR` | `~/.config/fork-sandbox/hooks` | router (`on-spawn`, `on-harvest`, `on-target`, `on-quiescent` hooks) |
 | `FORK_SANDBOX_HOOK_TIMEOUT` | `300` (seconds) | router (each hook; SIGTERM, then SIGKILL 10 s later) |
+| `FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES` | `268435456` (256 MiB, also the maximum) | store, mail API (`context-upload`: one tar) |
+| `FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES` | `4294967296` (4 GiB) | store (`context-upload`: every thread's bundle together) |
 
 The registry needs PyYAML, as the preset parser does. A machine without
 it gets a plain error naming the package, not a traceback.

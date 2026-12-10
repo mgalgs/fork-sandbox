@@ -122,6 +122,8 @@ rendering anything.
 
     GET  /healthz     no auth; 200, body "ok"
     POST /v1/exec      Authorization: Bearer <token>; JSON body
+    POST /v1/context-upload/<thread-id>
+                       Authorization: Bearer <token>; raw tar body
 
 Request body, capped at 24 MiB by `Content-Length` (checked before the body
 is read; missing length is 411, oversized is 413):
@@ -154,6 +156,46 @@ The server logs one line per request to stderr: time, label (or `-` when
 unauthenticated), tool, verb, HTTP status and rc, with a trailing `replay`
 when the response was a recorded one. It never logs the token, the request
 body, a file, an idempotency key, or an argv value.
+
+## Uploading a context bundle
+
+`POST /v1/context-upload/<thread-id>` stores a tar as the thread's context
+bundle: it runs `mail context-upload <thread-id> --tar <the body>` (see "A
+thread's context bundle" in [docs/agent-mail.md](agent-mail.md)) and
+answers exactly as `/v1/exec` does, `200 {"rc", "stdout_b64",
+"stderr_b64"}` whatever the verb's exit code. The body is the tar itself,
+not JSON, and is not subject to the 24 MiB request cap.
+
+Auth is the same bearer token as `/v1/exec`, and the token needs cap
+`grant` (an operator passes). Refusals are the same one-line JSON error,
+and these come before the body is read:
+
+| status | when |
+|---|---|
+| 401 | no or bad token |
+| 403 | the token lacks cap `grant` |
+| 400 | the path does not end in a thread id, or a bad `Content-Length` |
+| 404 | no such thread |
+| 411 | no `Content-Length` |
+| 413 | `Content-Length` over `FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES` (default and maximum 256 MiB), naming the cap and its key |
+
+After a refusal sent before the body was read, the server reads and
+discards whatever the client is still sending for at most 5 s, so the
+client gets the reply rather than a connection reset.
+
+An accepted body is streamed to a spool file under
+`$FORK_SANDBOX_MAIL_ROOT/.postmaster/context/`, never held in memory; a body
+shorter than its `Content-Length` is a 400. The spool is deleted when the
+call returns. The verb then applies the total cap
+(`FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES`, default 4 GiB) and the extract
+guard, and reports either as its own exit code (1) with its own message in
+`stderr_b64`. Its time limit is 600 s, not 60 s. Both caps are read from the
+server's environment. An `Idempotency-Key` is ignored here: a re-upload
+replaces the bundle, so a retry is harmless.
+
+On `/v1/exec`, `context-upload <thread-id> --clear` is in the allowlist
+(cap `grant`); `context-upload --tar` is refused there (403, pointing at
+the upload endpoint).
 
 ## Idempotency keys
 
@@ -216,6 +258,7 @@ flag and refused, since there is no way to tell it from one.
 | export | 1 | `--json` | `read` |
 | seen | 1+ | | the first positional in the token's identities, and cap `seen` |
 | grant | 1 | `--allow-namespace* --reach-probe* --host-alias* --seat-resources* --context-secret --clear --show --json` | `--show` alone needs `read`; anything else needs `grant` |
+| context-upload | 1 | `--clear` | `grant`; the tar itself goes to `POST /v1/context-upload/<thread-id>` |
 
 (`*` marks a repeatable flag.)
 
@@ -329,6 +372,15 @@ invocation (see "Idempotency keys"), so a retry after a lost reply returns
 the first result, with the same message id, instead of delivering a second
 message. Read-only verbs send no key. Against a server that predates the
 key, retries are at-least-once.
+
+`mail --remote context-upload <thread-id> --tar FILE` streams FILE as the
+body of `POST /v1/context-upload/<thread-id>` (see "Uploading a context
+bundle"), reading it in chunks rather than into memory; a retry sends it
+again from the start. A missing FILE is refused locally with the local
+verb's message and exit 1. When the server answers before the whole file is
+sent (a refusal, say an over-cap `413`), the client stops sending and that
+answer is the result. `context-upload --clear` goes through `/v1/exec` like
+any other verb.
 
 ## Team access
 
