@@ -35,6 +35,8 @@
 #                              [--context-ro DIR] [--context-secret NAME]
 #        fork-sandbox-mail.sh grant <thread-id> --clear
 #        fork-sandbox-mail.sh grant <thread-id> --show [--json]
+#        fork-sandbox-mail.sh context-upload <thread-id> --tar FILE
+#        fork-sandbox-mail.sh context-upload <thread-id> --clear
 #        fork-sandbox-mail.sh --remote <verb> ...
 #
 # `--remote` as the first argument runs the verb against the mail API server
@@ -97,6 +99,35 @@
 # fork-sandbox-mail-render.py --json, run against this store; nothing is
 # written.
 #
+# `context-upload <thread-id> --tar FILE` stores a tar of files as the
+# thread's context bundle, under <root>/.postmaster/context/<thread-id>/:
+# from then on every k8s seat the postmaster spawns on the thread gets the
+# bundle exactly as it would get a grant's --context-ro directory (a
+# grant's own --context-ro wins when set). The tar is extracted by
+# fork-sandbox-k8s-context-extract.sh, the same guard a pod runs on a
+# pushed context: a tar holding a link, a device, an absolute path or a
+# `..` component is refused whole and nothing changes. Extraction goes to
+# a fresh directory beside the bundle, which is renamed into place under
+# the store's context lock, so a seat spawning mid-upload copies the old
+# bundle or the new one, never part of either. A re-upload replaces the
+# bundle; `--clear` removes it (exit 0 when there was none), and so does
+# the postmaster when the thread is closed (X-Upstream-State: closed).
+# Two caps, read from the environment, refuse an upload (exit 1, naming
+# the cap and its key) before the bundle changes:
+#   FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES  the tar, default and maximum
+#       268435456 (256 MiB, the cap fork-sandbox-k8s.sh's submit applies
+#       when it pushes a --context-ro directory into a pod); the extracted
+#       bundle must also re-tar under that cap, in at most 20000 entries,
+#       so an accepted bundle never fails at push
+#   FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES   every thread's bundle together
+#       (du -sb), default 4294967296 (4 GiB); the bundle being replaced
+#       counts as freed
+# The thread must exist. A thread whose grant names --context-secret is
+# refused (exit 2): a bundle is a --context-ro, and the two cannot be
+# combined -- `grant --context-secret` likewise refuses a thread holding a
+# bundle. Over the mail API, `--remote context-upload` streams the tar to
+# the server's upload endpoint (docs/mail-api.md).
+#
 # `list` prints one TSV line per thread: thread id, message count, root
 # Subject, last message's Date. With --json it prints one JSON array, one
 # object per thread; each --header 'Name: value' (split on the first colon)
@@ -138,6 +169,9 @@
 #   <root>/agents/<name>/seen                     # append-only message-id list
 #   <root>/.postmaster/grants/<thread-id>.env     # per-thread k8s egress grant,
 #                                                  # see the `grant` verb below
+#   <root>/.postmaster/context/<thread-id>/       # the thread's context
+#                                                  # bundle, see the
+#                                                  # `context-upload` verb
 #   <root>/.postmaster/review-target/<thread-id>.env  # a review thread's
 #                                                  # shared review target
 #                                                  # (BRANCH/SHA/VERSION/
@@ -358,6 +392,14 @@ MAIL_BUNDLE_MAX_BYTES=$(( MAIL_INGEST_MAX_BYTES + MAIL_ATTACH_MAX_COUNT * MAIL_A
 # could have created.
 MAIL_ID_RE='^[0-9a-f][0-9a-f-]{7,63}$'
 MAIL_SEQ_MAX_TRIES=10000
+# context-upload's caps (see the header). The upload cap may not exceed
+# MAIL_CONTEXT_PUSH_MAX_BYTES, fork-sandbox-k8s.sh's CONTEXT_MAX_BYTES: the
+# cap its submit applies to a --context-ro directory's tar, and the
+# context caller's literal in fork-sandbox-k8s-context-extract.sh.
+# MAIL_CONTEXT_PUSH_MAX_ENTRIES is that extractor's default entry cap.
+MAIL_CONTEXT_PUSH_MAX_BYTES=$(( 256 * 1024 * 1024 ))
+MAIL_CONTEXT_PUSH_MAX_ENTRIES=20000
+MAIL_CONTEXT_TOTAL_DEFAULT_BYTES=$(( 4 * 1024 * 1024 * 1024 ))
 
 # Scripts are symlinked into ~/.claude/scripts, so a plain "dirname $0" is
 # wrong; this matches how fork-sandbox.sh and fork-sandbox-fleet.sh locate
@@ -2358,7 +2400,171 @@ cmd_grant() {
     [[ -n "$context_ro" ]] && args+=(--context-ro "$context_ro")
     [[ -n "$context_secret" ]] && args+=(--context-secret "$context_secret")
 
+    # A context bundle (context-upload) is a --context-ro, which a
+    # --context-secret cannot be combined with.
+    if [[ -n "$context_secret" && -d "$MAIL_ROOT/.postmaster/context/$tid" ]]; then
+        echo "Error: grant: thread $tid holds a context bundle (context-upload), which is" >&2
+        echo "a --context-ro; --context-secret cannot be combined with it." >&2
+        return 2
+    fi
+
     mail_write_grant "$tid" "${args[@]}"
+}
+
+# Reads one context-upload cap from the environment key $1 (default $2,
+# maximum $3, none when empty) and prints it. Refuses (exit 1) a value
+# that is not a positive integer or is over the maximum, naming the key.
+mail_context_cap() {
+    local key="$1" default="$2" max="$3"
+    local raw="${!key:-}"
+    if [[ -z "$raw" ]]; then
+        printf '%s' "$default"
+        return 0
+    fi
+    if [[ ! "$raw" =~ ^[1-9][0-9]{0,18}$ ]]; then
+        echo "Error: context-upload: $key must be a positive whole number of bytes." >&2
+        return 1
+    fi
+    if [[ -n "$max" ]] && (( raw > max )); then
+        echo "Error: context-upload: $key is $raw, over $max bytes, the cap the" >&2
+        echo "k8s submit path applies when it pushes a context directory." >&2
+        return 1
+    fi
+    printf '%s' "$raw"
+}
+
+# Prints the bytes (du -sb) of every thread's context bundle except
+# thread $1's. Temp and set-aside directories start with '.' and are not
+# counted. Runs under the context lock.
+mail_context_others_bytes() {
+    local skip="$1" d total=0 n
+    for d in "$MAIL_ROOT/.postmaster/context"/*/; do
+        [[ -d "$d" ]] || continue
+        d="${d%/}"
+        [[ "${d##*/}" == "$skip" ]] && continue
+        n="$(du -sb -- "$d" | cut -f1)"
+        total=$(( total + n ))
+    done
+    printf '%s' "$total"
+}
+
+# context-upload <thread-id> --tar FILE | --clear (see the header).
+cmd_context_upload() {
+    local tid="${1:?Usage: fork-sandbox-mail.sh context-upload <thread-id> --tar FILE|--clear}"
+    shift
+    local tar_file="" saw_tar=0 clear=0
+    while (( $# )); do
+        case "$1" in
+            --tar) tar_file="${2:?--tar requires a file}"; saw_tar=1; shift 2 ;;
+            --clear) clear=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "Error: context-upload: unknown option '$1'." >&2; return 1 ;;
+        esac
+    done
+    if (( saw_tar == clear )); then
+        echo "Error: context-upload: give exactly one of --tar FILE or --clear." >&2
+        return 1
+    fi
+    mail_validate_thread_id "$tid" context-upload || return 1
+    mail_thread_root_exists "$tid" \
+        || { echo "Error: context-upload: no such thread '$tid'." >&2; return 1; }
+
+    local ctx_dir="$MAIL_ROOT/.postmaster/context"
+    local target="$ctx_dir/$tid" lock_fd aside=""
+    mkdir -p -- "$ctx_dir" || return 1
+
+    if (( clear )); then
+        exec {lock_fd}>"$ctx_dir/.lock"
+        flock "$lock_fd"
+        if [[ -d "$target" ]]; then
+            aside="$(mktemp -d "$ctx_dir/.old.XXXXXX")"
+            mv -T -- "$target" "$aside/bundle"
+        fi
+        exec {lock_fd}>&-
+        [[ -z "$aside" ]] || rm -rf -- "$aside"
+        return 0
+    fi
+
+    local grant_file="$MAIL_ROOT/.postmaster/grants/$tid.env"
+    if [[ -f "$grant_file" ]] && grep -q '^CONTEXT_SECRET=' "$grant_file"; then
+        echo "Error: context-upload: thread $tid's grant names --context-secret, and a" >&2
+        echo "context bundle is a --context-ro; the two cannot be combined." >&2
+        return 2
+    fi
+
+    local upload_cap total_cap
+    upload_cap="$(mail_context_cap FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES \
+        "$MAIL_CONTEXT_PUSH_MAX_BYTES" "$MAIL_CONTEXT_PUSH_MAX_BYTES")" || return 1
+    total_cap="$(mail_context_cap FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES \
+        "$MAIL_CONTEXT_TOTAL_DEFAULT_BYTES" "")" || return 1
+
+    [[ -f "$tar_file" ]] || { echo "Error: context-upload: --tar file '$tar_file' not found." >&2; return 1; }
+    local tar_size
+    tar_size="$(stat -c '%s' -- "$tar_file")" || return 1
+    if (( tar_size > upload_cap )); then
+        echo "Error: context-upload: the tar is $tar_size bytes," >&2
+        echo "over the per-upload cap of $upload_cap bytes (FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES)." >&2
+        return 1
+    fi
+    # The total cap, first against the tar's own size (before anything is
+    # written), then against the extracted bundle under the lock below.
+    local others
+    others="$(mail_context_others_bytes "$tid")"
+    if (( others + tar_size > total_cap )); then
+        echo "Error: context-upload: the tar is $tar_size bytes and the other threads'" >&2
+        echo "bundles hold $others, over the total cap of $total_cap bytes" >&2
+        echo "(FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES)." >&2
+        return 1
+    fi
+
+    local tmp
+    tmp="$(mktemp -d "$ctx_dir/.new.XXXXXX")" || return 1
+    if ! FS_EXTRACT_INPUT_FILE="$tar_file" FS_EXTRACT_LABEL=context-upload \
+            sh "$script_dir/fork-sandbox-k8s-context-extract.sh" "$tmp" "$upload_cap" context; then
+        rm -rf -- "$tmp"
+        return 1
+    fi
+    # What the k8s submit will push: `tar cf - -C DIR .`, under its byte
+    # cap, and the pod-side extractor's entry cap. A compressed upload, or
+    # one without directory entries, can pass the checks above and still
+    # re-tar over either.
+    local entries packed
+    entries="$(find "$tmp" | wc -l)"
+    if (( entries > MAIL_CONTEXT_PUSH_MAX_ENTRIES )); then
+        rm -rf -- "$tmp"
+        echo "Error: context-upload: the bundle holds $entries entries, over the" >&2
+        echo "$MAIL_CONTEXT_PUSH_MAX_ENTRIES the pod-side extractor accepts." >&2
+        return 1
+    fi
+    packed="$(tar cf - -C "$tmp" . | wc -c)"
+    if (( packed > upload_cap )); then
+        rm -rf -- "$tmp"
+        echo "Error: context-upload: the bundle re-tars to $packed bytes, over the" >&2
+        echo "per-upload cap of $upload_cap bytes (FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES)." >&2
+        return 1
+    fi
+
+    local bundle_bytes
+    bundle_bytes="$(du -sb -- "$tmp" | cut -f1)"
+    exec {lock_fd}>"$ctx_dir/.lock"
+    flock "$lock_fd"
+    others="$(mail_context_others_bytes "$tid")"
+    if (( others + bundle_bytes > total_cap )); then
+        exec {lock_fd}>&-
+        rm -rf -- "$tmp"
+        echo "Error: context-upload: the bundle is $bundle_bytes bytes and the other" >&2
+        echo "threads' bundles hold $others, over the total cap of $total_cap bytes" >&2
+        echo "(FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES)." >&2
+        return 1
+    fi
+    if [[ -d "$target" ]]; then
+        aside="$(mktemp -d "$ctx_dir/.old.XXXXXX")"
+        mv -T -- "$target" "$aside/bundle"
+    fi
+    mv -T -- "$tmp" "$target"
+    exec {lock_fd}>&-
+    [[ -z "$aside" ]] || rm -rf -- "$aside"
+    return 0
 }
 
 cmd_seen() {
@@ -2412,6 +2618,7 @@ case "${1-}" in
     inbox) shift; cmd_inbox "$@" ;;
     seen) shift; cmd_seen "$@" ;;
     grant) shift; cmd_grant "$@" ;;
+    context-upload) shift; cmd_context_upload "$@" ;;
     "")
         usage >&2
         exit 1

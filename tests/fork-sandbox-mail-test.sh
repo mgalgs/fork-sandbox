@@ -1965,5 +1965,117 @@ check "ingest refuses a symlinked attachments directory" "1 $before_m" "$rc $(fi
 check "the symlinked attachments directory is left exactly as it was" "1" \
     "$([[ -L "$hx_root_b/threads/$bx_symdir_id/attachments" ]] && echo 1 || echo 0)"
 
+printf '\n== context-upload ==\n'
+
+new_root FORK_SANDBOX_MAIL_ROOT; export FORK_SANDBOX_MAIL_ROOT
+cu_ctx="$FORK_SANDBOX_MAIL_ROOT/.postmaster/context"
+cu_a="$("$mail" send --from @alice --to @bob --subject "bundle a" --body - <<< "a" 2>/dev/null)"
+cu_b="$("$mail" send --from @alice --to @bob --subject "bundle b" --body - <<< "b" 2>/dev/null)"
+mkdir -p "$work/cu-src/wheels"
+printf 'wheel one\n' > "$work/cu-src/wheels/one.whl"
+printf 'notes\n' > "$work/cu-src/README"
+tar cf "$work/cu-1.tar" -C "$work/cu-src" .
+"$mail" context-upload "$cu_a" --tar "$work/cu-1.tar" 2>diag.txt
+check "context-upload --tar exits 0" "0" "$?"
+check "the bundle is extracted under .postmaster/context/<tid>" "wheel one" \
+    "$(cat "$cu_ctx/$cu_a/wheels/one.whl" 2>/dev/null)"
+
+rm -rf "$work/cu-src"; mkdir -p "$work/cu-src"
+printf 'second\n' > "$work/cu-src/two.whl"
+tar cf "$work/cu-2.tar" -C "$work/cu-src" .
+"$mail" context-upload "$cu_a" --tar "$work/cu-2.tar" 2>diag.txt
+check "a re-upload exits 0" "0" "$?"
+check "a re-upload replaces the bundle (new file)" "second" "$(cat "$cu_ctx/$cu_a/two.whl" 2>/dev/null)"
+check "a re-upload replaces the bundle (old file gone)" "0" \
+    "$([[ -e "$cu_ctx/$cu_a/README" ]] && echo 1 || echo 0)"
+
+cu_snapshot() { (cd "$cu_ctx" && find . | LC_ALL=C sort && cat "$cu_a"/* 2>/dev/null); }
+cu_before="$(cu_snapshot)"
+mkdir -p "$work/cu-bad"; printf 'x\n' > "$work/cu-bad/f"; ln -sf /etc/passwd "$work/cu-bad/link"
+tar cf "$work/cu-link.tar" -C "$work/cu-bad" .
+python3 - "$work" <<'PY'
+import io, sys, tarfile
+w = sys.argv[1]
+for name, member in (("abs", "/tmp/cu-abs"), ("dotdot", "./sub/../../cu-up")):
+    with tarfile.open("%s/cu-%s.tar" % (w, name), "w", format=tarfile.GNU_FORMAT) as t:
+        ti = tarfile.TarInfo(member); data = b"x\n"; ti.size = len(data)
+        t.addfile(ti, io.BytesIO(data))
+PY
+for cu_bad in link abs dotdot; do
+    out="$("$mail" context-upload "$cu_a" --tar "$work/cu-$cu_bad.tar" 2>&1)"
+    check "context-upload refuses a tar with a $cu_bad entry" "1" "$?"
+    check "a refused $cu_bad tar leaves the bundle and store as they were" "$cu_before" "$(cu_snapshot)"
+done
+contains "the link refusal comes from the extract guard" \
+    "$("$mail" context-upload "$cu_a" --tar "$work/cu-link.tar" 2>&1)" "context-upload: contains a link entry"
+
+head -c 3000 /dev/zero > "$work/cu-src/pad"
+tar cf "$work/cu-3.tar" -C "$work/cu-src" .
+out="$(FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES=2048 "$mail" context-upload "$cu_a" --tar "$work/cu-3.tar" 2>&1)"
+check "an upload over the per-upload cap exits 1" "1" "$?"
+contains "the per-upload refusal names the key" "$out" "FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES"
+contains "the per-upload refusal names the cap" "$out" "cap of 2048 bytes"
+check "an over-cap upload changes nothing" "$cu_before" "$(cu_snapshot)"
+out="$(FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES=268435457 "$mail" context-upload "$cu_a" --tar "$work/cu-3.tar" 2>&1)"
+check "a per-upload cap above the push cap is refused" "1" "$?"
+contains "that refusal names the key" "$out" "FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES is 268435457"
+out="$(FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES=lots "$mail" context-upload "$cu_a" --tar "$work/cu-3.tar" 2>&1)"
+check "a malformed total cap is refused" "1" "$?"
+contains "that refusal names the key" "$out" "FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES"
+
+# A gzip of a 3 MB zero file is tiny, under the per-upload cap, but the
+# bundle re-tars over it: refused, since the push would be.
+rm -rf "$work/cu-gz"; mkdir -p "$work/cu-gz"; head -c 3000000 /dev/zero > "$work/cu-gz/big"
+tar czf "$work/cu-gz.tar" -C "$work/cu-gz" .
+out="$(FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES=3000000 "$mail" context-upload "$cu_a" --tar "$work/cu-gz.tar" 2>&1)"
+check "a compressed tar whose bundle re-tars over the cap is refused" "1" "$?"
+contains "that refusal says it re-tars over the cap" "$out" "re-tars to"
+check "and it changes nothing" "$cu_before" "$(cu_snapshot)"
+
+# The total cap: thread a holds ~200 kB; the cap fits one bundle, not two.
+rm -rf "$work/cu-src"; mkdir -p "$work/cu-src"; head -c 200000 /dev/urandom > "$work/cu-src/blob"
+tar cf "$work/cu-big.tar" -C "$work/cu-src" .
+export FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES=300000
+"$mail" context-upload "$cu_a" --tar "$work/cu-big.tar" 2>diag.txt
+check "an upload under the total cap exits 0" "0" "$?"
+"$mail" context-upload "$cu_a" --tar "$work/cu-big.tar" 2>diag.txt
+check "re-uploading the same thread counts its old bundle as freed" "0" "$?"
+out="$("$mail" context-upload "$cu_b" --tar "$work/cu-big.tar" 2>&1)"
+check "a second thread's upload over the total cap exits 1" "1" "$?"
+contains "the total refusal names the key" "$out" "FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES"
+check "the over-total upload writes no bundle" "0" "$([[ -e "$cu_ctx/$cu_b" ]] && echo 1 || echo 0)"
+"$mail" context-upload "$cu_a" --clear
+check "--clear exits 0" "0" "$?"
+check "--clear removes the bundle" "0" "$([[ -e "$cu_ctx/$cu_a" ]] && echo 1 || echo 0)"
+"$mail" context-upload "$cu_a" --clear
+check "--clear with no bundle exits 0" "0" "$?"
+"$mail" context-upload "$cu_b" --tar "$work/cu-big.tar" 2>diag.txt
+check "after --clear the freed bytes take another thread's bundle" "0" "$?"
+unset FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES
+check "no temp or set-aside directory is left behind" "" \
+    "$(find "$cu_ctx" -mindepth 1 -maxdepth 1 -name '.*' ! -name .lock)"
+
+refuses "context-upload on an unknown thread is refused" \
+    "$mail" context-upload 0123456789abcdef --tar "$work/cu-2.tar"
+refuses "context-upload with a malformed thread id is refused" \
+    "$mail" context-upload ../x --tar "$work/cu-2.tar"
+refuses "context-upload with neither --tar nor --clear is refused" "$mail" context-upload "$cu_a"
+refuses "context-upload with both --tar and --clear is refused" \
+    "$mail" context-upload "$cu_a" --tar "$work/cu-2.tar" --clear
+refuses "context-upload with a missing tar file is refused" \
+    "$mail" context-upload "$cu_a" --tar "$work/no-such.tar"
+
+# A bundle is a --context-ro: a --context-secret grant refuses it, both ways.
+"$mail" grant "$cu_b" --context-secret preview-ctx >/dev/null 2>&1
+check "grant --context-secret on a thread holding a bundle exits 2" "2" "$?"
+contains "that refusal names the bundle" "$("$mail" grant "$cu_b" --context-secret preview-ctx 2>&1)" "context bundle"
+check "and writes no grant file" "0" "$([[ -e "$FORK_SANDBOX_MAIL_ROOT/.postmaster/grants/$cu_b.env" ]] && echo 1 || echo 0)"
+"$mail" grant "$cu_a" --context-secret preview-ctx >/dev/null 2>&1
+out="$("$mail" context-upload "$cu_a" --tar "$work/cu-2.tar" 2>&1)"
+check "context-upload on a thread whose grant names --context-secret exits 2" "2" "$?"
+contains "that refusal names --context-secret" "$out" "--context-secret"
+check "and writes no bundle" "0" "$([[ -e "$cu_ctx/$cu_a" ]] && echo 1 || echo 0)"
+contains "usage lists context-upload" "$("$mail" --help)" "context-upload <thread-id> --tar FILE"
+
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 (( fail == 0 )) || exit 1
