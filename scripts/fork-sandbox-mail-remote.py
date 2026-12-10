@@ -43,6 +43,14 @@ stdin, and `--attach <path>` becomes `--attach <basename>` with the bytes
 uploaded alongside. Two attachments with one basename are refused here. Nothing
 else is validated: the server is the boundary.
 
+`context-upload <thread-id> --tar FILE` streams FILE, unread into memory, as
+the body of POST /v1/context-upload/<thread-id> (docs/mail-api.md); it is
+retried like any other call, from the start of the file. A missing FILE is
+refused here with the local verb's message and exit 1. If the server answers
+before the whole file is sent (a refusal), sending stops and that answer is
+the result. `context-upload --clear` and any other argument shape go through
+/v1/exec like every other verb.
+
 Team access. When neither a URL nor a token file is configured and `fork-sandbox
 mail-forward --setup` has been run, this client sets itself up instead (see
 fork-sandbox-mail-forward.py, and docs/mail-api.md, "Team access"): it starts
@@ -66,9 +74,11 @@ import json
 import os
 import random
 import secrets
+import select
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 TIMEOUT = 90
@@ -76,7 +86,10 @@ RETRY_DEFAULT = 300
 BACKOFF_START = 1.0
 BACKOFF_CAP = 30.0
 RETRY_STATUS = (409, 502, 503, 504)
-MUTATING = ("send", "reply", "seen", "grant", "flag", "unflag")
+MUTATING = ("send", "reply", "seen", "grant", "context-upload", "flag",
+            "unflag")
+UPLOAD_PATH = "/v1/context-upload/"
+UPLOAD_CHUNK = 1024 * 1024
 TOOLS = ("mail", "postmaster")
 URL_KEYS = ("FORK_SANDBOX_MAIL_API_URL", "K8S_MAIL_API_URL")
 TOKEN_KEYS = ("FORK_SANDBOX_MAIL_API_TOKEN_FILE", "K8S_MAIL_API_TOKEN_FILE")
@@ -310,13 +323,10 @@ def post(tool, url, token, request, key):
             return json.loads(resp.read())
     except urllib.error.HTTPError as e:
         try:
-            message = str(json.loads(e.read())["error"])
-        except (ValueError, KeyError, TypeError, OSError):
-            message = e.reason or "no detail"
-        message = " ".join(message.split()) or "no detail"
-        failure = Retryable if e.code in RETRY_STATUS else Fail
-        raise failure("%sHTTP %d: %s" % (prefix, e.code, message),
-                      status=e.code)
+            raw = e.read()
+        except OSError:
+            raw = b""
+        raise http_failure(prefix, e.code, raw, e.reason)
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         reason = getattr(e, "reason", None) or e
         raise Retryable("%scannot reach %s: %s"
@@ -326,7 +336,78 @@ def post(tool, url, token, request, key):
         raise Fail("%sthe server sent a reply that is not JSON" % prefix)
 
 
-def post_with_retries(tool, url, token, request, key, budget, team=None):
+def upload_args(tool, argv):
+    """(thread id, tar path) for `mail context-upload <tid> --tar FILE` in
+    either order, else None: any other shape goes through /v1/exec."""
+    if tool != "mail" or len(argv) != 4 or argv[0] != "context-upload":
+        return None
+    if argv[2] == "--tar" and not argv[1].startswith("-"):
+        return argv[1], argv[3]
+    if argv[1] == "--tar" and not argv[3].startswith("-"):
+        return argv[3], argv[2]
+    return None
+
+
+def http_failure(prefix, status, raw, reason):
+    try:
+        message = str(json.loads(raw)["error"])
+    except (ValueError, KeyError, TypeError):
+        message = reason or "no detail"
+    message = " ".join(message.split()) or "no detail"
+    failure = Retryable if status in RETRY_STATUS else Fail
+    return failure("%sHTTP %d: %s" % (prefix, status, message), status=status)
+
+
+def upload(tool, url, token, request, key):
+    """Stream the tar request[1] as POST /v1/context-upload/<request[0]>.
+    Sending stops as soon as the server has answered: a refusal sent before
+    the body was read is still the result, not a broken pipe."""
+    tid, path = request
+    prefix = "fork-sandbox %s --remote: " % tool
+    base = url.rsplit("/v1/exec", 1)[0]
+    parts = urllib.parse.urlsplit(base)
+    conn_class = (http.client.HTTPSConnection if parts.scheme == "https"
+                  else http.client.HTTPConnection)
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            conn = conn_class(parts.hostname, parts.port, timeout=TIMEOUT)
+            try:
+                conn.putrequest("POST", parts.path + UPLOAD_PATH
+                                + urllib.parse.quote(tid, safe=""),
+                                skip_accept_encoding=True)
+                conn.putheader("Authorization", "Bearer " + token)
+                conn.putheader("Content-Type", "application/x-tar")
+                conn.putheader("Content-Length", str(size))
+                conn.endheaders()
+                while True:
+                    ready, _, _ = select.select([conn.sock], [], [], 0)
+                    if ready:
+                        break
+                    chunk = f.read(UPLOAD_CHUNK)
+                    if not chunk:
+                        break
+                    try:
+                        conn.sock.sendall(chunk)
+                    except OSError:
+                        break
+                resp = conn.getresponse()
+                raw = resp.read()
+            finally:
+                conn.close()
+    except (OSError, http.client.HTTPException) as e:
+        raise Retryable("%scannot reach %s: %s"
+                        % (prefix, base, " ".join(str(e).split())))
+    if resp.status != 200:
+        raise http_failure(prefix, resp.status, raw, resp.reason)
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise Fail("%sthe server sent a reply that is not JSON" % prefix)
+
+
+def post_with_retries(tool, url, token, request, key, budget, team=None,
+                      sender=None):
     """post(), tried again on a Retryable failure until budget seconds have
     passed since the first attempt. Budget 0 is one attempt. With team, its
     forward is made sure of before every attempt, so a retry after a pod was
@@ -340,7 +421,7 @@ def post_with_retries(tool, url, token, request, key, budget, team=None):
             if team is not None:
                 team.refresh()
                 url = team.url
-            return post(tool, url, token, request, key)
+            return (sender or post)(tool, url, token, request, key)
         except Retryable as e:
             if budget <= 0:
                 raise
@@ -366,16 +447,25 @@ def run(tool, argv):
         url, budget = None, retry_budget(team.prefix)
         token = team.token()
         argv = default_from(tool, argv, team.setup["name"])
-    argv, stdin, files = rewrite(tool, argv)
-    request = {"tool": tool, "argv": argv}
-    if stdin is not None:
-        request["stdin_b64"] = base64.b64encode(stdin).decode("ascii")
-    if files:
-        request["files"] = {name: base64.b64encode(data).decode("ascii")
-                            for name, data in files.items()}
+    sender = None
+    tar = upload_args(tool, argv)
+    if tar is not None:
+        if not os.path.isfile(tar[1]):
+            raise Fail("Error: context-upload: --tar file '%s' not found."
+                       % tar[1], rc=1)
+        request, sender = tar, upload
+    else:
+        argv, stdin, files = rewrite(tool, argv)
+        request = {"tool": tool, "argv": argv}
+        if stdin is not None:
+            request["stdin_b64"] = base64.b64encode(stdin).decode("ascii")
+        if files:
+            request["files"] = {name: base64.b64encode(data).decode("ascii")
+                                for name, data in files.items()}
     key = secrets.token_urlsafe(24) if argv[0] in MUTATING else None
     try:
-        reply = post_with_retries(tool, url, token, request, key, budget, team)
+        reply = post_with_retries(tool, url, token, request, key, budget, team,
+                                  sender)
     except Fail as e:
         # A rotated team token answers 401 until the caller reads the new
         # one; read it once more and try again, never more than once.
@@ -385,7 +475,7 @@ def run(tool, argv):
         if fresh == token:
             raise
         reply = post_with_retries(tool, url, fresh, request, key, budget,
-                                  team)
+                                  team, sender)
     try:
         rc = int(reply["rc"])
         out = base64.b64decode(reply["stdout_b64"])

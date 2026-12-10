@@ -1354,6 +1354,102 @@ lacks "the log never holds the team digest" "$(cat "$work/team-server.log")" "$t
 contains "the log labels the team token's calls" "$(cat "$work/team-server.log")" " team mail list 200 rc=0"
 kill "$team_pid" 2>/dev/null; wait "$team_pid" 2>/dev/null
 
+printf '== 14. context-upload ==\n'
+
+cu_tid="$(as_ ci-kickoff mail --remote send --from @ci-kickoff --to @reviewer --subject "bundle" --body - <<< "b" 2>/dev/null)"
+cu_ctx="$FORK_SANDBOX_MAIL_ROOT/.postmaster/context"
+rm -rf "$work/cu-src"; mkdir -p "$work/cu-src/wheels"
+head -c 31457280 /dev/urandom > "$work/cu-src/wheels/big.whl"
+printf 'small\n' > "$work/cu-src/wheels/small.whl"
+tar cf "$work/cu-30m.tar" -C "$work/cu-src" .
+as_ ci-kickoff mail --remote context-upload "$cu_tid" --tar "$work/cu-30m.tar" > "$work/out" 2> "$work/err"
+check "shim: a ~30 MiB context-upload exits 0" "0" "$?"
+check "shim: the 30 MiB file is extracted intact" "$(sha256sum < "$work/cu-src/wheels/big.whl")" \
+    "$(sha256sum < "$cu_ctx/$cu_tid/wheels/big.whl" 2>/dev/null)"
+check "shim: the small file is extracted" "small" "$(cat "$cu_ctx/$cu_tid/wheels/small.whl" 2>/dev/null)"
+check "shim: no upload spool is left behind" "" "$(find "$cu_ctx" -maxdepth 1 -name '.upload.*')"
+
+cu_snapshot() { (cd "$cu_ctx" && find . ! -name '.lock' | LC_ALL=C sort && sha256sum "$cu_tid"/wheels/*); }
+cu_before="$(cu_snapshot)"
+mkdir -p "$work/cu-bad"; printf 'x\n' > "$work/cu-bad/f"; ln -sf /etc/passwd "$work/cu-bad/link"
+tar cf "$work/cu-link.tar" -C "$work/cu-bad" .
+python3 - "$work" <<'PY'
+import io, sys, tarfile
+w = sys.argv[1]
+for name, member in (("abs", "/tmp/cu-abs"), ("dotdot", "./sub/../../cu-up")):
+    with tarfile.open("%s/cu-%s.tar" % (w, name), "w", format=tarfile.GNU_FORMAT) as t:
+        ti = tarfile.TarInfo(member); data = b"x\n"; ti.size = len(data)
+        t.addfile(ti, io.BytesIO(data))
+PY
+for cu_bad in link abs dotdot; do
+    as_ ci-kickoff mail --remote context-upload "$cu_tid" --tar "$work/cu-$cu_bad.tar" > /dev/null 2> "$work/err"
+    check "shim: a tar with a $cu_bad entry exits 1, as locally" "1" "$?"
+    check "shim: the refused $cu_bad tar changes nothing on disk" "$cu_before" "$(cu_snapshot)"
+done
+contains "shim: the refusal is the extract guard's" "$(cat "$work/err")" "context-upload: contains a '..' path component"
+
+as_ reader mail --remote context-upload "$cu_tid" --tar "$work/cu-link.tar" > /dev/null 2> "$work/err"
+check "shim: a token without cap grant: exit 2" "2" "$?"
+contains "shim: and names the cap" "$(cat "$work/err")" "HTTP 403: this token lacks the 'grant' cap"
+as_ ci-kickoff mail --remote context-upload 0123456789abcdef --tar "$work/cu-link.tar" > /dev/null 2> "$work/err"
+check "shim: an unknown thread: exit 2" "2" "$?"
+contains "shim: an unknown thread: 404" "$(cat "$work/err")" "HTTP 404: no such thread"
+as_ ci-kickoff mail --remote context-upload "$cu_tid" --tar "$work/no-such.tar" > /dev/null 2> "$work/err"
+check "shim: a missing tar file: exit 1, as locally" "1" "$?"
+contains "shim: a missing tar file: the local message" "$(cat "$work/err")" "--tar file '$work/no-such.tar' not found"
+
+check "upload: no token: 401" "401" "$(xr - --path "/v1/context-upload/$cu_tid" --raw x)"
+check "upload: a malformed thread id: 400" "400" "$(xr "$tok/ci-kickoff" --path "/v1/context-upload/..%2fx" --raw x)"
+check "upload: no Content-Length: 411" "411" "$(xr "$tok/ci-kickoff" --path "/v1/context-upload/$cu_tid" --no-length --raw x)"
+check "upload: a claim over 256 MiB: 413 without the body" "413" \
+    "$(xr "$tok/ci-kickoff" --path "/v1/context-upload/$cu_tid" --claim-length 268435457 --raw x)"
+contains "upload: the 413 names the cap's key" "$(rjson error)" "FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES"
+check "upload: GET is 405" "405" "$(xr "$tok/ci-kickoff" --method GET --path "/v1/context-upload/$cu_tid" --raw x)"
+check "exec: context-upload --tar is refused: 403" "403" \
+    "$(xr "$tok/ci-kickoff" --tool mail -- context-upload "$cu_tid" --tar /etc/passwd)"
+contains "exec: the refusal points at the upload endpoint" "$(rjson error)" "/v1/context-upload/"
+check "exec: context-upload --clear needs cap grant: 403" "403" \
+    "$(xr "$tok/reader" --tool mail -- context-upload "$cu_tid" --clear)"
+check "--context-ro on grant is still refused: 403" "403" \
+    "$(xr "$tok/laptop" --tool mail -- grant "$cu_tid" --context-ro /tmp)"
+contains "--context-ro on grant: says why" "$(rjson error)" "a host path has no meaning over the API"
+check "--context-ro on send is still refused: 403" "403" \
+    "$(xr "$tok/laptop" --tool mail --stdin hi -- send --from @operator --to @x --subject s --body - --context-ro /tmp)"
+
+# A server whose caps are small: an over-cap upload is answered before the
+# body is read and the client stops sending; the total cap is the verb's.
+cport="$(free_port)"
+FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES=1048576 FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES=32000000 \
+    "$api" serve --tokens "$tokens_file" --listen "127.0.0.1:$cport" 2>> "$work/capped.log" &
+extra_pids+=("$!")
+for _ in $(seq 100); do
+    python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1)' "$cport" 2>/dev/null && break
+    sleep 0.1
+done
+shim_capped() {
+    FORK_SANDBOX_MAIL_API_URL="http://127.0.0.1:$cport" FORK_SANDBOX_MAIL_API_RETRY_SECONDS=0 \
+        FORK_SANDBOX_MAIL_API_TOKEN_FILE="$tok/ci-kickoff" "$disp" "$@"
+}
+shim_capped mail --remote context-upload "$cu_tid" --tar "$work/cu-30m.tar" > /dev/null 2> "$work/err"
+check "capped: an upload over the per-upload cap: exit 2" "2" "$?"
+contains "capped: the client reads the 413, not a reset" "$(cat "$work/err")" \
+    "HTTP 413: the tar is 31467520 bytes, over the per-upload cap of 1048576 bytes (FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES)"
+check "capped: the over-cap upload changes nothing on disk" "$cu_before" "$(cu_snapshot)"
+cu2_tid="$(as_ ci-kickoff mail --remote send --from @ci-kickoff --to @reviewer --subject "bundle two" --body - <<< "b" 2>/dev/null)"
+rm -rf "$work/cu-src2"; mkdir -p "$work/cu-src2"; head -c 600000 /dev/urandom > "$work/cu-src2/w.whl"
+tar cf "$work/cu-small.tar" -C "$work/cu-src2" .
+shim_capped mail --remote context-upload "$cu2_tid" --tar "$work/cu-small.tar" > /dev/null 2> "$work/err"
+check "capped: an upload over the total cap exits 1, as locally" "1" "$?"
+contains "capped: the total refusal names its key" "$(cat "$work/err")" "FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES"
+check "capped: the over-total upload writes no bundle" "0" "$([[ -e "$cu_ctx/$cu2_tid" ]] && echo 1 || echo 0)"
+
+as_ ci-kickoff mail --remote context-upload "$cu_tid" --clear > /dev/null 2> "$work/err"
+check "shim: context-upload --clear exits 0" "0" "$?"
+check "shim: --clear removes the bundle" "0" "$([[ -e "$cu_ctx/$cu_tid" ]] && echo 1 || echo 0)"
+shim_capped mail --remote context-upload "$cu2_tid" --tar "$work/cu-small.tar" > /dev/null 2> "$work/err"
+check "capped: after --clear the freed bytes take the upload" "0" "$?"
+contains "the log has the upload's line" "$(cat "$server_log")" " ci-kickoff mail context-upload 200 rc=0"
+
 printf '== 13. the log ==\n'
 
 sleep 0.2

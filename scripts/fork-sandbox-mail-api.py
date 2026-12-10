@@ -67,6 +67,10 @@ HTTP:
     POST /v1/exec    Authorization: Bearer <token>; JSON body, at most 24 MiB:
       {"tool": "mail"|"postmaster", "argv": ["send", "--from", "@a", ...],
        "stdin_b64": "<base64, optional>", "files": {"name": "<base64>"}}
+    POST /v1/context-upload/<thread-id>
+                     Authorization: Bearer <token>, cap grant; the body is a
+                     tar, raw, with a Content-Length at most the per-upload
+                     cap; runs `mail context-upload <thread-id> --tar <it>`
 
 The reply is always JSON. 200 {"rc", "stdout_b64", "stderr_b64"} when the verb
 ran, whatever its exit code. Otherwise {"error": "<one line>"}: 400 bad
@@ -74,6 +78,18 @@ request, 401 no or bad token, 403 not allowed, 404/405 wrong path or method,
 409 another request with the same Idempotency-Key is still running, 411/413
 missing or oversized length or upload, 422 an Idempotency-Key reused with a
 different request, 504 the verb ran over 60 s and was killed.
+
+The upload endpoint streams its body to a spool file under
+$FORK_SANDBOX_MAIL_ROOT/.postmaster/context/ (never into memory), then runs
+the verb on it and answers like /v1/exec. Before reading the body it refuses:
+401 no or bad token, 403 a token without cap grant, 400 a malformed thread
+id, 404 no such thread, 411 no Content-Length, 413 a Content-Length over
+FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES (default and maximum 256 MiB; the same
+key the verb reads, see fork-sandbox-mail.sh). After a refusal it reads and
+discards what the client still sends for a few seconds, so the client sees
+the reply rather than a reset. The verb itself applies the total cap and the
+extract guard; it runs with a 600 s limit. Idempotency-Key is ignored there:
+a re-upload replaces the bundle.
 
 Idempotency. A request for a verb that changes state (send, reply, seen,
 grant, flag, unflag) may carry an "Idempotency-Key" header: 16 to 128 of
@@ -112,6 +128,8 @@ mail:
     grant   1; --allow-namespace* --reach-probe* --host-alias* --seat-resources*
             --context-secret --clear --show --json;
             --show needs read, anything else needs grant
+    context-upload  1; --clear; grant (the tar itself goes to
+            /v1/context-upload/<thread-id>; --tar is refused here)
 postmaster:
     status  0; --thread --json; read
     flag unflag: operator only
@@ -147,6 +165,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -169,6 +188,13 @@ MAX_STDIN = 4 * 1024 * 1024
 MAX_FILES = 256
 MAX_ARGV = 1024
 EXEC_TIMEOUT = 60
+UPLOAD_TIMEOUT = 600
+UPLOAD_CAP_KEY = "FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES"
+UPLOAD_CAP_MAX = 256 * 1024 * 1024
+UPLOAD_PATH = "/v1/context-upload/"
+THREAD_ID_RE = re.compile(r"[0-9a-f][0-9a-f-]{7,63}")
+UPLOAD_CHUNK = 1024 * 1024
+DRAIN_SECONDS = 5
 IDEM_HEADER = "Idempotency-Key"
 IDEM_KEY_RE = re.compile(r"[A-Za-z0-9_-]{16,128}")
 IDEM_TTL = 24 * 3600
@@ -213,6 +239,7 @@ SPEC = {
             "--host-alias": MULTI, "--seat-resources": MULTI,
             "--context-secret": VALUE,
             "--clear": BOOL, "--show": BOOL, "--json": BOOL}),
+        "context-upload": (1, 1, {"--clear": BOOL}),
     },
     "postmaster": {
         "status": (0, 0, {"--thread": VALUE, "--json": BOOL}),
@@ -235,6 +262,8 @@ REFUSED_FLAGS = {
         "--services-env": "a cluster seat runs no services hook",
     },
     ("mail", "grant"): {"--context-ro": HOST_PATH_WHY},
+    ("mail", "context-upload"): {
+        "--tar": "the tar goes to POST %s<thread-id>" % UPLOAD_PATH},
 }
 
 # The review-target contract's headers: only mail's own --review-target
@@ -291,7 +320,8 @@ OPERATORS = frozenset(["@operator"])
 
 OPERATOR_ONLY = {("postmaster", "flag"), ("postmaster", "unflag")}
 MUTATING = {("mail", "send"), ("mail", "reply"), ("mail", "seen"),
-            ("mail", "grant"), ("postmaster", "flag"),
+            ("mail", "grant"), ("mail", "context-upload"),
+            ("postmaster", "flag"),
             ("postmaster", "unflag")}
 GRANT_FLAGS = ("--allow-namespace", "--reach-probe", "--host-alias",
                "--seat-resources", "--context-secret", "--no-grant",
@@ -549,6 +579,9 @@ def authorize(entry, tool, verb, positionals, flags):
         if writes or "--show" not in flags:
             need(entry, "grant")
         return
+    if key == ("mail", "context-upload"):
+        need(entry, "grant")
+        return
     need(entry, "read")
 
 
@@ -572,7 +605,7 @@ def decode_b64(text, what):
 
 # ---------------------------------------------------------------- execution
 
-def run_tool(tool, argv, stdin):
+def run_tool(tool, argv, stdin, timeout=EXEC_TIMEOUT):
     """Run the script and return (rc, stdout, stderr). The child gets its
     own session so a timeout can kill its whole process group, not just the
     shell (subprocess.run would leave grandchildren holding the pipes)."""
@@ -584,7 +617,7 @@ def run_tool(tool, argv, stdin):
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=True, env=env)
     try:
-        out, err = proc.communicate(stdin, timeout=EXEC_TIMEOUT)
+        out, err = proc.communicate(stdin, timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -595,7 +628,7 @@ def run_tool(tool, argv, stdin):
         except subprocess.TimeoutExpired:
             pass
         raise ApiError(504, "the command ran over %d s and was killed"
-                       % EXEC_TIMEOUT)
+                       % timeout)
     rc = proc.returncode
     if rc < 0:
         rc = 128 - rc
@@ -608,9 +641,12 @@ _inflight = {}
 _inflight_lock = threading.Lock()
 
 
+def mail_root():
+    return os.environ.get("FORK_SANDBOX_MAIL_ROOT") or DEFAULT_MAIL_ROOT
+
+
 def idem_dir():
-    root = os.environ.get("FORK_SANDBOX_MAIL_ROOT") or DEFAULT_MAIL_ROOT
-    return os.path.join(root, ".postmaster", "api-idempotency")
+    return os.path.join(mail_root(), ".postmaster", "api-idempotency")
 
 
 def load_record(path, fingerprint):
@@ -812,6 +848,28 @@ def handle_exec(entry, raw, ctx, key=None):
     return result
 
 
+# ------------------------------------------------------------------ upload
+
+def upload_cap():
+    """The per-upload cap from the environment, never above UPLOAD_CAP_MAX.
+    A malformed value is left to the verb, which refuses it by name."""
+    raw = os.environ.get(UPLOAD_CAP_KEY, "")
+    if raw.isascii() and raw.isdigit() and 0 < int(raw) <= UPLOAD_CAP_MAX:
+        return int(raw)
+    return UPLOAD_CAP_MAX
+
+
+def thread_exists(tid):
+    """A cheap look before reading an upload: the thread's directory holds
+    its root message. The verb checks again, by header."""
+    tdir = os.path.join(mail_root(), "threads", tid)
+    try:
+        names = os.listdir(tdir)
+    except OSError:
+        return False
+    return any(n.endswith("-%s.msg" % tid) for n in names)
+
+
 # ------------------------------------------------------------------- server
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -879,7 +937,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/healthz":
             self.respond(200, b"ok\n", "text/plain")
-        elif self.path == "/v1/exec":
+        elif self.path == "/v1/exec" or self.path.startswith(UPLOAD_PATH):
             self.method_not_allowed("POST")
         else:
             self.send_json(404, {"error": "not found"})
@@ -887,6 +945,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/healthz":
             return self.method_not_allowed("GET")
+        if self.path.startswith(UPLOAD_PATH):
+            return self.upload_request()
         if self.path != "/v1/exec":
             return self.send_json(404, {"error": "not found"})
         try:
@@ -924,6 +984,94 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "rc": rc,
             "stdout_b64": base64.b64encode(out).decode("ascii"),
             "stderr_b64": base64.b64encode(err).decode("ascii")})
+
+    def drain(self, remaining):
+        """After a refusal sent before the body was read: tell the client
+        we are done (FIN), then read and discard what it still sends, for a
+        few seconds at most, so closing does not reset the connection under
+        the reply before the client has read it."""
+        self.close_connection = True
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + DRAIN_SECONDS
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.connection.settimeout(left)
+                chunk = self.rfile.read1(min(UPLOAD_CHUNK, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
+
+    def upload_request(self):
+        self.ctx["tool"] = "mail"
+        self.ctx["verb"] = "context-upload"
+        length = self.headers.get("Content-Length")
+        claimed = int(length) if length and re.fullmatch(
+            r"[0-9]{1,12}", length) else 0
+        spool = None
+        try:
+            entry = self.authenticate()
+            if entry is None:
+                raise ApiError(401, "missing or bad token")
+            self.ctx["label"] = entry.label
+            need(entry, "grant")
+            tid = self.path[len(UPLOAD_PATH):]
+            if not THREAD_ID_RE.fullmatch(tid):
+                raise ApiError(400, "the path does not end in a thread id")
+            if length is None:
+                raise ApiError(411, "Content-Length is required")
+            if not re.fullmatch(r"[0-9]{1,12}", length):
+                raise ApiError(400, "bad Content-Length")
+            cap = upload_cap()
+            if claimed > cap:
+                raise ApiError(413, "the tar is %d bytes, over the per-upload "
+                                    "cap of %d bytes (%s)"
+                               % (claimed, cap, UPLOAD_CAP_KEY))
+            if not thread_exists(tid):
+                raise ApiError(404, "no such thread %s" % shown(tid))
+            spool_dir = os.path.join(mail_root(), ".postmaster", "context")
+            os.makedirs(spool_dir, exist_ok=True)
+            fd, spool = tempfile.mkstemp(prefix=".upload.", dir=spool_dir)
+            with os.fdopen(fd, "wb") as f:
+                remaining = claimed
+                while remaining > 0:
+                    chunk = self.rfile.read(min(UPLOAD_CHUNK, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+            claimed = 0
+            if remaining:
+                raise ApiError(400, "the body ended early")
+            rc, out, err = run_tool(
+                "mail", ["context-upload", tid, "--tar", spool], b"",
+                timeout=UPLOAD_TIMEOUT)
+            self.ctx["rc"] = str(rc)
+            self.send_json(200, {
+                "rc": rc,
+                "stdout_b64": base64.b64encode(out).decode("ascii"),
+                "stderr_b64": base64.b64encode(err).decode("ascii")})
+        except ApiError as e:
+            self.send_json(e.status, {"error": e.message},
+                           [("WWW-Authenticate", "Bearer")]
+                           if e.status == 401 else ())
+            if claimed:
+                self.drain(claimed)
+        except Exception:
+            self.send_json(500, {"error": "internal error"})
+            if claimed:
+                self.drain(claimed)
+        finally:
+            if spool is not None:
+                try:
+                    os.unlink(spool)
+                except OSError:
+                    pass
 
     def do_PUT(self):
         self.method_not_allowed("GET, POST")
