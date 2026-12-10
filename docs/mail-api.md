@@ -188,7 +188,7 @@ An accepted body is streamed to a spool file under
 shorter than its `Content-Length` is a 400. The spool is deleted when the
 call returns. The verb then applies the total cap
 (`FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES`, default 4 GiB) and the extract
-guard, and reports either as its own exit code (1) with its own message in
+guard, and refuses a closed thread; it reports each as its own exit code (1) with its own message in
 `stderr_b64`. Its time limit is 600 s, not 60 s. Both caps are read from the
 server's environment. An `Idempotency-Key` is ignored here: a re-upload
 replaces the bundle, so a retry is harmless.

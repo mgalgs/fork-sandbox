@@ -4733,7 +4733,8 @@ pm_context_bundle_remove() {
         aside="$(mktemp -d "$ctx_dir/.old.XXXXXX")" && mv -T -- "$ctx_dir/$tid" "$aside/bundle"
     fi
     exec {lock_fd}>&-
-    [[ -z "$aside" ]] || rm -rf -- "$aside"
+    # u+rwX first: an entry without owner access would stop rm part-way.
+    [[ -z "$aside" ]] || { chmod -R u+rwX -- "$aside" 2>/dev/null; rm -rf -- "$aside"; }
     pm_event "context-bundle-removed thread=${tid:0:8}"
 }
 

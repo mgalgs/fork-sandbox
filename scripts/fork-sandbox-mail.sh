@@ -106,7 +106,10 @@
 # grant's own --context-ro wins when set). The tar is extracted by
 # fork-sandbox-k8s-context-extract.sh, the same guard a pod runs on a
 # pushed context: a tar holding a link, a device, an absolute path or a
-# `..` component is refused whole and nothing changes. Extraction goes to
+# `..` component is refused whole and nothing changes. Every extracted
+# entry is then given owner read/write (and search, for a directory) and
+# loses group/other write, so a member's own mode cannot make the bundle
+# unreadable or unremovable. Extraction goes to
 # a fresh directory beside the bundle, which is renamed into place under
 # the store's context lock, so a seat spawning mid-upload copies the old
 # bundle or the new one, never part of either. A re-upload replaces the
@@ -122,10 +125,11 @@
 #   FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES   every thread's bundle together
 #       (du -sb), default 4294967296 (4 GiB); the bundle being replaced
 #       counts as freed
-# The thread must exist. A thread whose grant names --context-secret is
-# refused (exit 2): a bundle is a --context-ro, and the two cannot be
-# combined -- `grant --context-secret` likewise refuses a thread holding a
-# bundle. Over the mail API, `--remote context-upload` streams the tar to
+# The thread must exist and must not be closed (X-Upstream-State: closed;
+# exit 1): a closed thread spawns no seat. A thread whose grant names
+# --context-secret is refused (exit 2): a bundle is a --context-ro, and the
+# two cannot be combined -- `grant --context-secret` likewise refuses a
+# thread holding a bundle. Over the mail API, `--remote context-upload` streams the tar to
 # the server's upload endpoint (docs/mail-api.md).
 #
 # `list` prints one TSV line per thread: thread id, message count, root
@@ -2448,6 +2452,21 @@ mail_context_others_bytes() {
     printf '%s' "$total"
 }
 
+# Removes a context directory (a temp, set-aside or bundle dir) even when
+# an entry in it lost its owner read/write/search bits, which would make a
+# plain `rm -rf` fail part-way.
+mail_context_rm() {
+    chmod -R u+rwX -- "$1" 2>/dev/null || true
+    rm -rf -- "$1"
+}
+
+# True when the postmaster has recorded thread $1 as closed upstream
+# (X-Upstream-State: closed; .postmaster/upstream-state/<tid>.env).
+mail_thread_closed() {
+    local f="$MAIL_ROOT/.postmaster/upstream-state/$1.env"
+    [[ -f "$f" ]] && grep -qx 'STATE=closed' -- "$f"
+}
+
 # context-upload <thread-id> --tar FILE | --clear (see the header).
 cmd_context_upload() {
     local tid="${1:?Usage: fork-sandbox-mail.sh context-upload <thread-id> --tar FILE|--clear}"
@@ -2481,8 +2500,14 @@ cmd_context_upload() {
             mv -T -- "$target" "$aside/bundle"
         fi
         exec {lock_fd}>&-
-        [[ -z "$aside" ]] || rm -rf -- "$aside"
+        [[ -z "$aside" ]] || mail_context_rm "$aside"
         return 0
+    fi
+
+    if mail_thread_closed "$tid"; then
+        echo "Error: context-upload: thread $tid is closed; a closed thread's bundle" >&2
+        echo "would serve no seat." >&2
+        return 1
     fi
 
     local grant_file="$MAIL_ROOT/.postmaster/grants/$tid.env"
@@ -2521,7 +2546,16 @@ cmd_context_upload() {
     tmp="$(mktemp -d "$ctx_dir/.new.XXXXXX")" || return 1
     if ! FS_EXTRACT_INPUT_FILE="$tar_file" FS_EXTRACT_LABEL=context-upload \
             sh "$script_dir/fork-sandbox-k8s-context-extract.sh" "$tmp" "$upload_cap" context; then
-        rm -rf -- "$tmp"
+        mail_context_rm "$tmp"
+        return 1
+    fi
+    # The extractor keeps each member's mode, minus the umask, so a member
+    # may be unreadable to its owner (mode 000) or a directory unwritable
+    # (0500). Either breaks the re-tar below, the push's own tar, and every
+    # later removal: give the owner full access and drop group/other write.
+    if ! chmod -R u+rwX,go-w -- "$tmp"; then
+        mail_context_rm "$tmp"
+        echo "Error: context-upload: could not set the bundle's permissions." >&2
         return 1
     fi
     # What the k8s submit will push: `tar cf - -C DIR .`, under its byte
@@ -2529,16 +2563,19 @@ cmd_context_upload() {
     # one without directory entries, can pass the checks above and still
     # re-tar over either.
     local entries packed
-    entries="$(find "$tmp" | wc -l)"
+    if ! entries="$(find "$tmp" | wc -l)" || ! packed="$(tar cf - -C "$tmp" . | wc -c)"; then
+        mail_context_rm "$tmp"
+        echo "Error: context-upload: could not measure the extracted bundle." >&2
+        return 1
+    fi
     if (( entries > MAIL_CONTEXT_PUSH_MAX_ENTRIES )); then
-        rm -rf -- "$tmp"
+        mail_context_rm "$tmp"
         echo "Error: context-upload: the bundle holds $entries entries, over the" >&2
         echo "$MAIL_CONTEXT_PUSH_MAX_ENTRIES the pod-side extractor accepts." >&2
         return 1
     fi
-    packed="$(tar cf - -C "$tmp" . | wc -c)"
     if (( packed > upload_cap )); then
-        rm -rf -- "$tmp"
+        mail_context_rm "$tmp"
         echo "Error: context-upload: the bundle re-tars to $packed bytes, over the" >&2
         echo "per-upload cap of $upload_cap bytes (FORK_SANDBOX_CONTEXT_UPLOAD_MAX_BYTES)." >&2
         return 1
@@ -2551,10 +2588,19 @@ cmd_context_upload() {
     others="$(mail_context_others_bytes "$tid")"
     if (( others + bundle_bytes > total_cap )); then
         exec {lock_fd}>&-
-        rm -rf -- "$tmp"
+        mail_context_rm "$tmp"
         echo "Error: context-upload: the bundle is $bundle_bytes bytes and the other" >&2
         echo "threads' bundles hold $others, over the total cap of $total_cap bytes" >&2
         echo "(FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES)." >&2
+        return 1
+    fi
+    # Rechecked under the lock: the postmaster records a close before it
+    # takes this lock to remove the bundle, so a close that lands during
+    # the extraction is seen here, and one after the rename removes it.
+    if mail_thread_closed "$tid"; then
+        exec {lock_fd}>&-
+        mail_context_rm "$tmp"
+        echo "Error: context-upload: thread $tid was closed during the upload." >&2
         return 1
     fi
     if [[ -d "$target" ]]; then
@@ -2563,7 +2609,7 @@ cmd_context_upload() {
     fi
     mv -T -- "$tmp" "$target"
     exec {lock_fd}>&-
-    [[ -z "$aside" ]] || rm -rf -- "$aside"
+    [[ -z "$aside" ]] || mail_context_rm "$aside"
     return 0
 }
 

@@ -130,10 +130,16 @@ contains "k8s case3d: secret + bundle: the bundle is reported ignored" "$(cat "$
     "pm context-bundle-ignored thread=${cb_tid:0:8} reason=context-secret"
 rm -f -- "$PM_STATE_DIR/grants/$cb_tid.env"
 
+# A directory without owner write must not stop the removal part-way.
+mkdir -p -- "$PM_STATE_DIR/context/$cb_tid/ro"
+printf 'x' > "$PM_STATE_DIR/context/$cb_tid/ro/f"
+chmod 0500 -- "$PM_STATE_DIR/context/$cb_tid/ro"
 reply_msg '@ci-demo' "$cb_mid" "merged" --to '@karen' --upstream-state closed >/dev/null
 once
 check "k8s case3d: closing the thread removes its bundle" 0 \
     "$([[ -e "$PM_STATE_DIR/context/$cb_tid" ]] && echo 1 || echo 0)"
+check "k8s case3d: and leaves no set-aside directory" "" \
+    "$(find "$PM_STATE_DIR/context" -mindepth 1 -maxdepth 1 -name '.old.*')"
 contains "k8s case3d: the removal is logged" "$(cat "$work/once.out")" "pm context-bundle-removed thread=${cb_tid:0:8}"
 check "k8s case3d: another thread's bundle is untouched" 1 \
     "$([[ -d "$PM_STATE_DIR/context/$cb3_tid" ]] && echo 1 || echo 0)"

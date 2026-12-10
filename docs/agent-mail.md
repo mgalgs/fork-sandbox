@@ -1158,12 +1158,17 @@ Local seats do not get the bundle.
 
 Rules:
 
-- The thread must exist. The tar goes through
+- The thread must exist and must not be closed (`X-Upstream-State:
+  closed`): an upload to a closed thread is refused (exit 1), since no seat
+  spawns there. The tar goes through
   `fork-sandbox-k8s-context-extract.sh`, the same guard a pod runs on a
   pushed context: an archive holding a symlink or hard link, a device,
   FIFO or socket, an absolute path, or a `..` component is refused whole
   (exit 1) and nothing changes on disk — the previous bundle, if any, stays
   as it was.
+- Every extracted entry is given owner read/write (and search, for a
+  directory) and loses group and other write, so a member's own mode cannot
+  leave the bundle unreadable to the push or unremovable.
 - Extraction goes into a fresh directory beside the bundle, which is then
   renamed into place under a lock the postmaster's copy also takes, so a
   seat spawning mid-upload gets the old bundle or the new one, never part of

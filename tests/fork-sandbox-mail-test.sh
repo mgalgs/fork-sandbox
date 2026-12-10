@@ -2055,6 +2055,44 @@ unset FORK_SANDBOX_CONTEXT_TOTAL_MAX_BYTES
 check "no temp or set-aside directory is left behind" "" \
     "$(find "$cu_ctx" -mindepth 1 -maxdepth 1 -name '.*' ! -name .lock)"
 
+# A member's own mode cannot leave the bundle unreadable or unremovable:
+# a mode-000 file and a 0500 directory are accepted with owner access.
+python3 - "$work" <<'PY'
+import io, sys, tarfile
+w = sys.argv[1]
+with tarfile.open("%s/cu-modes.tar" % w, "w", format=tarfile.GNU_FORMAT) as t:
+    d = tarfile.TarInfo("./sub"); d.type = tarfile.DIRTYPE; d.mode = 0o500
+    t.addfile(d)
+    for name, mode in (("./sub/a.whl", 0o644), ("./secret.whl", 0o000), ("./wo.whl", 0o200)):
+        ti = tarfile.TarInfo(name); data = b"m\n"; ti.size = len(data); ti.mode = mode
+        t.addfile(ti, io.BytesIO(data))
+PY
+"$mail" context-upload "$cu_a" --tar "$work/cu-modes.tar" 2>diag.txt
+check "a tar with mode-000/0500 members is accepted" "0" "$?"
+check "its mode-000 file is readable in the bundle" "m" "$(cat "$cu_ctx/$cu_a/secret.whl" 2>/dev/null)"
+check "its 0500 directory is owner-writable in the bundle" "1" \
+    "$([[ -w "$cu_ctx/$cu_a/sub" && -x "$cu_ctx/$cu_a/sub" ]] && echo 1 || echo 0)"
+"$mail" context-upload "$cu_a" --tar "$work/cu-modes.tar" 2>diag.txt
+check "re-uploading over such a bundle exits 0" "0" "$?"
+"$mail" context-upload "$cu_a" --clear 2>diag.txt
+check "--clear removes such a bundle" "0 0" "$? $([[ -e "$cu_ctx/$cu_a" ]] && echo 1 || echo 0)"
+check "and no temp or set-aside directory is left behind" "" \
+    "$(find "$cu_ctx" -mindepth 1 -maxdepth 1 -name '.*' ! -name .lock)"
+
+# A closed thread spawns no seat: its upload is refused; --clear still works.
+mkdir -p "$FORK_SANDBOX_MAIL_ROOT/.postmaster/upstream-state"
+printf 'STATE=closed\nMSGID=x\n' > "$FORK_SANDBOX_MAIL_ROOT/.postmaster/upstream-state/$cu_a.env"
+out="$("$mail" context-upload "$cu_a" --tar "$work/cu-2.tar" 2>&1)"
+check "context-upload on a closed thread exits 1" "1" "$?"
+contains "that refusal says the thread is closed" "$out" "is closed"
+check "and writes no bundle" "0" "$([[ -e "$cu_ctx/$cu_a" ]] && echo 1 || echo 0)"
+"$mail" context-upload "$cu_a" --clear
+check "--clear on a closed thread exits 0" "0" "$?"
+printf 'STATE=open\nMSGID=y\n' > "$FORK_SANDBOX_MAIL_ROOT/.postmaster/upstream-state/$cu_a.env"
+"$mail" context-upload "$cu_a" --tar "$work/cu-2.tar" 2>diag.txt
+check "a reopened thread takes an upload again" "0" "$?"
+"$mail" context-upload "$cu_a" --clear
+
 refuses "context-upload on an unknown thread is refused" \
     "$mail" context-upload 0123456789abcdef --tar "$work/cu-2.tar"
 refuses "context-upload with a malformed thread id is refused" \
