@@ -1044,12 +1044,16 @@ lacks "the log never holds a key" "$(cat "$work/second.log")" "$K1"
 
 printf -- '-- server: records expire --\n'
 n1="$(nthreads)"
-touch -d '25 hours ago' "$idem_dir"/*.json
-check "a key past 24 h runs again" "200" \
+touch -d '71 hours ago' "$idem_dir"/*.json
+check "a key 3 days old still replays" "200" \
+    "$(API_HOSTPORT="127.0.0.1:$pport" xr "$tok/ci-kickoff" --tool mail --stdin hi --header "Idempotency-Key=$K1" -- "${send_argv[@]}")"
+check "... and nothing ran" "$n1" "$(nthreads)"
+touch -d '97 hours ago' "$idem_dir"/*.json
+check "a key past 4 days runs again" "200" \
     "$(API_HOSTPORT="127.0.0.1:$pport" xr "$tok/ci-kickoff" --tool mail --stdin hi --header "Idempotency-Key=$K1" -- "${send_argv[@]}")"
 check "... and made a thread" "$((n1 + 1))" "$(nthreads)"
-touch -d '25 hours ago' "$idem_dir"/*.json
-: > "$idem_dir/.tmp.leftover"; touch -d '25 hours ago' "$idem_dir/.tmp.leftover"
+touch -d '97 hours ago' "$idem_dir"/*.json
+: > "$idem_dir/.tmp.leftover"; touch -d '97 hours ago' "$idem_dir/.tmp.leftover"
 API_HOSTPORT="127.0.0.1:$pport" xr "$tok/ci-kickoff" --tool mail --stdin hi --header "Idempotency-Key=fresh-0123456789abcdef" -- "${send_argv[@]}" > /dev/null
 check "writing a record prunes the old ones, and old temp files" "1" "$(find "$idem_dir" -type f | wc -l)"
 

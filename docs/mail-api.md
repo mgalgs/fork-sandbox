@@ -223,9 +223,10 @@ those, as ever.
 - A request that dies before the verb completes (the 60 s kill, a crash of
   the server) leaves no record, and its retry runs the verb. A request that
   is refused (401, 403, 400, 413) never reaches the key.
-- Records older than 24 h are ignored, and deleted the next time the server
-  writes a record. A retry a day later could therefore run again; the client's
-  budget is minutes.
+- Records older than 4 days are ignored, and deleted the next time the
+  server writes a record. A retry later than that could therefore run
+  again. The CLI client's budget is minutes; a caller that resends an
+  unanswered request with one key must stop within 4 days.
 - Two requests with one key at once run the verb once: the second waits up
   to 30 s for the first, then answers with its record, or with 409 when the
   first has not finished (the client retries a 409). The lock is in the

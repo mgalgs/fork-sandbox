@@ -98,7 +98,7 @@ once it has COMPLETED (any 200), records its response; a later request with the
 same key and the same body is answered with that recorded response and the
 verb does not run again. The records are files under
 $FORK_SANDBOX_MAIL_ROOT/.postmaster/api-idempotency/, written atomically, so
-they survive a restart of this server; a record older than 24 h is ignored and
+they survive a restart of this server; a record older than 4 days is ignored and
 is pruned the next time a record is written. A request that dies before it
 completes (a kill, the 60 s timeout, a crash) leaves no record, so its retry
 runs. While one request holds a key, a second with that key waits up to 30 s
@@ -197,7 +197,9 @@ UPLOAD_CHUNK = 1024 * 1024
 DRAIN_SECONDS = 5
 IDEM_HEADER = "Idempotency-Key"
 IDEM_KEY_RE = re.compile(r"[A-Za-z0-9_-]{16,128}")
-IDEM_TTL = 24 * 3600
+# Must outlast the longest any caller resends one key; some resend an
+# unanswered send for up to three days.
+IDEM_TTL = 4 * 24 * 3600
 IDEM_WAIT = 30
 DEFAULT_MAIL_ROOT = "/var/tmp/claude-scratch/agent-mail"
 
