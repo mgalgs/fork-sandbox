@@ -2428,6 +2428,35 @@ indent_block() {
     done
 }
 
+# Emits one ConfigMap binaryData entry, `  <key>: "<base64>"`, for the text
+# on stdin, indented to sit under the per-run ConfigMap's `binaryData:`.
+# Every key whose content carries the operator's handoff, mail quoted into
+# it, or anything rendered around it goes through here instead of
+# indent_block: YAML's printable set excludes U+FFFF, most C0/C1 controls
+# and more, and kubectl's YAML 1.1 parser reads U+0085, U+2028 and U+2029
+# as line breaks, so such text in a block scalar either fails the whole
+# submit ("control characters are not allowed") or silently ends the
+# scalar early. binaryData mounts as a file holding the decoded bytes,
+# exactly like a data key, and base64 has no characters YAML can object to.
+#
+# Trailing newlines are normalized to exactly one (none for empty text):
+# that is what the block scalar's clip chomping gave the pod, so a plain
+# handoff's mounted file stays byte-identical to the block-scalar era.
+# Nothing else is touched -- CRs, controls and the rest arrive as sent.
+# The text passes through a shell variable, so a NUL byte is dropped, the
+# same as everywhere else this script holds the handoff (rendered_handoff).
+# The encoded value is one long line, as kubectl itself writes binaryData;
+# the yamllint comment exempts just that line from the line-length rule.
+binary_data_key() {
+    local key="$1" text
+    text="$(cat; printf X)"
+    text="${text%X}"
+    while [[ "$text" == *$'\n' ]]; do text="${text%$'\n'}"; done
+    [[ -n "$text" ]] && text+=$'\n'
+    printf '  # yamllint disable-line rule:line-length\n'
+    printf '  %s: "%s"\n' "$key" "$(printf '%s' "$text" | base64 | tr -d '\n')"
+}
+
 # Extracts the `nginx.conf` key from a rendered proxy ConfigMap's block
 # scalar (`nginx.conf: |`), reversing indent_block's 4-space indent. A blank
 # line in the block carries no indent of its own, so it is matched too.
@@ -2855,16 +2884,18 @@ k8s_probe_find_job() {
     printf '%s' "$job_name"
 }
 
-# Renders the four --review-loop-only ConfigMap keys: the review and fix
-# prompts, the flattened review skill, and the loop script itself. The
-# prompts are composed the same way handoff.md itself is -- preamble, then
+# Renders the two --review-loop-only binaryData keys, the review and fix
+# prompts (see binary_data_key: both embed the operator's handoff), and,
+# in render_review_loop_configmap_keys below, the two data keys: the
+# flattened review skill and the loop script itself. The prompts are
+# composed the same way handoff.md itself is -- preamble, then
 # body -- except with NO overlay in between: --prompts-dir is refused on
 # this path (see fork-sandbox.sh's --k8s flag refusals), so there is no
 # overlay to layer on. The body text comes from fs_emit_review_prompt_body /
 # fs_emit_fix_prompt_body in fork-sandbox-lib.sh, the exact functions
 # fork-sandbox.sh's own local --review-loop uses -- this function renders
 # no prompt prose of its own, only concatenates what those functions emit.
-# Indented 2 spaces to sit beside handoff.md as ConfigMap data keys.
+# Indented 2 spaces to sit beside handoff.md under binaryData.
 #
 # Each key's content is captured into a variable BEFORE the heredoc, and a
 # failed capture returns 1. A command substitution inside a heredoc body
@@ -2875,29 +2906,34 @@ k8s_probe_find_job() {
 # silently absent, a spec-less review and fix leg the commit that added the
 # handoff section exists to prevent. cmd_submit calls this inside its own
 # $(...), so returning 1 here makes its
-# review_loop_configmap_keys=... assignment fail under set -e, the same
+# review_loop_prompt_keys=... assignment fail under set -e, the same
 # guarantee the local path gets from its { ...; } > file block.
-render_review_loop_configmap_keys() {
+render_review_loop_prompt_keys() {
     local pod_clone_dir="$1" pod_inbox_dir="$2" pod_skill_dir="$3" pod_verdict_file="$4"
-    local branch="$5" base_sha="$6" review_skill_src="$7" review_loop_sh="$8"
-    local pod_outbox_dir="$9" outbox_max_bytes="${10}" handoff_file="${11}"
-    local review_prompt fix_prompt_header review_skill review_loop
+    local branch="$5" base_sha="$6"
+    local pod_outbox_dir="$7" outbox_max_bytes="$8" handoff_file="$9"
+    local review_prompt fix_prompt_header
     review_prompt="$({ fs_emit_prompt_preamble "$pod_clone_dir" "$pod_inbox_dir" pi gated "$pod_outbox_dir" pod \
         "$outbox_max_bytes"
       fs_emit_review_prompt_body "$branch" "$base_sha" "$pod_skill_dir" \
-          "$pod_verdict_file" "$pod_inbox_dir" "$handoff_file"; } | indent_block)" \
+          "$pod_verdict_file" "$pod_inbox_dir" "$handoff_file"; } \
+        | binary_data_key review-prompt.md)" \
         || return 1
     fix_prompt_header="$({ fs_emit_prompt_preamble "$pod_clone_dir" "$pod_inbox_dir" pi gated "$pod_outbox_dir" pod \
         "$outbox_max_bytes"
-      fs_emit_fix_prompt_body "$branch" "$base_sha" "$handoff_file"; } | indent_block)" \
+      fs_emit_fix_prompt_body "$branch" "$base_sha" "$handoff_file"; } \
+        | binary_data_key fix-prompt-header.md)" \
         || return 1
+    printf '%s\n%s\n' "$review_prompt" "$fix_prompt_header"
+}
+
+# The two --review-loop-only data keys: repo files, no handoff text.
+render_review_loop_configmap_keys() {
+    local review_skill_src="$1" review_loop_sh="$2"
+    local review_skill review_loop
     review_skill="$(indent_block < "$review_skill_src")" || return 1
     review_loop="$(indent_block < "$review_loop_sh")" || return 1
     cat <<KEYS
-  review-prompt.md: |
-$review_prompt
-  fix-prompt-header.md: |
-$fix_prompt_header
   code-review-portable-skill.md: |
 $review_skill
   review-loop.sh: |
@@ -2947,24 +2983,31 @@ KEYS
 }
 
 # The three refresh-loop ConfigMap keys: the shared refresh.sh the pod's
-# entrypoint sources, the continuation header (everything in handoff.md
-# before the operator's own text), and the operator's handoff verbatim (the
-# "original brief" every continuation prompt restates). Indented like
-# render_claude_configmap_keys; refresh.sh's lines stay <= 96 columns so the
-# 4-column indent fits the YAML line limit.
+# entrypoint sources (a data key, rendered by render_refresh_configmap_keys;
+# indented like render_claude_configmap_keys; its lines stay <= 96 columns
+# so the 4-column indent fits the YAML line limit), and the two binaryData
+# keys render_refresh_prompt_keys renders: the continuation header
+# (everything in handoff.md before the operator's own text) and the
+# operator's handoff verbatim (the "original brief" every continuation
+# prompt restates). Both carry handoff-derived text, so both go through
+# binary_data_key.
 #
-# handoff-original.md's trailing newlines are normalized to exactly one (the
-# block scalar's clip chomping); accepted, so nothing here preserves them.
+# handoff-original.md's trailing newlines are normalized to exactly one
+# (binary_data_key, matching the old block scalar's clip chomping);
+# accepted, so nothing here preserves them.
 render_refresh_configmap_keys() {
-    local refresh_src="$1" header_text="$2" handoff_src="$3"
+    local refresh_src="$1"
     cat <<KEYS
   refresh.sh: |
 $(indent_block < "$refresh_src")
-  continuation-header.md: |
-$(printf '%s' "$header_text" | indent_block)
-  handoff-original.md: |
-$(indent_block < "$handoff_src")
 KEYS
+}
+
+render_refresh_prompt_keys() {
+    local header_text="$1" handoff_src="$2" header_key original_key
+    header_key="$(printf '%s' "$header_text" | binary_data_key continuation-header.md)" || return 1
+    original_key="$(binary_data_key handoff-original.md < "$handoff_src")" || return 1
+    printf '%s\n%s\n' "$header_key" "$original_key"
 }
 
 # The --context-ro-only handoff.md section, appended after the shared
@@ -8391,12 +8434,14 @@ CENV
     # newline so embedding an EMPTY string here changes nothing about the
     # no-review-loop render below -- see render_review_loop_configmap_keys's
     # own header for why the keys carry no prompt prose of their own.
-    local review_loop_configmap_keys="" review_loop_env=""
+    local review_loop_configmap_keys="" review_loop_prompt_keys="" review_loop_env=""
     if (( review_loop_cap > 0 )); then
-        review_loop_configmap_keys=$'\n'"$(render_review_loop_configmap_keys \
+        review_loop_prompt_keys=$'\n'"$(render_review_loop_prompt_keys \
             "$pod_clone_dir" "$POD_INBOX_DIR" "$POD_SKILL_DIR" "$POD_VERDICT_FILE" \
-            "$branch" "$base_sha" "$review_skill_src" "$review_loop_sh" "$POD_OUTBOX_DIR" \
+            "$branch" "$base_sha" "$POD_OUTBOX_DIR" \
             "$outbox_max_bytes" "$handoff_file")"
+        review_loop_configmap_keys=$'\n'"$(render_review_loop_configmap_keys \
+            "$review_skill_src" "$review_loop_sh")"
         review_loop_env=$'\n'"$(render_review_loop_env "$review_loop_cap" "$base_sha")"
     fi
 
@@ -8769,8 +8814,8 @@ CENV
     # independent render. A trailing sentinel byte survives command
     # substitution's trailing-newline stripping and is peeled back off, so
     # the archive retains blank lines at the end of the operator's handoff.
-    # The ConfigMap's enclosing pipeline strips those newlines before YAML's
-    # clip chomping gives the pod one trailing newline.
+    # The ConfigMap copy (binary_data_key) normalizes those newlines to
+    # exactly one, as the old YAML block scalar's clip chomping did.
     # The part before the separator is also the continuation header the pod's
     # refresh loop re-sends on every continuation leg, so it is rendered on
     # its own by the same calls (never string-split back out of the whole).
@@ -8793,14 +8838,15 @@ CENV
 
     # The refresh loop's three ConfigMap keys, present only when refresh is
     # enabled -- see render_refresh_configmap_keys. The header keeps its own
-    # trailing newlines (indent_block/YAML clip them to one), which is all
+    # trailing newlines (binary_data_key clips them to one), which is all
     # fs_refresh_build_prompt needs.
-    local refresh_configmap_keys=""
+    local refresh_configmap_keys="" refresh_prompt_keys=""
     if [[ "$refresh_enabled" == 1 ]]; then
         [[ -r "$refresh_sh" ]] \
             || { echo "Error: $refresh_sh is missing or unreadable." >&2; exit 1; }
-        refresh_configmap_keys=$'\n'"$(render_refresh_configmap_keys \
-            "$refresh_sh" "$continuation_header" "$handoff_file")"
+        refresh_configmap_keys=$'\n'"$(render_refresh_configmap_keys "$refresh_sh")"
+        refresh_prompt_keys=$'\n'"$(render_refresh_prompt_keys \
+            "$continuation_header" "$handoff_file")"
     fi
 
     # leg-loop.sh is shipped in the ConfigMap unconditionally (like
@@ -9050,6 +9096,11 @@ VYAML
 )"
     fi
 
+    # handoff.md under binaryData -- see binary_data_key. Captured before
+    # the heredoc so a failure stops the submit instead of reaching cat.
+    local handoff_binary_key
+    handoff_binary_key="$(printf '%s' "$rendered_handoff" | binary_data_key handoff.md)"
+
     local job_rendered rendered
     job_rendered="$(cat <<EOF
 ---
@@ -9075,9 +9126,9 @@ $(indent_block < "$context_extract_sh")
 $(indent_block < "$leg_loop_sh")
   browser.sh: |
 $(printf 'FORK_SANDBOX_BROWSER=%q\n' "${FORK_SANDBOX_BROWSER:-auto}" | indent_block)
-$(declare -f fs_detect_pod_browser fs_emit_browser_section fs_expand_browser_prompt | sed 's/[[:blank:]]*$//' | indent_block)
-  handoff.md: |
-$(printf '%s' "$rendered_handoff" | indent_block)${review_loop_configmap_keys}${claude_configmap_keys}${refresh_configmap_keys}${services_env_configmap_key}${service_ready_configmap_key}${pi_agent_settings_configmap_key}
+$(declare -f fs_detect_pod_browser fs_emit_browser_section fs_expand_browser_prompt | sed 's/[[:blank:]]*$//' | indent_block)${review_loop_configmap_keys}${claude_configmap_keys}${refresh_configmap_keys}${services_env_configmap_key}${service_ready_configmap_key}${pi_agent_settings_configmap_key}
+binaryData:
+${handoff_binary_key}${review_loop_prompt_keys}${refresh_prompt_keys}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -9258,8 +9309,8 @@ EOF
     # handoff-original.md split (scripts/fork-sandbox.sh): handoff.md is
     # the rendered prompt captured above as $rendered_handoff, while
     # handoff-original.md is the operator's raw file, unrendered. The
-    # archive preserves trailing newlines; YAML clip chomping means the pod
-    # receives the ConfigMap form with exactly one trailing newline.
+    # archive preserves trailing newlines; the pod receives the ConfigMap
+    # form (binary_data_key) with exactly one trailing newline.
     # Written now rather than left for cmd_collect to read later: the
     # caller may edit or remove the original while the run is in flight.
     #

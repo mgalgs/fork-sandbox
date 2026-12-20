@@ -664,11 +664,12 @@ takes: `mktemp -d` under the same
   it is folded into a row that did not exist. It no longer is --
   `fork-sandbox.sh --k8s` forwards it unchanged to `fork-sandbox-k8s.sh
   run`, which threads it to `submit`.
-- `handoff.md` -- the pre-YAML rendered prompt, captured **at submit time**:
+- `handoff.md` -- the rendered prompt, captured **at submit time**:
   the prompt `record` hashes and archives, matching the local run-log
   contract. Its Browser section is a marker until the pod expands it (see
-  below). The ConfigMap's YAML clip chomping can normalize multiple
-  terminal newlines before the pod receives the prompt. It is not read again
+  below). The pod receives the same bytes, except that multiple terminal
+  newlines are normalized to one (see "The prompt's carrier" below for
+  how it gets there). It is not read again
   later, so the caller may edit or remove the original while the run is in
   flight.
 - `handoff-original.md` -- the operator's raw handoff file, also captured at
@@ -3390,6 +3391,21 @@ read-only alongside the entrypoint and egress-gate scripts and read on pi's
 stdin. This is the "small data needed at start" case the original design
 flagged as the natural first use of a gated-input mechanism, applied directly
 rather than waiting for a general `--copy-files`.
+
+Every key that carries handoff text (`handoff.md`, `review-prompt.md`,
+`fix-prompt-header.md`, `continuation-header.md` and
+`handoff-original.md`) sits under the ConfigMap's `binaryData`, base64
+encoded, not under `data` as a YAML block scalar. A handoff can quote
+mail, and mail can hold characters YAML rejects (U+FFFF, most C0/C1
+controls) or that kubectl's YAML 1.1 parser treats as line breaks (U+0085,
+U+2028, U+2029). In a block scalar those fail the submit or quietly cut the
+key short. A `binaryData` key mounts as a file holding the decoded bytes,
+just as a `data` key does, so the pod reads exactly what was rendered. The
+one normalization is deliberate: trailing newlines become exactly one,
+which is what the old block scalar's clip chomping gave the pod, so a plain
+handoff's mounted file is unchanged. Scripts the repo ships stay in `data`.
+Base64 is about a third larger than the text it encodes, and the whole
+ConfigMap must stay under Kubernetes' 1 MiB object limit.
 
 **The pod does not provision itself the way the original design assumed.**
 There is no install step, because there is no egress to install anything

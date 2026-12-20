@@ -538,6 +538,39 @@ refuses() {
     if (( rc != 0 )) && [[ "$out" == *"$needle"* ]]; then ok "$label"; else no "$label" "status $rc: $out"; fi
 }
 newdir() { mktemp -d; }
+# configmap_binary_key KEY FILE|- prints one binaryData key of a rendered
+# manifest, decoded -- the bytes the pod's mounted file holds. Handoff-
+# derived keys (handoff.md, the review/fix prompts, the refresh loop's
+# continuation-header.md and handoff-original.md) ship as binaryData; see
+# binary_data_key in fork-sandbox-k8s.sh. awk + base64 only, so it needs
+# no YAML library. Exits 3 when the key is absent.
+configmap_binary_key() {
+    local b64
+    b64="$(awk -v k="  $1: " '
+        /^binaryData:$/ { on = 1; next }
+        on && /^[^ ]/ { on = 0 }
+        on && index($0, k) == 1 { v = substr($0, length(k) + 1); gsub(/"/, "", v); print v; f = 1; exit }
+        END { exit !f }' "$2")" || return 3
+    base64 -d <<< "$b64"
+}
+# decoded_manifest [FILE] prints a rendered manifest with every binaryData
+# entry decoded back into a `  key: |` block, 4-space indented, and the
+# yamllint comment above it dropped -- the text-level view of what the pod
+# reads, for checks that grep prompt prose out of a whole render.
+decoded_manifest() {
+    local line on=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == binaryData: ]]; then on=1; printf '%s\n' "$line"; continue; fi
+        (( on )) && [[ "$line" != " "* ]] && on=0
+        if (( on )) && [[ "$line" == "  # yamllint disable-line rule:line-length" ]]; then continue; fi
+        if (( on )) && [[ "$line" =~ ^\ \ ([^\ :]+):\ \"([A-Za-z0-9+/=]*)\"$ ]]; then
+            printf '  %s: |\n' "${BASH_REMATCH[1]}"
+            base64 -d <<< "${BASH_REMATCH[2]}" | sed 's/^./    &/'
+        else
+            printf '%s\n' "$line"
+        fi
+    done < "${1:-/dev/stdin}"
+}
 # yamllint finds its config by searching the cwd upward, so a bare call
 # lints against the defaults (80 columns) when the suite runs from outside
 # the repo. Pin the repo's .yamllint unless a call names its own config.
@@ -1357,10 +1390,10 @@ if command -v yamllint >/dev/null 2>&1; then
     if [[ -z "$out" ]]; then ok "yamllint: submit --dry-run piped through stdin"; else no "yamllint: submit --dry-run piped through stdin" "$out"; fi
 fi
 if grep -q '%%FORK_SANDBOX_POD_BROWSER%%' \
-        <(sed -n '/^  handoff.md: |$/,/^---$/p' "$submit_out") \
+        <(configmap_binary_key handoff.md "$submit_out") \
     && grep -q '^  browser.sh: |$' "$submit_out" \
     && ! grep -q 'No browser is available in this sandbox' \
-        <(sed -n '/^  handoff.md: |$/,/^---$/p' "$submit_out"); then
+        <(configmap_binary_key handoff.md "$submit_out"); then
     ok "k8s handoff defers browser detection to the pod"
 else
     no "k8s handoff defers browser detection to the pod" "$submit_out"
@@ -1667,8 +1700,8 @@ check "storage limit alone omits the default request" \
 # Everything outside the agent container's own stanza is unchanged.
 # The prompt's memory-limit line names the limit, so it differs too.
 check "the rest of the Job renders identically with the keys set" \
-    "$(grep -v -e '^ *limits:$' -e '^ *\(cpu\|memory\): "' -e 'This container has a memory limit of' <<< "$agent_res_all_out")" \
-    "$(agent_res_render "$config_dir" | grep -v 'This container has a memory limit of')"
+    "$(decoded_manifest <<< "$agent_res_all_out" | grep -v -e '^ *limits:$' -e '^ *\(cpu\|memory\): "' -e 'This container has a memory limit of')" \
+    "$(agent_res_render "$config_dir" | decoded_manifest | grep -v 'This container has a memory limit of')"
 
 # The built-in LimitRange constants the early check uses must be the manifest's.
 check "the early limit check's ceiling is the LimitRange max in the manifest" \
@@ -2074,7 +2107,7 @@ printf '\n== submit: handoff.md names the agent container'"'"'s memory limit ==\
 # The limit the section names is the one the Job renders: --agent-resources
 # over k8s.env over the LimitRange default.
 ml_handoff_limit() {
-    sed -n '/^  handoff.md: |$/,/^---$/p' <<< "$1" \
+    configmap_binary_key handoff.md - <<< "$1" \
         | grep -o 'This container has a memory limit of [^.]*\.' | sed 's/.* of //; s/\.$//' | paste -sd' '
 }
 check "handoff.md: no limit set names the LimitRange default" \
@@ -2717,25 +2750,28 @@ done
 # gated-egress blocks, must carry an "Operator inbox" section naming
 # /work/inbox, must NOT claim that directory is read-only (it is not, in a
 # pod -- see docs/kubernetes-runs.md), and must still carry the operator's
-# own handoff text after the preamble.
-if grep -q '/work/clone' "$submit_out"; then
+# own handoff text after the preamble. Checked in the decoded handoff.md
+# key itself (binaryData), not anywhere in the render.
+submit_handoff_md="$(newdir)/submit-handoff.md"; tmpdirs+=("$(dirname "$submit_handoff_md")")
+configmap_binary_key handoff.md "$submit_out" > "$submit_handoff_md" || true
+if grep -q '/work/clone' "$submit_handoff_md"; then
     ok "rendered handoff.md preamble names the pod's clone path"
 else
     no "rendered handoff.md preamble names the pod's clone path" "not found in $submit_out"
 fi
-if grep -q "egress is gated to the model proxy" "$submit_out"; then
+if grep -q "egress is gated to the model proxy" "$submit_handoff_md"; then
     ok "rendered handoff.md preamble includes the gated-egress block"
 else
     no "rendered handoff.md preamble includes the gated-egress block" \
         "not found in $submit_out"
 fi
-if grep -q '## Operator inbox' "$submit_out"; then
+if grep -q '## Operator inbox' "$submit_handoff_md"; then
     ok "rendered handoff.md includes the operator inbox section"
 else
     no "rendered handoff.md includes the operator inbox section" \
         "not found in $submit_out"
 fi
-if grep -q '/work/inbox' "$submit_out"; then
+if grep -q '/work/inbox' "$submit_handoff_md"; then
     ok "rendered handoff.md preamble names the pod's inbox path"
 else
     no "rendered handoff.md preamble names the pod's inbox path" "not found in $submit_out"
@@ -2744,19 +2780,19 @@ fi
 # contains the substring 'mounted read-only', so this checks for the old,
 # unqualified claim exactly -- the sentence a local run's rendered preamble
 # still carries unchanged.
-if grep -qF 'The directory is mounted read-only.' "$submit_out"; then
+if grep -qF 'The directory is mounted read-only.' "$submit_handoff_md"; then
     no "rendered handoff.md does not claim the pod inbox is read-only" \
         "found the unqualified read-only claim in $submit_out"
 else
     ok "rendered handoff.md does not claim the pod inbox is read-only"
 fi
-if grep -qF 'not mounted read-only' "$submit_out"; then
+if grep -qF 'not mounted read-only' "$submit_handoff_md"; then
     ok "rendered handoff.md tells the agent the pod inbox is writable"
 else
     no "rendered handoff.md tells the agent the pod inbox is writable" \
         "not found in $submit_out"
 fi
-if grep -q 'Do the thing.' "$submit_out"; then
+if grep -q 'Do the thing.' "$submit_handoff_md"; then
     ok "rendered handoff.md still carries the operator's own handoff text"
 else
     no "rendered handoff.md still carries the operator's own handoff text" \
@@ -2766,13 +2802,13 @@ fi
 # that prefixes both the pod's coding-leg handoff.md and every continuation
 # prompt it re-sends: a leg that edits has no verdict file to fall back on,
 # so it gets the headless warning spelled out for commits instead.
-if grep -q "wakes you later to deliver a background command" "$submit_out"; then
+if grep -q "wakes you later to deliver a background command" "$submit_handoff_md"; then
     ok "rendered handoff.md warns nothing wakes a headless leg for a background result"
 else
     no "rendered handoff.md warns nothing wakes a headless leg for a background result" \
         "not found in $submit_out"
 fi
-if grep -q "Only committed work leaves the sandbox" "$submit_out"; then
+if grep -q "Only committed work leaves the sandbox" "$submit_handoff_md"; then
     ok "rendered handoff.md says only committed work leaves the sandbox"
 else
     no "rendered handoff.md says only committed work leaves the sandbox" \
@@ -5798,7 +5834,8 @@ check "claude default: REFRESH_CONTEXT_WINDOW is 1000000" "1000000" \
 check "claude default: REFRESH_CEILING_TOKENS is 800000 (0.8 of 1M)" "800000" \
     "$(refresh_env_val REFRESH_CEILING_TOKENS "$refresh_default_out")"
 for key in refresh.sh continuation-header.md handoff-original.md; do
-    if grep -qx "  $key: |" <<< "$refresh_default_out"; then
+    if grep -qx "  $key: |" <<< "$refresh_default_out" \
+        || configmap_binary_key "$key" - <<< "$refresh_default_out" >/dev/null; then
         ok "claude default: ConfigMap carries $key"
     else
         no "claude default: ConfigMap carries $key" "not found"
@@ -5813,6 +5850,7 @@ fi
 # rendered text BEFORE the separator, so header + separator + original is
 # exactly the handoff.md key.
 refresh_key_body() {
+    configmap_binary_key "$1" - <<< "$2" && return
     awk -v k="  $1: |" '
         $0 == k { on = 1; next }
         on && /^  [a-z][a-z.-]*: / { exit }
@@ -5839,14 +5877,100 @@ if command -v yamllint >/dev/null 2>&1; then
         printf '%s\n' '---' 'data:'
         awk '$0 == "  refresh.sh: |" { on = 1 }
              on && /^  [a-z][a-z.-]*: / && $0 != "  refresh.sh: |" { exit }
+             on && /^[^ ]/ { exit }
              on { print }' <<< "$refresh_default_out"
     } > "$refresh_keys_yaml"
     out="$(yamllint -d "{extends: default, rules: {line-length: {max: 100}}}" "$refresh_keys_yaml" 2>&1)"
     if [[ -z "$out" ]]; then ok "yamllint: refresh.sh ConfigMap key with line-length enabled"
     else no "yamllint: refresh.sh ConfigMap key with line-length enabled" "$out"; fi
 fi
+printf '\n== submit: handoff text YAML cannot carry reaches the pod byte for byte ==\n'
+# Mail quoted into a handoff can hold characters YAML's printable set
+# excludes (U+FFFF, C0 controls) and characters kubectl's YAML 1.1 parser
+# treats as line breaks (U+0085, U+2028), which used to end a block scalar
+# early or fail the whole submit with "control characters are not allowed".
+# Every ConfigMap key that carries handoff-derived text ships as base64
+# binaryData instead, so the manifest parses and the pod gets the exact
+# bytes.
+unsafe_handoff="$(newdir)/unsafe-handoff.md"; tmpdirs+=("$(dirname "$unsafe_handoff")")
+printf 'Quoted mail: [\xef\xbf\xbf] [\xe2\x80\xa8] [\xc2\x85] [\x01]\n  indented line\n\ndone.\n' \
+    > "$unsafe_handoff"
+unsafe_dir="$(newdir)"; tmpdirs+=("$unsafe_dir")
+# The bytes each key must decode to: the operator's file itself, and the
+# rendered handoff.md, which ends with the separator and that same file.
+cp -- "$unsafe_handoff" "$unsafe_dir/expect-original"
+{ printf '\n---\n\n'; cat -- "$unsafe_handoff"; } > "$unsafe_dir/expect-tail"
+unsafe_ok=true
+for unsafe_args in "--harness claude" "--harness pi --review-loop 1"; do
+    unsafe_out="$unsafe_dir/render-${unsafe_args//[^a-z0-9]/_}.yaml"
+    # shellcheck disable=SC2086 # unsafe_args is a deliberate word list
+    if ! HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" "$k8s_sh" submit --dry-run \
+            --branch fs-k8s-test-branch --model sonnet $unsafe_args \
+            "$proj_dir" "$unsafe_handoff" > "$unsafe_out" 2>"$unsafe_dir/err"; then
+        no "unsafe handoff ($unsafe_args): submit --dry-run exits 0" "$(cat "$unsafe_dir/err")"
+        unsafe_ok=false
+        continue
+    fi
+    ok "unsafe handoff ($unsafe_args): submit --dry-run exits 0"
+    if ! python3 -c 'import yaml' 2>/dev/null; then
+        printf '  SKIP  unsafe handoff: no PyYAML to parse the manifest with\n'
+    elif out="$(python3 -I -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d]
+cm = [d for d in docs if d.get("kind") == "ConfigMap"
+      and d["metadata"]["name"].endswith("-scripts")][0]
+assert "handoff.md" in cm["binaryData"] and "handoff.md" not in cm["data"]
+' "$unsafe_out" 2>&1)"; then
+        ok "unsafe handoff ($unsafe_args): the rendered manifest parses as YAML"
+    else
+        no "unsafe handoff ($unsafe_args): the rendered manifest parses as YAML" "$out"
+    fi
+    if command -v yamllint >/dev/null 2>&1; then
+        # line-length off, as for the other claude renders: lib.sh's own
+        # long lines are not what this check is about.
+        out="$(yamllint -d "{extends: default, rules: {line-length: disable}}" "$unsafe_out" 2>&1)"
+        if [[ -z "$out" ]]; then ok "unsafe handoff ($unsafe_args): yamllint"
+        else no "unsafe handoff ($unsafe_args): yamllint" "$out"; fi
+    fi
+    configmap_binary_key handoff.md "$unsafe_out" > "$unsafe_dir/handoff.md" || true
+    tail_len="$(wc -c < "$unsafe_dir/expect-tail")"
+    if [[ -s "$unsafe_dir/handoff.md" ]] \
+        && cmp -s <(tail -c "$tail_len" "$unsafe_dir/handoff.md") "$unsafe_dir/expect-tail"; then
+        ok "unsafe handoff ($unsafe_args): decoded handoff.md ends with the exact input bytes"
+    else
+        no "unsafe handoff ($unsafe_args): decoded handoff.md ends with the exact input bytes" \
+            "$(tail -c "$tail_len" "$unsafe_dir/handoff.md" | od -c | head -n 8)"
+    fi
+done
+if $unsafe_ok; then
+    claude_unsafe="$unsafe_dir/render-__harness_claude.yaml"
+    configmap_binary_key handoff-original.md "$claude_unsafe" > "$unsafe_dir/original" || true
+    if cmp -s "$unsafe_dir/original" "$unsafe_dir/expect-original"; then
+        ok "unsafe handoff: decoded handoff-original.md equals the input bytes"
+    else
+        no "unsafe handoff: decoded handoff-original.md equals the input bytes" \
+            "$(od -c "$unsafe_dir/original" | head -n 8)"
+    fi
+    if configmap_binary_key continuation-header.md "$claude_unsafe" > "$unsafe_dir/header" \
+        && configmap_binary_key handoff.md "$claude_unsafe" > "$unsafe_dir/handoff.md" \
+        && cmp -s <(cat "$unsafe_dir/header"; printf '\n---\n\n'; cat "$unsafe_handoff") \
+            "$unsafe_dir/handoff.md"; then
+        ok "unsafe handoff: handoff.md is continuation-header.md + separator + input bytes"
+    else
+        no "unsafe handoff: handoff.md is continuation-header.md + separator + input bytes"
+    fi
+    rl_unsafe="$unsafe_dir/render-__harness_pi___review_loop_1.yaml"
+    for key in review-prompt.md fix-prompt-header.md; do
+        configmap_binary_key "$key" "$rl_unsafe" > "$unsafe_dir/$key" || true
+        if grep -qF -- "$(head -n 1 "$unsafe_handoff")" "$unsafe_dir/$key"; then
+            ok "unsafe handoff: decoded $key carries the input's exact bytes"
+        else
+            no "unsafe handoff: decoded $key carries the input's exact bytes" "not found"
+        fi
+    done
+fi
 refresh_off_out="$(refresh_dry --harness claude --refresh-at 0)"
-for pat in '- name: REFRESH_THRESHOLD_TOKENS' '- name: REFRESH_MAX' '- name: REFRESH_CEILING_TOKENS' '  refresh.sh: |' '  continuation-header.md: |' '  handoff-original.md: |'; do
+for pat in '- name: REFRESH_THRESHOLD_TOKENS' '- name: REFRESH_MAX' '- name: REFRESH_CEILING_TOKENS' '  refresh.sh: |' '  continuation-header.md: ' '  handoff-original.md: '; do
     if grep -qF -- "$pat" <<< "$refresh_off_out"; then
         no "--refresh-at 0: no '$pat' in the render" "found"
     else
@@ -6933,6 +7057,7 @@ printf '\n== fork-sandbox-k8s.sh submit --dry-run --review-loop N ==\n'
 # / fs_emit_fix_prompt_body produce directly.
 extract_configmap_key() {
     local key="$1" file="$2"
+    configmap_binary_key "$key" "$file" && return
     awk -v k="  ${key}: |" '
         $0 == k { flag=1; next }
         flag && (length($0)==0 || substr($0,1,4)=="    ") { print substr($0,5); next }
@@ -6974,12 +7099,13 @@ fi
 # Item: the four review-loop-only ConfigMap keys render with the flag, and
 # render in NONE of the earlier no-flag submit_out.
 for key in review-prompt.md fix-prompt-header.md code-review-portable-skill.md review-loop.sh; do
-    if grep -qF "  $key: |" "$rl_submit_out"; then
+    if grep -qF "  $key: |" "$rl_submit_out" \
+        || configmap_binary_key "$key" "$rl_submit_out" >/dev/null; then
         ok "submit --review-loop renders the $key ConfigMap key"
     else
         no "submit --review-loop renders the $key ConfigMap key" "not found in $rl_submit_out"
     fi
-    if grep -qF "  $key: |" "$submit_out"; then
+    if grep -qF "  $key: " "$submit_out"; then
         no "submit without --review-loop renders no $key ConfigMap key" "found in $submit_out"
     else
         ok "submit without --review-loop renders no $key ConfigMap key"
@@ -7055,7 +7181,7 @@ esac
 check "fix-prompt-header.md ends with the findings paragraph, after the handoff" \
     "one out." "$(printf '%s\n' "$actual_rl_fix_header" | tail -n 1)"
 
-# Item: render_review_loop_configmap_keys fails rather than swallows an
+# Item: render_review_loop_prompt_keys fails rather than swallows an
 # emitter failure. A $(...) inside a heredoc body hands its exit status to
 # cat, not to the caller, so the function must capture each key's content
 # into a variable first and return 1 on failure -- without that, a handoff
@@ -7065,30 +7191,29 @@ check "fix-prompt-header.md ends with the findings paragraph, after the handoff"
 # review and fix leg, and the submit would go ahead. Extract both functions
 # from the k8s script's own source and drive the render directly, the same
 # function-extraction this suite uses for the entrypoint's run_pi_coding_leg.
-rlrender_fn="$(sed -n -e '/^indent_block() {/,/^}/p' \
-    -e '/^render_review_loop_configmap_keys() {/,/^}/p' "$k8s_sh")"
+rlrender_fn="$(sed -n -e '/^binary_data_key() {/,/^}/p' \
+    -e '/^render_review_loop_prompt_keys() {/,/^}/p' "$k8s_sh")"
 rlrender_fn_file="$(newdir)/rl-render.sh"; tmpdirs+=("$(dirname "$rlrender_fn_file")")
 if [[ -n "$rlrender_fn" ]]; then
     printf '%s\n' 'set -euo pipefail' \
         "source \"$lib_sh\"" \
         "$rlrender_fn" \
-        'render_review_loop_configmap_keys "$@"' > "$rlrender_fn_file"
-    ok "indent_block and render_review_loop_configmap_keys are standalone functions in the k8s script"
+        'render_review_loop_prompt_keys "$@"' > "$rlrender_fn_file"
+    ok "binary_data_key and render_review_loop_prompt_keys are standalone functions in the k8s script"
 else
-    no "indent_block and render_review_loop_configmap_keys are standalone functions in the k8s script" \
+    no "binary_data_key and render_review_loop_prompt_keys are standalone functions in the k8s script" \
         "function not found in $k8s_sh"
 fi
 rlrender_missing_handoff="$(newdir)/gone-handoff.md"
 if out="$(bash "$rlrender_fn_file" \
         /work/clone /work/inbox /work/skills/code-review-portable \
         /work/clone/.git/review-verdict.md fs-k8s-test-rl-branch "$proj_base_sha" \
-        "$repo_dir/skills/code-review-portable/SKILL.md" "$review_loop_sh" \
         /work/outbox "" "$rlrender_missing_handoff" \
         2>"$k8s_test_tmp"/fs-k8s-test-rlrender.err)"; then
-    no "render_review_loop_configmap_keys fails on a missing handoff" \
+    no "render_review_loop_prompt_keys fails on a missing handoff" \
         "exited 0; output starts: $(head -n 3 <<< "$out")"
 else
-    ok "render_review_loop_configmap_keys fails on a missing handoff"
+    ok "render_review_loop_prompt_keys fails on a missing handoff"
 fi
 if grep -q "missing or unreadable at prompt-build time" "$k8s_test_tmp"/fs-k8s-test-rlrender.err; then
     ok "the missing-handoff failure names the prompt-build-time guarantee"
@@ -7099,15 +7224,15 @@ fi
 if out="$(bash "$rlrender_fn_file" \
         /work/clone /work/inbox /work/skills/code-review-portable \
         /work/clone/.git/review-verdict.md fs-k8s-test-rl-branch "$proj_base_sha" \
-        "$repo_dir/skills/code-review-portable/SKILL.md" "$review_loop_sh" \
         /work/outbox "" "$handoff_file" 2>/dev/null)"; then
-    ok "render_review_loop_configmap_keys exits 0 with a readable handoff"
+    ok "render_review_loop_prompt_keys exits 0 with a readable handoff"
 else
-    no "render_review_loop_configmap_keys exits 0 with a readable handoff" \
+    no "render_review_loop_prompt_keys exits 0 with a readable handoff" \
         "$(cat "$k8s_test_tmp"/fs-k8s-test-rlrender.err)"
 fi
-if [[ "$out" == *"  review-prompt.md: |"* && "$out" == *"  fix-prompt-header.md: |"* \
-    && "$out" == *"Do the thing."* ]]; then
+if configmap_binary_key review-prompt.md - <<< "binaryData:"$'\n'"$out" >/dev/null \
+    && [[ "$(configmap_binary_key fix-prompt-header.md - <<< "binaryData:"$'\n'"$out")" \
+        == *"Do the thing."* ]]; then
     ok "the successful render carries both prompt keys and the embedded handoff"
 else
     no "the successful render carries both prompt keys and the embedded handoff" \
@@ -7118,8 +7243,8 @@ rm -f "$k8s_test_tmp"/fs-k8s-test-rlrender.err
 # Item: the rendered review prompt names the POD's paths, never a host path
 # -- proof this run's clone-under-/var/tmp and the operator's real project
 # path never leak into a prompt a model on the internet is about to read.
-if grep -qF '/work/skills/code-review-portable' "$rl_submit_out" \
-    && grep -qF '/work/clone/.git/review-verdict.md' "$rl_submit_out"; then
+if grep -qF '/work/skills/code-review-portable' <(decoded_manifest "$rl_submit_out") \
+    && grep -qF '/work/clone/.git/review-verdict.md' <(decoded_manifest "$rl_submit_out"); then
     ok "rendered review prompt names the pod's skill and verdict paths"
 else
     no "rendered review prompt names the pod's skill and verdict paths" \
@@ -7245,7 +7370,7 @@ check_outbox_max_render() {
     else
         no "$label: OUTBOX_MAX_BYTES=$expected_bytes in the Job spec" "not found in $out"
     fi
-    if grep -qF "$expected_mib MiB budget" "$out"; then
+    if grep -qF "$expected_mib MiB budget" <(decoded_manifest "$out"); then
         ok "$label: preamble states $expected_mib MiB budget"
     else
         no "$label: preamble states $expected_mib MiB budget" "not found in $out"
@@ -7349,7 +7474,7 @@ if FORK_SANDBOX_CONFIG_DIR="$config_dir" "$k8s_sh" submit --dry-run \
 else
     no "submit --review-loop 2 --outbox-max 512K exits 0" "$(cat "$k8s_test_tmp"/fs-k8s-test-om-rl.err)"
 fi
-om_rl_mib_count="$(grep -c '0 MiB budget' "$om_rl_out" || true)"
+om_rl_mib_count="$(grep -c '0 MiB budget' <(decoded_manifest "$om_rl_out") || true)"
 check "--review-loop + --outbox-max 512K: all three preambles (handoff.md, review-prompt.md, fix-prompt-header.md) state 0 MiB budget" \
     3 "$om_rl_mib_count"
 om_rl_env_count="$(grep -cF 'value: "524288"' "$om_rl_out" || true)"
@@ -7434,12 +7559,12 @@ if grep -q '^  context-extract.sh: |$' "$cr_submit_out"; then
 else
     no "submit --context-ro renders the context-extract.sh ConfigMap key" "not found in $cr_submit_out"
 fi
-if grep -q '## Gathered context' "$cr_submit_out"; then
+if grep -q '## Gathered context' <(decoded_manifest "$cr_submit_out"); then
     ok "submit --context-ro renders the Gathered context section"
 else
     no "submit --context-ro renders the Gathered context section" "not found in $cr_submit_out"
 fi
-if grep -q '/work/context' "$cr_submit_out"; then
+if grep -q '/work/context' <(decoded_manifest "$cr_submit_out"); then
     ok "submit --context-ro names the pod's context path"
 else
     no "submit --context-ro names the pod's context path" "not found in $cr_submit_out"
@@ -13754,7 +13879,7 @@ else
     no "--k8s --context-ro --dry-run is no longer refused" \
         "$(cat "$k8s_test_tmp"/fs-k8s-flag-test-cr.err)"
 fi
-if grep -q '## Gathered context' "$k8s_test_tmp"/fs-k8s-flag-test-cr.yaml; then
+if grep -q '## Gathered context' <(decoded_manifest "$k8s_test_tmp"/fs-k8s-flag-test-cr.yaml); then
     ok "--k8s --context-ro --dry-run forwards the flag to fork-sandbox-k8s.sh"
 else
     no "--k8s --context-ro --dry-run forwards the flag to fork-sandbox-k8s.sh" \
@@ -13912,7 +14037,7 @@ else
     no "--k8s --review-loop 2 --dry-run is no longer refused" \
         "$(cat "$k8s_test_tmp"/fs-k8s-flag-test-rl.err)"
 fi
-if grep -qF '  review-prompt.md: |' "$k8s_test_tmp"/fs-k8s-flag-test-rl.yaml; then
+if configmap_binary_key review-prompt.md "$k8s_test_tmp"/fs-k8s-flag-test-rl.yaml >/dev/null; then
     ok "--k8s --review-loop 2 --dry-run renders the review-prompt.md ConfigMap key"
 else
     no "--k8s --review-loop 2 --dry-run renders the review-prompt.md ConfigMap key" \
@@ -14207,7 +14332,7 @@ if FORK_SANDBOX_CONFIG_DIR="$config_dir" "$fs_sh" --k8s --dry-run \
     "$k8s_flag_proj" "$k8s_flag_handoff" \
     > "$k8s_test_tmp"/fs-k8s-flag-test-cs.yaml 2>"$k8s_test_tmp"/fs-k8s-flag-test-cs.err \
     && grep -q 'secretName: preview-ctx' "$k8s_test_tmp"/fs-k8s-flag-test-cs.yaml \
-    && grep -q '## Context secret' "$k8s_test_tmp"/fs-k8s-flag-test-cs.yaml; then
+    && grep -q '## Context secret' <(decoded_manifest "$k8s_test_tmp"/fs-k8s-flag-test-cs.yaml); then
     ok "--k8s --context-secret --dry-run forwards the flag to fork-sandbox-k8s.sh"
 else
     no "--k8s --context-secret --dry-run forwards the flag to fork-sandbox-k8s.sh" \
@@ -17447,8 +17572,8 @@ if grep -qF '  sandbox-env: |' "$svc1_out" \
 else
     no ".env.sandbox content (sandbox-env ConfigMap key) matches sandboxEnv" "$(cat "$svc1_out")"
 fi
-if grep -qF '## Per-run services' "$svc1_out" \
-    && grep -qF '    postgres 127.0.0.1:5432' "$svc1_out"; then
+if grep -qF '## Per-run services' <(decoded_manifest "$svc1_out") \
+    && grep -qF '    postgres 127.0.0.1:5432' <(decoded_manifest "$svc1_out"); then
     ok "the prompt names the service and its 127.0.0.1:<port>"
 else
     no "the prompt names the service and its 127.0.0.1:<port>" "$(cat "$svc1_out")"
@@ -17480,7 +17605,8 @@ else
 fi
 check "two-service spec: initContainers has exactly three entries (egress-gate, a, b)" \
     3 "$(svc_initcontainers_count "$svc2_out")"
-if grep -qF '    a 127.0.0.1:5432' "$svc2_out" && grep -qF '    b 127.0.0.1:6379' "$svc2_out"; then
+if grep -qF '    a 127.0.0.1:5432' <(decoded_manifest "$svc2_out") \
+    && grep -qF '    b 127.0.0.1:6379' <(decoded_manifest "$svc2_out"); then
     ok "two-service spec: both services' ports render, both distinct"
 else
     no "two-service spec: both services' ports render, both distinct" "$(cat "$svc2_out")"
@@ -18992,8 +19118,8 @@ if [[ -n "$rundir_rd" && -d "$rundir_rd" ]]; then
     fi
 
     # The archive is exact, including blank terminal lines. The ConfigMap
-    # intentionally differs: its `|` block scalar uses YAML clip chomping,
-    # so the pod receives exactly one terminal newline. This comparison also
+    # intentionally differs: binary_data_key keeps the old block scalar's
+    # clip chomping, so the pod receives exactly one terminal newline. This comparison also
     # pins the sentinel above: without it command substitution would strip
     # the archive's blank terminal lines before this write.
     expected_rundir_handoff="$({ fs_emit_prompt_preamble /work/clone /work/inbox \
@@ -19015,10 +19141,13 @@ if [[ -n "$rundir_rd" && -d "$rundir_rd" ]]; then
     expected_rundir_handoff_without_trailing_newlines="$(printf '%s' "$expected_rundir_handoff" | sed -z 's/\n*$//')"
     check "ConfigMap and archive have identical non-trailing prompt text" \
         "$expected_rundir_handoff_without_trailing_newlines" "$configmap_handoff"
-    if grep -qF '  handoff.md: |' "$rundir_manifest"; then
-        ok "ConfigMap's literal block uses clip chomping for one terminal newline"
+    # The block scalar's clip chomping used to give the pod exactly one
+    # trailing newline; binary_data_key keeps that normalization explicitly.
+    if cmp -s <(configmap_binary_key handoff.md "$rundir_manifest") \
+        <(printf '%s\n' "$expected_rundir_handoff_without_trailing_newlines"); then
+        ok "ConfigMap's handoff.md ends in exactly one newline, as clip chomping gave it"
     else
-        no "ConfigMap's literal block uses clip chomping for one terminal newline"
+        no "ConfigMap's handoff.md ends in exactly one newline, as clip chomping gave it"
     fi
 
     # Both copies must be taken AT SUBMIT TIME, not re-read later: the
@@ -19965,7 +20094,8 @@ PY
     check "context-secret: volume names the Secret with mode 0440" \
         "volume [('preview-ctx', 288)]" "$(grep '^volume' <<< "$cs_shape")"
 fi
-if grep -q '## Context secret' "$cs_submit_out" && grep -qF 'Secret `preview-ctx` is mounted read-only' "$cs_submit_out"; then
+if grep -q '## Context secret' <(decoded_manifest "$cs_submit_out") \
+    && grep -qF 'Secret `preview-ctx` is mounted read-only' <(decoded_manifest "$cs_submit_out"); then
     ok "context-secret: the handoff carries the Secret section naming the Secret"
 else
     no "context-secret: the handoff carries the Secret section naming the Secret" "not found in $cs_submit_out"
@@ -25475,8 +25605,8 @@ check "composed pod, all four keys: the agent (walker) container has no resource
 check "composed pod, all four keys: exactly one resources stanza in the Job" \
     "1" "$(grep -c '^ *resources:' <<< "$comp_res_all_out")"
 check "composed pod: the rest of the Job renders identically with the keys set" \
-    "$(grep -v 'This container has a memory limit of' <<< "$comp_res_base_out")" \
-    "$(grep -v -e '^ *limits:$' -e '^ *\(cpu\|memory\): "' -e 'This container has a memory limit of' <<< "$comp_res_all_out")"
+    "$(decoded_manifest <<< "$comp_res_base_out" | grep -v 'This container has a memory limit of')" \
+    "$(decoded_manifest <<< "$comp_res_all_out" | grep -v -e '^ *limits:$' -e '^ *\(cpu\|memory\): "' -e 'This container has a memory limit of')"
 # The render is still valid YAML, and the stanza parses onto the leg container.
 if python3 -c 'import yaml' 2>/dev/null; then
     comp_res_parsed="$(python3 -c '
