@@ -744,7 +744,7 @@ tid_att="$(thread_of "$mid_att")"
 short_att="${tid_att:0:8}"
 once
 block_att="$(call_block_for_branch "sbx-mail-$short_att-bob-" "$STUB_ARGV_LOG")"
-if [[ -n "$block_att" ]] && printf '%s' "$block_att" | grep -qx -- "$FORK_SANDBOX_MAIL_ROOT/threads/$tid_att/attachments"; then
+if [[ -n "$block_att" ]] && grep -qx -- "$FORK_SANDBOX_MAIL_ROOT/threads/$tid_att/attachments" <<< "$block_att"; then
     check "thread with an attachment: wake's argv carries --attach-dir" 1 \
         "$(printf '%s' "$block_att" | grep -c -- '--attach-dir')"
 else
