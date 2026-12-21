@@ -2144,8 +2144,9 @@ seat — one driving a browser, say — never overcommits its node. It overrides
 keeps `k8s.env`'s values, and ephemeral storage is untouched. Keys are `cpu`
 and `memory`, at least one, each at most once, in either order. Each value
 must be a Kubernetes quantity (`2`, `0.5`, `500m`; `4Gi`, `6G`) no larger than
-the namespace `LimitRange` max; anything else is refused before any cluster
-object exists. Refused without `--k8s`.
+the namespace `LimitRange` max (`K8S_LIMITRANGE_MAX_CPU` /
+`K8S_LIMITRANGE_MAX_MEMORY`, default 4 cpu / 8Gi); anything else is refused
+before any cluster object exists. Refused without `--k8s`.
 
 A mail thread sets it per seat at grant time instead:
 `--seat-resources SEAT=cpu=QTY[,memory=QTY]` on `mail send`, `mail grant` and
@@ -3674,8 +3675,31 @@ seats needs twelve on its own, before a second panel or the shared proxy;
 with `kubectl` works only until the next `install`, which renders the quota
 again; set the key instead. A malformed value is refused by `install` before
 anything is applied, with an error naming the key. Only the shape is checked,
-not whether the limit is big enough. The `LimitRange` beside it (per-container
-defaults) is not configurable.
+not whether the limit is big enough.
+
+### The namespace LimitRange max
+
+`install` also applies a `LimitRange` (`fork-sandbox-limits`) beside the
+quota. Its per-container `max` is two more optional `k8s.env` keys, rendered
+the same way:
+
+| Key                         | Default | Shape                                   |
+| --------------------------- | ------- | --------------------------------------- |
+| `K8S_LIMITRANGE_MAX_CPU`    | `4`     | cpu quantity: `4`, `0.5`, `500m`        |
+| `K8S_LIMITRANGE_MAX_MEMORY` | `8Gi`   | number, optional suffix: `512Mi`, `1.5Gi`, `20G` |
+
+Raise them when a container needs more than the default max — a postmaster
+given `K8S_POSTMASTER_LIMITS_CPU=12`, say, needs `K8S_LIMITRANGE_MAX_CPU` of
+at least `12`, and an `install` to apply it. Every early check against the
+`LimitRange` max (the `K8S_AGENT_*` and `K8S_POSTMASTER_*` limit keys,
+`--agent-resources`, `--seat-resources`) compares against the configured
+value, so a limit above it is still refused before anything is applied. A
+malformed value, zero, or a max below the `LimitRange`'s default limit
+(1 cpu / 2Gi, which the API server would reject) is refused by every verb
+before anything is rendered, with an error naming the key. The `LimitRange`'s
+`default` and `defaultRequest` entries are not configurable. A container's
+limits still count against the quota above, so a larger limit may also need
+more room in `K8S_QUOTA_LIMITS_CPU` / `K8S_QUOTA_LIMITS_MEMORY`.
 
 ### The agent's container resources
 
@@ -3793,7 +3817,7 @@ K8S_AGENT_REQUESTS_MEMORY=1Gi
 Every value is checked before anything is applied, and a failure names the
 key: a malformed or zero quantity (except the storage request `0` disable
 value); a request above its limit; a limit above
-the `LimitRange` max (4 cpu / 8Gi), which would otherwise surface as a pod
+the `LimitRange` max (`K8S_LIMITRANGE_MAX_*`, default 4 cpu / 8Gi), which would otherwise surface as a pod
 admission rejection at submit time; and a request above the `LimitRange`
 default limit while its own limit is unset (the pod would get a limit below
 its request). A fractional memory or storage value needs a suffix (`1.5Gi`, not `1.5`).
