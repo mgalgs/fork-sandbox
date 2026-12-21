@@ -1118,6 +1118,177 @@ refuses "install --dry-run also refuses a malformed K8S_QUOTA_PODS" \
     "Error: K8S_QUOTA_PODS in " \
     env FORK_SANDBOX_CONFIG_DIR="$quota_bad_dir" "$k8s_sh" install --dry-run
 
+printf '\n== K8S_LIMITRANGE_MAX_* keys: the LimitRange max is configurable per site ==\n'
+# The max lives in manifests/k8s/00-namespace.yaml behind
+# __LIMITRANGE_MAX_*__ placeholders. Unset keys must render exactly the
+# LimitRange the manifest hard-coded before the keys existed; every early
+# check against the max must use the configured value.
+limitrange_of() { awk '/^kind: LimitRange$/ {on=1} on && /^---$/ {exit} on'; }
+limitrange_default_expected='kind: LimitRange
+metadata:
+  name: fork-sandbox-limits
+  namespace: fork-sandbox-test
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: "1"
+        memory: 2Gi
+      defaultRequest:
+        cpu: 250m
+        memory: 512Mi
+      max:
+        cpu: "4"
+        memory: 8Gi'
+check "no K8S_LIMITRANGE_MAX_* keys set renders today's LimitRange exactly" \
+    "$limitrange_default_expected" "$(limitrange_of < "$install_out")"
+if grep -q '__LIMITRANGE_' "$install_out"; then
+    no "no __LIMITRANGE_*__ placeholder survives a default render" "$(grep -n '__LIMITRANGE_' "$install_out")"
+else
+    ok "no __LIMITRANGE_*__ placeholder survives a default render"
+fi
+# lr_cfg LINE... -> a config dir: the base fixture plus the given k8s.env lines.
+lr_cfg() {
+    local d; d="$(newdir)"; tmpdirs+=("$d")
+    { cat "$config_dir/k8s.env"; printf '%s\n' "$@"; } > "$d/k8s.env"
+    install -m 600 "$config_dir/pi.env" "$d/pi.env"
+    printf '%s' "$d"
+}
+lr_set_cfg="$(lr_cfg K8S_LIMITRANGE_MAX_CPU=12 K8S_LIMITRANGE_MAX_MEMORY=48Gi)"
+lr_set_out="$(FORK_SANDBOX_CONFIG_DIR="$lr_set_cfg" "$k8s_sh" install --dry-run 2>/dev/null)"
+lr_set_expected="${limitrange_default_expected/cpu: \"4\"/cpu: \"12\"}"
+lr_set_expected="${lr_set_expected/memory: 8Gi/memory: 48Gi}"
+check "both K8S_LIMITRANGE_MAX_* keys set render exactly that max" \
+    "$lr_set_expected" "$(limitrange_of <<< "$lr_set_out")"
+check "the LimitRange keys change nothing else in the render" \
+    "$(grep -v -e '^        cpu: "4"$' -e '^        memory: 8Gi$' "$install_out")" \
+    "$(grep -v -e '^        cpu: "12"$' -e '^        memory: 48Gi$' <<< "$lr_set_out")"
+lr_cpu_cfg="$(lr_cfg K8S_LIMITRANGE_MAX_CPU=12)"
+check "K8S_LIMITRANGE_MAX_CPU=12 alone renders max cpu 12, memory unchanged" \
+    "${limitrange_default_expected/cpu: \"4\"/cpu: \"12\"}" \
+    "$(FORK_SANDBOX_CONFIG_DIR="$lr_cpu_cfg" "$k8s_sh" install --dry-run 2>/dev/null | limitrange_of)"
+lr_milli_cfg="$(lr_cfg K8S_LIMITRANGE_MAX_CPU=6500m K8S_LIMITRANGE_MAX_MEMORY=12.5Gi)"
+check "a millicore cpu max and a fractional memory max render as given" \
+    "$(printf '        cpu: "6500m"\n        memory: 12.5Gi')" \
+    "$(FORK_SANDBOX_CONFIG_DIR="$lr_milli_cfg" "$k8s_sh" install --dry-run 2>/dev/null | limitrange_of | tail -2)"
+
+# The early checks compare against the configured max: at it passes, one
+# over is refused -- for the postmaster and agent keys, and for a request
+# (bounded by its limit, or by the fixed default limit while that is unset).
+for lr_case in \
+    'K8S_POSTMASTER_LIMITS_CPU=12|' \
+    'K8S_POSTMASTER_LIMITS_CPU=13|Error: K8S_POSTMASTER_LIMITS_CPU in ' \
+    'K8S_POSTMASTER_LIMITS_CPU=12001m|Error: K8S_POSTMASTER_LIMITS_CPU in ' \
+    'K8S_AGENT_LIMITS_CPU=12|' \
+    'K8S_AGENT_LIMITS_CPU=13|Error: K8S_AGENT_LIMITS_CPU in ' \
+    'K8S_AGENT_REQUESTS_CPU=12 K8S_AGENT_LIMITS_CPU=12|' \
+    'K8S_AGENT_REQUESTS_CPU=13 K8S_AGENT_LIMITS_CPU=12|Error: K8S_AGENT_REQUESTS_CPU in ' \
+    'K8S_AGENT_REQUESTS_CPU=13|Error: K8S_AGENT_REQUESTS_CPU in ' \
+    'K8S_POSTMASTER_REQUESTS_CPU=13 K8S_POSTMASTER_LIMITS_CPU=12|Error: K8S_POSTMASTER_REQUESTS_CPU in ' \
+    'K8S_AGENT_LIMITS_MEMORY=8Gi|' \
+    'K8S_AGENT_LIMITS_MEMORY=9Gi|Error: K8S_AGENT_LIMITS_MEMORY in ' \
+    'K8S_POSTMASTER_LIMITS_MEMORY=9Gi|Error: K8S_POSTMASTER_LIMITS_MEMORY in '; do
+    IFS='|' read -r lr_keys lr_needle <<< "$lr_case"
+    # shellcheck disable=SC2086 # lr_keys is a space-separated list of lines
+    lr_case_cfg="$(lr_cfg K8S_LIMITRANGE_MAX_CPU=12 $lr_keys)"
+    if [[ -z "$lr_needle" ]]; then
+        if FORK_SANDBOX_CONFIG_DIR="$lr_case_cfg" "$k8s_sh" install --dry-run >/dev/null 2>"$k8s_test_tmp/fs-k8s-test-lr.err"; then
+            ok "max cpu 12: $lr_keys passes the early check"
+        else
+            no "max cpu 12: $lr_keys passes the early check" "$(cat "$k8s_test_tmp/fs-k8s-test-lr.err")"
+        fi
+    else
+        refuses "max cpu 12: $lr_keys is still refused" "$lr_needle" \
+            env FORK_SANDBOX_CONFIG_DIR="$lr_case_cfg" "$k8s_sh" install --dry-run
+    fi
+done
+# The memory max is honoured too; with only the cpu raised, 9Gi stays refused.
+refuses "max cpu 12, memory unset: K8S_POSTMASTER_LIMITS_CPU=12 with 9Gi memory is refused on memory" \
+    "Error: K8S_POSTMASTER_LIMITS_MEMORY in " \
+    env FORK_SANDBOX_CONFIG_DIR="$(lr_cfg K8S_LIMITRANGE_MAX_CPU=12 K8S_POSTMASTER_LIMITS_CPU=12 K8S_POSTMASTER_LIMITS_MEMORY=9Gi)" \
+    "$k8s_sh" install --dry-run
+lr_mem_cfg="$(lr_cfg K8S_LIMITRANGE_MAX_MEMORY=48Gi K8S_POSTMASTER_LIMITS_MEMORY=48Gi)"
+if FORK_SANDBOX_CONFIG_DIR="$lr_mem_cfg" "$k8s_sh" install --dry-run >/dev/null 2>&1; then
+    ok "max memory 48Gi: K8S_POSTMASTER_LIMITS_MEMORY=48Gi passes"
+else
+    no "max memory 48Gi: K8S_POSTMASTER_LIMITS_MEMORY=48Gi passes"
+fi
+refuses "max memory 48Gi: K8S_POSTMASTER_LIMITS_MEMORY=49Gi is refused" \
+    "Error: K8S_POSTMASTER_LIMITS_MEMORY in " \
+    env FORK_SANDBOX_CONFIG_DIR="$(lr_cfg K8S_LIMITRANGE_MAX_MEMORY=48Gi K8S_POSTMASTER_LIMITS_MEMORY=49Gi)" \
+    "$k8s_sh" install --dry-run
+refuses "the over-max error names the key to raise" "Raise K8S_LIMITRANGE_MAX_CPU" \
+    env FORK_SANDBOX_CONFIG_DIR="$(lr_cfg K8S_LIMITRANGE_MAX_CPU=12 K8S_AGENT_LIMITS_CPU=13)" \
+    "$k8s_sh" install --dry-run
+# The per-run and per-seat flags use the configured max as well.
+lr_submit() {
+    local cfg="$1"; shift
+    FORK_SANDBOX_CONFIG_DIR="$cfg" "$k8s_sh" submit --dry-run \
+        --branch fs-k8s-test-lr --model moonshotai/kimi-k3 "$@" "$proj_dir" "$handoff_file"
+}
+check "submit --agent-resources cpu=12 passes under max cpu 12" \
+    '{"requests":{"cpu":"12","ephemeral-storage":"1Gi"},"limits":{"cpu":"12"}}' \
+    "$(lr_submit "$lr_cpu_cfg" --agent-resources cpu=12 2>/dev/null \
+        | yq -c 'select(.kind == "Job") | .spec.template.spec.containers[] | select(.name == "agent") | .resources')"
+refuses "submit --agent-resources cpu=13 is refused under max cpu 12" \
+    "cpu 13 is above the namespace LimitRange max of 12" \
+    lr_submit "$lr_cpu_cfg" --agent-resources cpu=13
+check "check-grant --seat-resources core=cpu=12 passes under max cpu 12" \
+    "SEAT_RESOURCES=core=cpu=12" \
+    "$(FORK_SANDBOX_CONFIG_DIR="$lr_cpu_cfg" "$k8s_sh" check-grant --seat-resources core=cpu=12 2>/dev/null)"
+refuses "check-grant --seat-resources core=cpu=13 is refused under max cpu 12" \
+    "cpu 13 is above the namespace LimitRange max of 12" \
+    env FORK_SANDBOX_CONFIG_DIR="$lr_cpu_cfg" "$k8s_sh" check-grant --seat-resources core=cpu=13
+
+# A malformed max is refused before anything is rendered or applied, naming
+# the key -- by install (stubbed kubectl, empty call log), install --dry-run
+# (no output on stdout), and every other verb that compares against it.
+lr_bad_cases=(
+    'K8S_LIMITRANGE_MAX_CPU|abc'
+    'K8S_LIMITRANGE_MAX_CPU|4\nfoo: bar'
+    'K8S_LIMITRANGE_MAX_CPU|4: 5'
+    'K8S_LIMITRANGE_MAX_CPU|"4"'
+    'K8S_LIMITRANGE_MAX_CPU|4Gi'
+    'K8S_LIMITRANGE_MAX_CPU|0'
+    'K8S_LIMITRANGE_MAX_CPU|-1'
+    'K8S_LIMITRANGE_MAX_CPU|4'$'\r'
+    'K8S_LIMITRANGE_MAX_CPU|0.5'
+    'K8S_LIMITRANGE_MAX_MEMORY|lots'
+    'K8S_LIMITRANGE_MAX_MEMORY|8Gi\nfoo: bar'
+    'K8S_LIMITRANGE_MAX_MEMORY|8: Gi'
+    'K8S_LIMITRANGE_MAX_MEMORY|8GB'
+    'K8S_LIMITRANGE_MAX_MEMORY|1.5'
+    'K8S_LIMITRANGE_MAX_MEMORY|"8Gi"'
+    'K8S_LIMITRANGE_MAX_MEMORY|8Gi|x'
+    'K8S_LIMITRANGE_MAX_MEMORY|0'
+    'K8S_LIMITRANGE_MAX_MEMORY|1Gi'
+)
+for lr_bad in "${lr_bad_cases[@]}"; do
+    lr_bad_key="${lr_bad%%|*}"; lr_bad_val="${lr_bad#*|}"
+    lr_bad_dir="$(lr_cfg "$lr_bad_key=$lr_bad_val")"
+    : > "$quota_kubectl_log"
+    lr_bad_label="a malformed $lr_bad_key ($(printf '%q' "$lr_bad_val"))"
+    refuses "$lr_bad_label is refused, naming the key" \
+        "Error: $lr_bad_key in " \
+        env PATH="$quota_stub_bin:$PATH" FORK_SANDBOX_CONFIG_DIR="$lr_bad_dir" "$k8s_sh" install
+    if [[ -s "$quota_kubectl_log" ]]; then
+        no "$lr_bad_label never reaches kubectl" "$(cat "$quota_kubectl_log")"
+    else
+        ok "$lr_bad_label never reaches kubectl"
+    fi
+    lr_bad_stdout="$(FORK_SANDBOX_CONFIG_DIR="$lr_bad_dir" "$k8s_sh" install --dry-run 2>/dev/null)"
+    check "$lr_bad_label: install --dry-run renders nothing" "" "$lr_bad_stdout"
+done
+refuses "submit --dry-run also refuses a malformed K8S_LIMITRANGE_MAX_CPU" \
+    "Error: K8S_LIMITRANGE_MAX_CPU in " \
+    lr_submit "$(lr_cfg 'K8S_LIMITRANGE_MAX_CPU=abc')"
+refuses "check-grant also refuses a malformed K8S_LIMITRANGE_MAX_MEMORY" \
+    "Error: K8S_LIMITRANGE_MAX_MEMORY in " \
+    env FORK_SANDBOX_CONFIG_DIR="$(lr_cfg 'K8S_LIMITRANGE_MAX_MEMORY=lots')" "$k8s_sh" check-grant --seat-resources core=cpu=1
+refuses "a max below the fixed default limit names the default" \
+    "below the namespace" \
+    env FORK_SANDBOX_CONFIG_DIR="$(lr_cfg K8S_LIMITRANGE_MAX_CPU=500m)" "$k8s_sh" install --dry-run
+
 printf '\n== shared proxy Service and static NetworkPolicy carry the role key ==\n'
 # fork-sandbox/role: model-proxy, alongside the pre-existing app:
 # fork-sandbox-proxy, on the Deployment's pod template, the Service
@@ -1703,11 +1874,12 @@ check "the rest of the Job renders identically with the keys set" \
     "$(decoded_manifest <<< "$agent_res_all_out" | grep -v -e '^ *limits:$' -e '^ *\(cpu\|memory\): "' -e 'This container has a memory limit of')" \
     "$(agent_res_render "$config_dir" | decoded_manifest | grep -v 'This container has a memory limit of')"
 
-# The built-in LimitRange constants the early check uses must be the manifest's.
-check "the early limit check's ceiling is the LimitRange max in the manifest" \
-    "4 8Gi" "$(awk '/max:/ {on=1} on && /cpu:/ {gsub(/"/,"",$2); c=$2} on && /memory:/ {m=$2} END {print c, m}' "$repo_dir/manifests/k8s/00-namespace.yaml")"
-check "the K8S_AGENT_* validator names the same ceiling" \
-    "4 8Gi" "$(sed -n 's/^K8S_LIMITRANGE_MAX_CPU=\(.*\)$/\1/p;s/^K8S_LIMITRANGE_MAX_MEMORY=\(.*\)$/\1/p' "$k8s_sh" | paste -sd' ')"
+# The early check's default ceiling (K8S_LIMITRANGE_MAX_* unset) must be the
+# max the default install renders into the LimitRange.
+check "the default install renders the LimitRange max the early check defaults to" \
+    "4 8Gi" "$(awk '/^kind: LimitRange$/ {lr=1} lr && /^---$/ {exit} lr && /max:/ {on=1} on && /cpu:/ {gsub(/"/,"",$2); c=$2} on && /memory:/ {m=$2} END {print c, m}' "$install_out")"
+check "the K8S_AGENT_* validator defaults to the same ceiling" \
+    "4 8Gi" "$(sed -n 's/^K8S_LIMITRANGE_MAX_CPU="\${K8S_LIMITRANGE_MAX_CPU:-\(.*\)}"$/\1/p;s/^K8S_LIMITRANGE_MAX_MEMORY="\${K8S_LIMITRANGE_MAX_MEMORY:-\(.*\)}"$/\1/p' "$k8s_sh" | paste -sd' ')"
 
 # Bad values fail before anything is applied, naming the key. Every case is
 # refused by both `install` (stubbed kubectl, empty call log) and

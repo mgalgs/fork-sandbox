@@ -925,6 +925,17 @@
 #                         its per-run claude-proxy), so raise K8S_QUOTA_PODS
 #                         for concurrent claude runs. A malformed value is
 #                         refused by install before anything is applied.
+#   K8S_LIMITRANGE_MAX_CPU=, K8S_LIMITRANGE_MAX_MEMORY=
+#                         the per-container max of the namespace's
+#                         LimitRange, rendered by `install` like the quota
+#                         keys above. Optional; default to 4 and 8Gi. Same
+#                         shapes as the quota's cpu and memory keys, above
+#                         zero and at or above the LimitRange default limit
+#                         (1 cpu / 2Gi). Every early check against the
+#                         LimitRange max (the *_LIMITS_* keys,
+#                         --agent-resources, --seat-resources) uses these
+#                         values. A malformed value is refused before
+#                         anything is rendered or applied, by every verb.
 #   K8S_AGENT_REQUESTS_CPU=, K8S_AGENT_REQUESTS_MEMORY=,
 #   K8S_AGENT_LIMITS_CPU=, K8S_AGENT_LIMITS_MEMORY=,
 #   K8S_AGENT_REQUESTS_EPHEMERAL_STORAGE=, K8S_AGENT_LIMITS_EPHEMERAL_STORAGE=
@@ -961,7 +972,7 @@
 #                         for the storage request disable value. Refused,
 #                         naming the key, before anything is applied: a
 #                         malformed value, a request above its limit, a
-#                         limit above the LimitRange max (4 cpu / 8Gi), a
+#                         limit above the LimitRange max (K8S_LIMITRANGE_MAX_*), a
 #                         request above the LimitRange default limit while
 #                         its limit is unset. The namespace quota must leave room for
 #                         concurrent seats at that size: see
@@ -1782,9 +1793,15 @@ AGENT_TOLERATIONS_YAML=""
 K8S_AGENT_NODE_SELECTOR="$(read_env_value "$k8s_env" K8S_AGENT_NODE_SELECTOR || true)"
 AGENT_NODE_SELECTOR_YAML=""
 # The namespace LimitRange's numbers (manifests/k8s/00-namespace.yaml), for
-# the early checks on those keys; the test suite pins them to the manifest.
-K8S_LIMITRANGE_MAX_CPU=4
-K8S_LIMITRANGE_MAX_MEMORY=8Gi
+# the early checks on those keys. The max is configurable: substituted into
+# the manifest by cmd_install and shape-checked below, before any check
+# compares against it. The defaults are the max the manifest used to
+# hard-code. The default limit stays fixed; the test suite pins it to the
+# manifest.
+K8S_LIMITRANGE_MAX_CPU="$(read_env_value "$k8s_env" K8S_LIMITRANGE_MAX_CPU || true)"
+K8S_LIMITRANGE_MAX_CPU="${K8S_LIMITRANGE_MAX_CPU:-4}"
+K8S_LIMITRANGE_MAX_MEMORY="$(read_env_value "$k8s_env" K8S_LIMITRANGE_MAX_MEMORY || true)"
+K8S_LIMITRANGE_MAX_MEMORY="${K8S_LIMITRANGE_MAX_MEMORY:-8Gi}"
 K8S_LIMITRANGE_DEFAULT_CPU=1
 K8S_LIMITRANGE_DEFAULT_MEMORY=2Gi
 GIT_USER_NAME="$(read_env_value "$k8s_env" GIT_USER_NAME || true)"
@@ -1942,8 +1959,8 @@ k8s_validate_resources() {
         lim_n="$(k8s_quantity_value "${kind/ephemeral_storage/memory}" "$lim")"
         if [[ -n "$max_val" && -n "$lim_n" ]] && (( lim_n > $(k8s_quantity_value "$kind" "$max_val") )); then
             echo "Error: $lim_key in $k8s_env is $lim, above the namespace LimitRange max" >&2
-            echo "of $max_val (manifests/k8s/00-namespace.yaml); the pod would be rejected at" >&2
-            echo "admission. Raise the LimitRange max there, or lower the key." >&2
+            echo "of $max_val (K8S_LIMITRANGE_MAX_${kind^^}); the pod would be rejected at" >&2
+            echo "admission. Raise K8S_LIMITRANGE_MAX_${kind^^} (and re-run install), or lower the key." >&2
             exit 1
         fi
         if [[ -n "$req_n" && -n "$lim_n" ]] && (( req_n > lim_n )); then
@@ -1987,8 +2004,9 @@ k8s_agent_resources_yaml() {
 
 # check-grant needs none of the checks in this block (it renders no
 # manifest, spawns no run, and never reads any of these keys) except
-# K8S_CLUSTER_DOMAIN just below -- so, like the file-existence and
-# K8S_CONTEXT checks above, each is skipped for that verb. Otherwise a
+# K8S_CLUSTER_DOMAIN just below and the K8S_LIMITRANGE_MAX_* keys further
+# down -- so, like the file-existence and K8S_CONTEXT checks above, each is
+# skipped for that verb. Otherwise a
 # k8s.env value check-grant never consumes (K8S_RUN_TTL, say) would make
 # `mail grant` fail for a reason it has nothing to do with.
 if [[ "${1-}" != check-grant && ! "$K8S_NAMESPACE" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
@@ -2092,6 +2110,38 @@ if [[ "${1-}" != check-grant ]] && { [[ ! "$K8S_PUSH_SLOT_WAIT" =~ ^[1-9][0-9]{0
     echo "got '$K8S_PUSH_SLOT_WAIT'." >&2
     exit 1
 fi
+# The LimitRange max lands unquoted in 00-namespace.yaml (the quota keys'
+# anchored shapes keep it from injecting YAML) and is the ceiling every
+# early resource check compares against, check-grant's --seat-resources
+# included -- so, unlike the block above, this runs for every verb, and
+# before any of those checks. The max must also hold the fixed default
+# limit, or the API server rejects the LimitRange itself.
+for limitrange_kind in cpu memory; do
+    limitrange_key="K8S_LIMITRANGE_MAX_${limitrange_kind^^}"
+    limitrange_val="${!limitrange_key}"
+    if [[ "$limitrange_kind" == cpu ]]; then
+        limitrange_re='^([0-9]+(\.[0-9]+)?|[0-9]+m)$'
+        limitrange_what="a Kubernetes cpu quantity (4, 0.5 or 500m) greater than zero"
+        limitrange_def="$K8S_LIMITRANGE_DEFAULT_CPU"
+    else
+        limitrange_re='^([0-9]+|[0-9]+(\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E))$'
+        limitrange_what="a number greater than zero with an optional binary or decimal suffix, required after a fraction (512Mi, 1.5Gi, 20G)"
+        limitrange_def="$K8S_LIMITRANGE_DEFAULT_MEMORY"
+    fi
+    limitrange_n="$(k8s_quantity_value "$limitrange_kind" "$limitrange_val")"
+    if [[ ! "$limitrange_val" =~ $limitrange_re || -z "$limitrange_n" ]]; then
+        echo "Error: $limitrange_key in $k8s_env must be $limitrange_what," >&2
+        echo "got '$limitrange_val'." >&2
+        exit 1
+    fi
+    if (( limitrange_n < $(k8s_quantity_value "$limitrange_kind" "$limitrange_def") )); then
+        echo "Error: $limitrange_key in $k8s_env is $limitrange_val, below the namespace" >&2
+        echo "LimitRange's default limit of $limitrange_def; the LimitRange would be rejected." >&2
+        exit 1
+    fi
+done
+unset limitrange_kind limitrange_key limitrange_val limitrange_re limitrange_what limitrange_def limitrange_n
+
 if [[ "${1-}" != check-grant ]]; then
     k8s_validate_resources K8S_AGENT cpu memory ephemeral_storage
     k8s_validate_resources K8S_POSTMASTER cpu memory
@@ -2105,8 +2155,8 @@ if [[ "${1-}" != check-grant ]]; then
 fi
 
 # None of these keys feed check-grant's extracted validators (which read
-# only K8S_CLUSTER_DOMAIN, itself already shape-checked above by a regex
-# stricter than "no unsafe chars"), so this pass is skipped for that verb
+# only K8S_CLUSTER_DOMAIN and K8S_LIMITRANGE_MAX_*, each already
+# shape-checked above by a regex stricter than "no unsafe chars"), so this pass is skipped for that verb
 # too, same reasoning as the block above.
 if [[ "${1-}" != check-grant ]]; then
     fs_reject_unsafe_chars "$K8S_CONTEXT" "$K8S_NAMESPACE" "$K8S_IMAGE" \
@@ -5334,6 +5384,8 @@ cmd_install() {
             -e "s|__QUOTA_REQUESTS_MEMORY__|$K8S_QUOTA_REQUESTS_MEMORY|g" \
             -e "s|__QUOTA_LIMITS_CPU__|$K8S_QUOTA_LIMITS_CPU|g" \
             -e "s|__QUOTA_LIMITS_MEMORY__|$K8S_QUOTA_LIMITS_MEMORY|g" \
+            -e "s|__LIMITRANGE_MAX_CPU__|$K8S_LIMITRANGE_MAX_CPU|g" \
+            -e "s|__LIMITRANGE_MAX_MEMORY__|$K8S_LIMITRANGE_MAX_MEMORY|g" \
             "$f")"
         if [[ "$(basename "$f")" == 30-proxy.yaml ]]; then
             # The nginx location block(s) for whichever upstream mode is
@@ -6484,7 +6536,7 @@ k8s_parse_resources_spec() {
         fi
         if (( val_n > $(k8s_quantity_value "$key" "$max_val") )); then
             echo "Error: $flag '$whole': $key $val is above the namespace LimitRange max of $max_val" >&2
-            echo "(manifests/k8s/00-namespace.yaml); the pod would be rejected at admission." >&2
+            echo "(K8S_LIMITRANGE_MAX_${key^^}); the pod would be rejected at admission." >&2
             exit 1
         fi
         printf -v "$out_var" '%s' "$val"
