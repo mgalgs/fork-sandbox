@@ -8738,19 +8738,23 @@ pm_mark_handed_off() {
 # can schedule the next retry against the right attempt count.
 pm_retry_pass() {
     local project="$1"
-    mkdir -p -- "$RETRIES"
+    [[ -d "$RETRIES" ]] || mkdir -p -- "$RETRIES"
     local tid_dir
+    # Recovered, exhausted and FAILS-only records are permanent history, so
+    # this walk grows with the store: up to the TRIGGER check a record
+    # costs no process (no basename, no command substitution).
     for tid_dir in "$RETRIES"/*/; do
         [[ -d "$tid_dir" ]] || continue
         local tid="" f
-        tid="$(basename -- "$tid_dir")"
+        tid="${tid_dir%/}"
+        tid="${tid##*/}"
         for f in "$tid_dir"*; do
             [[ -f "$f" ]] || continue
             local agent trigger not_before
-            agent="$(basename -- "$f")"
-            trigger="$(fs_pm_env_get "$f" TRIGGER)"
+            agent="${f##*/}"
+            fs_pm_env_read trigger "$f" TRIGGER
             [[ -n "$trigger" ]] || continue
-            not_before="$(fs_pm_env_get "$f" NOT_BEFORE)"
+            fs_pm_env_read not_before "$f" NOT_BEFORE
             [[ "$not_before" =~ ^[0-9]+$ ]] || continue
             (( $(date +%s) >= not_before )) || continue
             if fs_pm_find_live_run "$agent" "$tid" >/dev/null; then

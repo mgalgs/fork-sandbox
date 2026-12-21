@@ -22,8 +22,10 @@ set -uo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
 
 # Writes a store of $2 threads of $3 messages each under mail root $1, every
-# message already routed, every odd thread with a review target: the shape
-# of a long-lived store between bursts.
+# message already routed, every odd thread with a review target, every third
+# with a spent retry record: the shape of a long-lived store between bursts.
+# Records the postmaster writes itself (retry) take the shape its writer
+# (pm_retry_raw_write) gives them.
 # Written directly (python, not `mail send`) because tens of thousands of
 # sends would take minutes; the files have the shape the mail writer gives
 # them ("<NNN>-<Message-ID>.msg", a header block, a blank line, a body).
@@ -48,6 +50,13 @@ for t in range(nt):
         os.makedirs(rt, exist_ok=True)
         with open(os.path.join(rt, tid + ".env"), "w") as f:
             f.write("BRANCH=pc-branch-%d\nSHA=%040x\nVERSION=1\nSET_BY=@alice\nSET_AT=0\n" % (t, t))
+    if t % 3 == 1:
+        # A retry record that is history only: its retries are spent.
+        rd = os.path.join(root, ".postmaster", "retries", tid)
+        os.makedirs(rd, exist_ok=True)
+        with open(os.path.join(rd, "dana"), "w") as f:
+            f.write("FAILS=3\nSTATE=exhausted\nREASON=failed\nTRIGGER=%s\n"
+                    "ATTEMPT=3\nMAX=3\nLAST_FAILED_RUN=pc-run-%d\n" % (tid, t))
 PY
 }
 
@@ -135,6 +144,8 @@ for pc_root in "$PC_SMALL" "$PC_LARGE"; do
 done
 pc_check_stage "hook pass over $PC_THREADS threads, half with a review target" \
     pm_hook_pass "$PROJECT_DIR"
+pc_check_stage "retry pass over $(( PC_THREADS / 3 )) spent retry records" \
+    pm_retry_pass "$PROJECT_DIR"
 # The measurement itself: a stage that cannot run counts as unmeasured,
 # never as cheap.
 if (( pc_have_pidns )); then
