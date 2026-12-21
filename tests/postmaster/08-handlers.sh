@@ -706,10 +706,16 @@ check "hostile subject: forged agent name never reaches stdout" 0 \
     "$(printf '%s' "$stdout_content" | grep -ac -- 'evilsubject')"
 check "hostile body: forged reason never reaches stdout" 0 \
     "$(printf '%s' "$stdout_content" | grep -ac -- 'evilbody')"
+# The pass event (no thread field; only stage names and seconds) is the one
+# line of another shape, and must match its own whole-line shape exactly.
+pass_shape='^pm pass\( [a-z0-9-]*=[0-9]*\.[0-9]\{3\}\)* total=[0-9]*\.[0-9]\{3\}$'
 check "hostile subject/body: every stdout line matches the fixed pm event shape" 0 \
-    "$(printf '%s' "$stdout_content" | grep -avc -- '^pm \(spawn\|harvest\|flag\|refuse\|triage-skip\|handler\) thread=[0-9a-f]\{8\} ')"
-check "hostile subject/body: exactly the one legitimate spawn event, nothing extra" 1 \
+    "$(printf '%s' "$stdout_content" | grep -av -- "$pass_shape" \
+        | grep -avc -- '^pm \(spawn\|harvest\|flag\|refuse\|triage-skip\|handler\) thread=[0-9a-f]\{8\} ')"
+check "hostile subject/body: exactly the one legitimate spawn event and the pass event, nothing extra" 2 \
     "$(printf '%s' "$stdout_content" | grep -ac '^pm ')"
+check "hostile subject/body: one pass event" 1 \
+    "$(printf '%s' "$stdout_content" | grep -ac -- "$pass_shape")"
 
 # ============================================================
 printf '\n== --attach-dir: LLM seat wakes bind a thread'"'"'s attachments ==\n'

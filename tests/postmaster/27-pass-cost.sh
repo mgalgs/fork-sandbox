@@ -140,6 +140,33 @@ check "marker removed between passes: marker written back" yes \
     "$([[ -e "$PC_LARGE/.postmaster/routed/$old_mid" ]] && echo yes || echo no)"
 
 # ============================================================
+printf '\n== pass event: one per pass, every stage, seconds ==\n'
+# ============================================================
+
+pc_pass_re='^pm pass index=[0-9]+\.[0-9]{3} hook-reap=[0-9]+\.[0-9]{3} route=[0-9]+\.[0-9]{3} held=[0-9]+\.[0-9]{3} finalize-held=[0-9]+\.[0-9]{3} fetch-wait=[0-9]+\.[0-9]{3} retry=[0-9]+\.[0-9]{3} harvest=[0-9]+\.[0-9]{3} regate-timer=[0-9]+\.[0-9]{3} k8s-dead-reap=[0-9]+\.[0-9]{3} k8s-retention=[0-9]+\.[0-9]{3} deferral=[0-9]+\.[0-9]{3} hook=[0-9]+\.[0-9]{3} total=[0-9]+\.[0-9]{3}$'
+check "deliver --once: exactly one pass event" 1 "$(grep -c '^pm pass ' "$work/once.out")"
+check "deliver --once: the pass event names every stage, in order, then the total" 1 \
+    "$(grep -cE "$pc_pass_re" "$work/once.out")"
+check "deliver --once: the pass event is the last line" pass \
+    "$(tail -n1 "$work/once.out" | cut -d' ' -f2)"
+# The total covers the stages: it is at least the route pass on this store.
+read -r pc_route pc_total < <(sed -nE 's/^pm pass .* route=([0-9.]+) .* total=([0-9.]+)$/\1 \2/p' "$work/once.out")
+check "deliver --once: total is no less than the route stage" yes \
+    "$( (( 10#${pc_total//./} >= 10#${pc_route//./} )) && echo yes || echo no)"
+
+# Bash 4 has no $EPOCHREALTIME: deliver must still run under set -u, with
+# the stage times in whole seconds. Sourced with the variable unset, which
+# is exactly how a bash 4 shell sees it.
+pc_b4_out="$(FORK_SANDBOX_MAIL_ROOT="$PC_SMALL" bash -c '
+    source "$1"
+    unset EPOCHREALTIME
+    cmd_deliver --project "$2" --once' _ "$postmaster" "$PROJECT_DIR" 2>&1)"
+pc_b4_rc=$?
+check "no \$EPOCHREALTIME (bash 4): deliver --once succeeds" 0 "$pc_b4_rc"
+check "no \$EPOCHREALTIME (bash 4): the pass event names every stage, in whole seconds" 1 \
+    "$(grep -E "$pc_pass_re" <<< "$pc_b4_out" | grep -cvE '=[0-9]+\.[0-9]*[1-9]')"
+
+# ============================================================
 printf '\n== large store, one long-lived deliver loop: mail between passes ==\n'
 # ============================================================
 # The same process across passes, so anything the loop kept from one pass
@@ -161,7 +188,15 @@ pc_wait_spawns() {
     return 1
 }
 
-sleep 2
+pc_wait_passes() {
+    local want="$1" i
+    for (( i = 0; i < 600; i++ )); do
+        (( $(grep -c '^pm pass ' "$pc_log") >= want )) && return 0
+        sleep 0.1
+    done
+    return 1
+}
+pc_wait_passes 1 || no "long-lived loop: a first pass finishes" "$(cat "$pc_log")"
 mid3="$(send_msg '@alice' '@carol' 'pc loop' 'arrives between passes')"
 tid3="$(thread_of "$mid3")"
 if pc_wait_spawns 1; then
@@ -183,8 +218,12 @@ fi
 check "long-lived loop: the re-routed message wakes alice" 1 \
     "$(grep -c -- "^sbx-mail-${old_tid2:0:8}-alice-" "$STUB_ARGV_LOG")"
 
+pc_passes="$(grep -c '^pm pass ' "$pc_log")"
+pc_wait_passes $(( pc_passes + 1 )) || no "long-lived loop: another pass finishes" "$(cat "$pc_log")"
 kill "$pc_pid" 2>/dev/null || true
 wait "$pc_pid" 2>/dev/null || true
+check "long-lived loop: every pass event names every stage" "$(grep -c '^pm pass ' "$pc_log")" \
+    "$(grep -cE "$pc_pass_re" "$pc_log")"
 
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 (( fail == 0 ))

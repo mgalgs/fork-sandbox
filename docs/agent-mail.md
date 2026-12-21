@@ -1955,7 +1955,14 @@ has no `agent` field; see "Hooks" below), `route-resume` (thread,
 msg=<8 hex>, seats=<n> — a route pass is finishing a message a previous
 process left part-woken; see "A message's seats survive a restart"),
 `route-paused` (thread, msg=<8 hex>, seats=<n> — SIGTERM/SIGINT stopped
-a message's seats mid-way; the next process resumes them), and `route-dead`
+a message's seats mid-way; the next process resumes them), `pass`
+(`index=<s> hook-reap=<s> route=<s> held=<s> finalize-held=<s>
+fetch-wait=<s> retry=<s> harvest=<s> regate-timer=<s> k8s-dead-reap=<s>
+k8s-retention=<s> deferral=<s> hook=<s> total=<s>` — one line at the end of
+every pass, `--once` included: the seconds each stage took and the whole
+pass took, in stage order, to the millisecond (to the whole second under
+bash 4, which has no `$EPOCHREALTIME`); it has no `thread` or `agent` field, and a pass
+SIGTERM/SIGINT cut short names only the stages that ran), and `route-dead`
 (thread, unresolved=<count> — one
 or more `To:` names in rule 0's expansion were @-shaped but did not
 resolve as a fleet agent, so the thread is also separately flag'd with

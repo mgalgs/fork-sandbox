@@ -300,6 +300,14 @@
 #                137, `lost` is a record whose process vanished without
 #                writing a status, `launch` is a launch that failed (emitted
 #                at fire time; every other exit is emitted by the next pass).
+#   pass         index=<s> hook-reap=<s> route=<s> held=<s>
+#                finalize-held=<s> fetch-wait=<s> retry=<s> harvest=<s>
+#                regate-timer=<s> k8s-dead-reap=<s> k8s-retention=<s>
+#                deferral=<s> hook=<s> total=<s> -- one line at the end of
+#                every pass (`--once` included): the wall-clock seconds,
+#                to the millisecond, each stage took and the whole pass
+#                took, in stage order. No thread or agent field. A pass a
+#                TERM/INT cut short names only the stages that ran.
 #
 # UPSTREAM HEAD
 #
@@ -9246,6 +9254,72 @@ cmd_hook() {
     return "$failed"
 }
 
+# Seconds from $EPOCHREALTIME stamp $2 to stamp $3, as "S.mmm", into
+# variable $1. Digits only, so a locale whose decimal point is not "." reads
+# the same; integer arithmetic, so no fork.
+pm_elapsed_var() {
+    local a="${2//[!0-9]/}" b="${3//[!0-9]/}" us
+    us=$(( 10#$b - 10#$a ))
+    (( us >= 0 )) || us=0
+    printf -v "$1" '%d.%03d' $(( us / 1000000 )) $(( us % 1000000 / 1000 ))
+}
+
+# The wall clock into variable $1 as an $EPOCHREALTIME stamp
+# ("<seconds>.<microseconds>"), without a fork. $EPOCHREALTIME is bash 5.0;
+# on the bash 4 the installer still accepts it is unset (fatal under set -u),
+# so the stamp falls back to the builtin strftime's whole seconds, padded to
+# the same shape: stage times then read in whole seconds, never wrong.
+pm_clock_var() {
+    if [[ -n "${EPOCHREALTIME:-}" ]]; then
+        printf -v "$1" '%s' "$EPOCHREALTIME"
+    else
+        printf -v "$1" '%(%s)T.000000' -1
+    fi
+}
+
+# The key=seconds words of the pass in progress, for the `pass` event.
+PM_PASS_TIMES=""
+
+# Runs stage "$2..." and appends "$1=<seconds>" to PM_PASS_TIMES. Called as
+# the last command of its list, so set -e reaches the stage as it did when
+# the loop called it directly.
+pm_pass_stage() {
+    local key="$1" t0 t1 secs
+    shift
+    pm_clock_var t0
+    "$@"
+    pm_clock_var t1
+    pm_elapsed_var secs "$t0" "$t1"
+    PM_PASS_TIMES+=" $key=$secs"
+}
+
+# One deliver pass: every stage once, in this order, then one `pass` event
+# with each stage's elapsed seconds and the total (see EVENT STREAM). A
+# TERM/INT (cmd_deliver's trap sets PM_STOP_REQUESTED) ends the pass at the
+# next stage boundary: each stage is whole on its own and the next process
+# runs them all again. Such a pass's event names only the stages that ran.
+pm_deliver_pass() {
+    local project="$1" t0 t1 total
+    pm_clock_var t0
+    PM_PASS_TIMES=""
+    pm_pass_stage index fs_pm_index_ensure
+    pm_pass_stage hook-reap pm_hook_reap
+    pm_pass_stage route pm_route_pass "$project"
+    (( PM_STOP_REQUESTED )) || pm_pass_stage held pm_held_pass "$project"
+    (( PM_STOP_REQUESTED )) || pm_pass_stage finalize-held pm_finalize_held_pass "$project"
+    (( PM_STOP_REQUESTED )) || pm_pass_stage fetch-wait pm_fetch_wait_pass "$project"
+    (( PM_STOP_REQUESTED )) || pm_pass_stage retry pm_retry_pass "$project"
+    (( PM_STOP_REQUESTED )) || pm_pass_stage harvest pm_harvest_pass "$project"
+    (( PM_STOP_REQUESTED )) || pm_pass_stage regate-timer pm_regate_timer_pass "$project"
+    (( PM_STOP_REQUESTED )) || pm_pass_stage k8s-dead-reap pm_k8s_dead_reap_pass
+    (( PM_STOP_REQUESTED )) || pm_pass_stage k8s-retention pm_k8s_retention_pass
+    (( PM_STOP_REQUESTED )) || pm_pass_stage deferral pm_deferral_pass
+    (( PM_STOP_REQUESTED )) || pm_pass_stage hook pm_hook_pass "$project"
+    pm_clock_var t1
+    pm_elapsed_var total "$t0" "$t1"
+    pm_event "pass${PM_PASS_TIMES} total=$total"
+}
+
 cmd_deliver() {
     local project="" once=0
     while [[ $# -gt 0 ]]; do
@@ -9289,19 +9363,7 @@ cmd_deliver() {
     printf '%s\n' "$project" > "$STATE/project"
 
     if (( once )); then
-        fs_pm_index_ensure
-        pm_hook_reap
-        pm_route_pass "$project"
-        pm_held_pass "$project"
-        pm_finalize_held_pass "$project"
-        pm_fetch_wait_pass "$project"
-        pm_retry_pass "$project"
-        pm_harvest_pass "$project"
-        pm_regate_timer_pass "$project"
-        pm_k8s_dead_reap_pass
-        pm_k8s_retention_pass
-        pm_deferral_pass
-        pm_hook_pass "$project"
+        pm_deliver_pass "$project"
         return 0
     fi
 
@@ -9317,19 +9379,7 @@ cmd_deliver() {
     # each stage is whole on its own and the next process runs them all
     # again, while the drain's marks must land inside the grace period.
     while (( ! stop )); do
-        fs_pm_index_ensure
-        pm_hook_reap
-        pm_route_pass "$project"
-        (( stop )) || pm_held_pass "$project"
-        (( stop )) || pm_finalize_held_pass "$project"
-        (( stop )) || pm_fetch_wait_pass "$project"
-        (( stop )) || pm_retry_pass "$project"
-        (( stop )) || pm_harvest_pass "$project"
-        (( stop )) || pm_regate_timer_pass "$project"
-        (( stop )) || pm_k8s_dead_reap_pass
-        (( stop )) || pm_k8s_retention_pass
-        (( stop )) || pm_deferral_pass
-        (( stop )) || pm_hook_pass "$project"
+        pm_deliver_pass "$project"
         (( stop )) && break
         sleep "${FORK_SANDBOX_POSTMASTER_INTERVAL:-15}" &
         sleep_pid=$!
