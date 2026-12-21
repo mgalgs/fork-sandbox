@@ -1818,6 +1818,24 @@ pm_header() {
     return 0
 }
 
+# pm_header into variable $1 instead of stdout (`pm_header_var mid "$f"
+# Message-ID`): the same value, without the command substitution's fork.
+# The route pass reads every stored message's Message-ID on every pass, so
+# on a store of tens of thousands of messages that fork, not the read, was
+# the cost. A file that cannot be opened leaves $1 empty, as pm_header does.
+pm_header_var() {
+    local _phv_line
+    printf -v "$1" '%s' ''
+    while IFS= read -r _phv_line; do
+        [[ -z "$_phv_line" ]] && break
+        if [[ "$_phv_line" == "$3:"* ]]; then
+            printf -v "$1" '%s' "${_phv_line#"$3": }"
+            return 0
+        fi
+    done < "$2" || true
+    return 0
+}
+
 # Header $2 of thread $1's root message (the one whose Message-ID is the
 # thread id; empty when there is none or it lacks the header). The root is
 # immutable, so this is the record of a kickoff-only fact about the thread.
@@ -6553,8 +6571,11 @@ pm_wake_or_pend() {
 pm_process_message() {
     local project="$1" f="$2"
     local mid tid from to cc x_hops operator_mail=0
-    mkdir -p -- "$ROUTED"
-    mid="$(pm_header "$f" Message-ID)"
+    # Fork-free up to here: nearly every message is already routed, and the
+    # route pass meets each one again on every pass. The caller makes
+    # $ROUTED. The marker is looked up afresh each time, never cached, so a
+    # marker another path made or a hand removed since the last pass counts.
+    pm_header_var mid "$f" Message-ID
     [[ -e "$ROUTED/$mid" ]] && return 0
     tid="$(pm_header "$f" Thread-ID)"
 
@@ -7025,6 +7046,9 @@ pm_route_resume() {
 pm_route_pass() {
     local project="$1" f
     [[ ! -d "$ROUTE_PENDING" ]] || pm_route_resume "$project"
+    # Once per pass, not once per message (pm_process_message's fast path
+    # must not spawn); checked first so an existing dir costs no mkdir.
+    [[ -d "$ROUTED" ]] || mkdir -p -- "$ROUTED"
     for f in "$MAIL_ROOT"/threads/*/*.msg; do
         [[ -e "$f" ]] || continue
         (( ! PM_STOP_REQUESTED )) || return 0
@@ -9327,7 +9351,7 @@ pm_thread_unrouted_count() {
     local tid="$1" f mid unrouted=0
     for f in "$MAIL_ROOT/threads/$tid"/*.msg; do
         [[ -e "$f" ]] || continue
-        mid="$(pm_header "$f" Message-ID)"
+        pm_header_var mid "$f" Message-ID
         [[ -n "$mid" && -e "$ROUTED/$mid" ]] || unrouted=$(( unrouted + 1 ))
     done
     printf '%s' "$unrouted"
