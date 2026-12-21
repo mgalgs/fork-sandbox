@@ -2356,16 +2356,16 @@ thread routes it.
      `postmaster status --thread <thread-id> --json` prints), the last two
      in a temp dir under the state dir that is removed when the gate
      returns, on every path. A gate is thereby pinned to the view the
-     postmaster decides on. A seat with `pipelines:` also gets
-     `FS_HOOK_PIPELINE_SIZE_FILE` and `FS_HOOK_CHECKOUT_FILE`, and one with
+     postmaster decides on. Every seat also gets `FS_HOOK_CHECKOUT_FILE`,
+     a seat with `pipelines:` `FS_HOOK_PIPELINE_SIZE_FILE`, and one with
      `finalize:` `FS_HOOK_FINALIZE_FLOOR_FILE`, all paths in that same temp
-     dir: on exit 0 the gate **may** write one token to each — a size key
-     of the seat's table, a full 40- or 64-hex commit sha the wake starts
-     from, and one the finalized head must descend from. Anything else (no
+     dir: on exit 0 the gate **may** write one token to each — a full 40-
+     or 64-hex commit sha the wake starts from, a size key of the seat's
+     table, and one the finalized head must descend from. Anything else (no
      file, empty, malformed, an unknown key, a sha the project repo does not
-     have) is the `default` row, today's checkout and no floor; see
-     "Composed seats" under "The wake". Seats without the keys get none of
-     these variables.
+     have) is today's checkout, the `default` row and no floor; see
+     "Composed seats" under "The wake". Seats without the keys get neither
+     of the last two variables.
    - **A deferral is remembered.** `wake-deferred/<thread-id>` holds one
      `<agent> <message-id> <due> <attempt>` line per deferred seat (a
      later defer of the same seat replaces its line): `<due>` is when its
@@ -2542,11 +2542,12 @@ its in-run review legs read `$base...HEAD`, so the base must be the commit
 the other reviewers already saw. Its own lineage is the fallback only when
 no target is recorded. Non-composed seats keep the rule above.
 
-**The gate may pick where the wake starts.** A composed seat's gate may
-write one sha (40 or 64 hex) to `FS_HOOK_CHECKOUT_FILE`. When it names a
-commit in the project repo, the wake checks that sha out instead of the
-review target or its lineage, on both backends, and the sha is the run's
-base: review legs read `<sha>...HEAD`, `FS_FINALIZE_BASE` is that sha, and
+**The gate may pick where the wake starts.** Any seat's gate, composed or
+not, may write one sha (40 or 64 hex) to `FS_HOOK_CHECKOUT_FILE`. When it
+names a commit in the project repo, the wake checks that sha out instead of
+the review target or its lineage, on both backends, and records it as the
+run's `CHECKOUT` (a retry reuses it; a plain seat logs a `checkout` event).
+For a composed seat the sha is also the run's base: review legs read `<sha>...HEAD`, `FS_FINALIZE_BASE` is that sha, and
 a gate floor that is not its ancestor fails finalize as
 `floor-not-ancestor`. Anything else (no file, empty, malformed, a sha the
 repo does not have) keeps the checkout above. A well-formed sha the repo

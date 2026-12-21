@@ -110,6 +110,7 @@ cs_wake() {
     once
 }
 pipeline_events() { grep -F 'pm pipeline ' "$work/once.out" || true; }
+checkout_events() { grep -F 'pm checkout ' "$work/once.out" || true; }
 
 # ============================================================
 printf '\n== composed seats: the gate picks the row ==\n'
@@ -438,11 +439,11 @@ high
 <state>
 <project>
 <state>" "$(cs_argv_shape)"
-check "plain local seat: the gate env's keys are exactly as before" \
-    "FS_HOOK_AGENT FS_HOOK_EVENT FS_HOOK_EXPORT_FILE FS_HOOK_MAIL_ROOT FS_HOOK_MESSAGE FS_HOOK_MESSAGE_FILE FS_HOOK_REPO FS_HOOK_STATUS_FILE FS_HOOK_THREAD FS_HOOK_UPSTREAM_STATE " \
+check "plain local seat: the gate env's keys are as before, plus the checkout file" \
+    "FS_HOOK_AGENT FS_HOOK_CHECKOUT_FILE FS_HOOK_EVENT FS_HOOK_EXPORT_FILE FS_HOOK_MAIL_ROOT FS_HOOK_MESSAGE FS_HOOK_MESSAGE_FILE FS_HOOK_REPO FS_HOOK_STATUS_FILE FS_HOOK_THREAD FS_HOOK_UPSTREAM_STATE " \
     "$(cs_env_keys "$CS_OUT/env-alice")"
-check "plain local seat: the run record's keys are exactly as before" \
-    "AGENT THREAD TRIGGER RUN_DIR INBOX HARNESS MODEL NETWORK BRANCH RESUMED PENDING_MSGS VIA SPAWNED_AT BACKEND REVIEW_TARGET ON_SILENCE " \
+check "plain local seat: the run record's keys are as before, plus CHECKOUT" \
+    "AGENT THREAD TRIGGER RUN_DIR INBOX HARNESS MODEL NETWORK BRANCH RESUMED PENDING_MSGS VIA SPAWNED_AT BACKEND CHECKOUT REVIEW_TARGET ON_SILENCE " \
     "$(cs_env_keys "$(latest_env_for_agent alice)")"
 not_contains "plain seat: its gate env has no size file" "$(cat "$CS_OUT/env-alice")" \
     "FS_HOOK_PIPELINE_SIZE_FILE"
@@ -479,8 +480,8 @@ sonnet
 <wake>/outbox
 <project>
 <state>" "$(cs_argv_shape)"
-check "plain k8s seat: the gate env's keys are exactly as before" \
-    "FS_HOOK_AGENT FS_HOOK_EVENT FS_HOOK_EXPORT_FILE FS_HOOK_MAIL_ROOT FS_HOOK_MESSAGE FS_HOOK_MESSAGE_FILE FS_HOOK_REPO FS_HOOK_STATUS_FILE FS_HOOK_THREAD FS_HOOK_UPSTREAM_STATE " \
+check "plain k8s seat: the gate env's keys are as before, plus the checkout file" \
+    "FS_HOOK_AGENT FS_HOOK_CHECKOUT_FILE FS_HOOK_EVENT FS_HOOK_EXPORT_FILE FS_HOOK_MAIL_ROOT FS_HOOK_MESSAGE FS_HOOK_MESSAGE_FILE FS_HOOK_REPO FS_HOOK_STATUS_FILE FS_HOOK_THREAD FS_HOOK_UPSTREAM_STATE " \
     "$(cs_env_keys "$CS_OUT/env-karen")"
 not_contains "plain k8s seat: its gate env has no size file" "$(cat "$CS_OUT/env-karen")" \
     "FS_HOOK_PIPELINE_SIZE_FILE"
@@ -492,6 +493,46 @@ done
 for cs_flag in --pipeline --wake-reply; do
     check "plain k8s seat: no $cs_flag" 0 "$(flag_count "$cs_flag")"
 done
+
+# ============================================================
+printf '\n== plain seats: the gate may pick the start sha ==\n'
+# ============================================================
+
+cs_start_wake alice "$cs_start"
+check "plain start (local): the gate's sha is the one --checkout" "1 $cs_start" \
+    "$(flag_count --checkout) $(flag_value --checkout)"
+check "plain start (local): the run record keeps it" "$cs_start" \
+    "$(env_val "$(latest_env_for_agent alice)" CHECKOUT)"
+contains "plain start (local): a checkout event names it" "$(checkout_events)" \
+    "checkout thread=${cs_tid:0:8} agent=alice checkout=$cs_start"
+check "plain start (local): still no pipeline event" "" "$(pipeline_events)"
+cs_start_wake karen "$cs_start"
+check "plain start (k8s): the gate's sha is the one --checkout" "1 $cs_start" \
+    "$(flag_count --checkout) $(flag_value --checkout)"
+check "plain start (k8s): the run record keeps it" "$cs_start" \
+    "$(env_val "$(latest_env_for_agent karen)" CHECKOUT)"
+cs_start_wake karen "abc"
+check "plain start (k8s): a malformed token keeps today's checkout" 0 "$(flag_count --checkout)"
+contains "plain start (k8s): ... and the event shows what was refused" "$(checkout_events)" \
+    "checkout thread=${cs_tid:0:8} agent=karen checkout=- checkout_requested=abc"
+cs_start_wake karen "$(printf '%040d' 7)"
+check "plain start (k8s): a sha the repo does not have keeps today's checkout" 0 "$(flag_count --checkout)"
+cs_start_wake karen ""
+check "plain start (k8s): no token, no --checkout and no event" "0 " \
+    "$(flag_count --checkout) $(checkout_events)"
+export FORK_SANDBOX_POSTMASTER_RETRY_BACKOFF=0,0
+cs_start_wake alice "$cs_start"
+cs_calls_before="$(cs_calls)"
+rm -f -- "$CS_OUT/checkout"
+finish_run alice 1
+once
+: > "$STUB_ARGV_LOG"
+: > "$work/once.out"
+once
+check "plain start retry: the retry reuses the admitted sha" "1 $cs_start" \
+    "$(flag_count --checkout) $(flag_value --checkout)"
+check "plain start retry: the gate is not asked again" "$cs_calls_before" "$(cs_calls)"
+unset FORK_SANDBOX_POSTMASTER_RETRY_BACKOFF
 
 # ============================================================
 printf '\n== composed seats: a sets seat starts from the target ==\n'
