@@ -23,7 +23,8 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
 
 # Writes a store of $2 threads of $3 messages each under mail root $1, every
 # message already routed, every odd thread with a review target, every third
-# with a spent retry record: the shape of a long-lived store between bursts.
+# with a spent retry record, every fifth with a spent wake deferral: the
+# shape of a long-lived store between bursts.
 # Records the postmaster writes itself (retry) take the shape its writer
 # (pm_retry_raw_write) gives them.
 # Written directly (python, not `mail send`) because tens of thousands of
@@ -57,6 +58,16 @@ for t in range(nt):
         with open(os.path.join(rd, "dana"), "w") as f:
             f.write("FAILS=3\nSTATE=exhausted\nREASON=failed\nTRIGGER=%s\n"
                     "ATTEMPT=3\nMAX=3\nLAST_FAILED_RUN=pc-run-%d\n" % (tid, t))
+    if t % 5 == 2:
+        # A wake deferral whose timed re-gates are spent (4, the default),
+        # long since flagged: it stands until a wake clears it.
+        pm = os.path.join(root, ".postmaster")
+        for sub in ("wake-deferred", "deferral-marks"):
+            os.makedirs(os.path.join(pm, sub), exist_ok=True)
+        with open(os.path.join(pm, "wake-deferred", tid), "w") as f:
+            f.write("carol %s 0 4\n" % tid)
+        with open(os.path.join(pm, "deferral-marks", tid), "w") as f:
+            f.write("%d\n" % per)
 PY
 }
 
@@ -146,6 +157,8 @@ pc_check_stage "hook pass over $PC_THREADS threads, half with a review target" \
     pm_hook_pass "$PROJECT_DIR"
 pc_check_stage "retry pass over $(( PC_THREADS / 3 )) spent retry records" \
     pm_retry_pass "$PROJECT_DIR"
+pc_check_stage "regate-timer pass over $(( PC_THREADS / 5 )) spent wake deferrals" \
+    pm_regate_timer_pass "$PROJECT_DIR"
 # The measurement itself: a stage that cannot run counts as unmeasured,
 # never as cheap.
 if (( pc_have_pidns )); then

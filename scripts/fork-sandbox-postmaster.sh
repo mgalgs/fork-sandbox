@@ -4703,8 +4703,12 @@ pm_upstream_state() {
     [[ "$st" == closed ]] && printf closed || printf open
 }
 
+# Fork-free: the regate-timer and deferral passes ask it of every thread
+# with a standing record on every pass.
 pm_upstream_closed() {
-    [[ "$(pm_upstream_state "$1")" == closed ]]
+    local st
+    fs_pm_env_read st "$UPSTREAM_STATE/$1.env" STATE
+    [[ "$st" == closed ]]
 }
 
 # The one refusal every spawn path emits for a closed thread. Spends no
@@ -7859,14 +7863,17 @@ pm_retry_malformed_schedule() {
 # thread is left alone, and hops/budget/reserve apply as to any follow-up
 # wake.
 PM_REGATE_ATTEMPT=""
+# $4, for the timer trigger only, is pm_regate_attempts already read (the
+# timer pass reads it once per pass). A record whose re-gates are spent
+# stands until a wake clears it, so the timer meets it on every pass: it
+# costs no process, and the clock is read only for a line still counting.
 pm_regate_deferred() {
-    local project="$1" tid="$2" rid="$3" agent mid max=0 now=0 next
+    local project="$1" tid="$2" rid="$3" agent mid max=0 now="" next
     [[ -s "$WAKE_DEFERRED/$tid" ]] || return 0
     pm_upstream_closed "$tid" && return 0
     if [[ -z "$rid" ]]; then
-        max="$(pm_regate_attempts)"
+        max="${4:-$(pm_regate_attempts)}"
         (( max > 0 )) || return 0
-        now="$(pm_now)"
     fi
     local -a records=()
     mapfile -t records < "$WAKE_DEFERRED/$tid"
@@ -7875,7 +7882,9 @@ pm_regate_deferred() {
         pm_deferral_parse "$rec" || continue
         agent="$PM_DEF_AGENT" mid="$PM_DEF_MID"
         if [[ -z "$rid" ]]; then
-            (( PM_DEF_ATTEMPT < max && PM_DEF_DUE <= now )) || continue
+            (( PM_DEF_ATTEMPT < max )) || continue
+            [[ -n "$now" ]] || now="$(pm_now)"
+            (( PM_DEF_DUE <= now )) || continue
         fi
         fs_pm_find_live_run "$agent" "$tid" >/dev/null && continue
         if [[ -n "$rid" ]]; then
@@ -7897,11 +7906,12 @@ pm_regate_deferred() {
 # resets the line) is seen first, and before pm_deferral_pass, so a line
 # spent this pass flags this pass.
 pm_regate_timer_pass() {
-    local project="$1" f
-    (( $(pm_regate_attempts) > 0 )) || return 0
+    local project="$1" f max
+    max="$(pm_regate_attempts)"
+    (( max > 0 )) || return 0
     for f in "$WAKE_DEFERRED"/*; do
         [[ -s "$f" ]] || continue
-        pm_regate_deferred "$project" "${f##*/}" ""
+        pm_regate_deferred "$project" "${f##*/}" "" "$max"
     done
 }
 
