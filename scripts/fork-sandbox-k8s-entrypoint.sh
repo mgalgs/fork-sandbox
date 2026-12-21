@@ -518,7 +518,7 @@ discover_model_facts() {
             if [[ -z "$probe_ids" ]]; then
                 kind=catalog
                 why="the endpoint's model catalog could not be read ($url: $fetch_note)"
-            elif ! printf '%s\n' "$probe_ids" | grep -qxF "$model"; then
+            elif ! grep -qxF "$model" <<< "$probe_ids"; then
                 kind=unlisted
                 why="the endpoint's listing does not contain that id"
             else
@@ -1372,7 +1372,7 @@ discover_pipeline_pi_facts() {
             if [[ -z "$probe_ids" ]]; then
                 kind=catalog
                 why="the endpoint's model catalog could not be read ($url: $fetch_note)"
-            elif ! printf '%s\n' "$probe_ids" | grep -qxF "$id"; then
+            elif ! grep -qxF "$id" <<< "$probe_ids"; then
                 kind=unlisted
                 why="the endpoint's listing does not contain that id"
             else

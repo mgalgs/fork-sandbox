@@ -5811,7 +5811,7 @@ cmd_upgrade_postmaster() {
     [[ -z "$K8S_MAIL_API_TOKENS_FILE$K8S_MAIL_API_TOKENS_SECRET" ]] || want+=(mail-api)
     local name
     for name in "${want[@]}"; do
-        cut -f2 <<< "$rows" | grep -qxF "$name" || \
+        grep -qxF "$name" < <(cut -f2 <<< "$rows") || \
             upgrade_fail verify "the pod has no '$name' container."
     done
     local pod spec_image run_image ready bad=()
