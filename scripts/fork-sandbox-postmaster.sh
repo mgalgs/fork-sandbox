@@ -638,13 +638,14 @@
 #      FS_HOOK_MESSAGE_FILE (the trigger's .msg, absolute),
 #      FS_HOOK_EXPORT_FILE (= `mail export <tid> --json`) and
 #      FS_HOOK_STATUS_FILE (= `status --thread <tid> --json`), the last two
-#      in a temp dir under $STATE removed when the gate returns. A seat
-#      with `pipelines:` also gets FS_HOOK_PIPELINE_SIZE_FILE and
-#      FS_HOOK_CHECKOUT_FILE, and one with `finalize:`
+#      in a temp dir under $STATE removed when the gate returns. Every
+#      seat also gets FS_HOOK_CHECKOUT_FILE, a seat with `pipelines:`
+#      FS_HOOK_PIPELINE_SIZE_FILE, and one with `finalize:`
 #      FS_HOOK_FINALIZE_FLOOR_FILE, all paths in that same temp dir: on
 #      exit 0 the gate MAY write one token to each (a size key; a 40- or
 #      64-hex sha to the other two), read when it returns (see THE WAKE's
-#      composed seats). Seats without the keys get none. Output
+#      composed seats). Seats without the keys get none of the last two.
+#      Output
 #      goes to $STATE/hooks/logs/.
 #
 #   A candidate that clears rules 0-5 is spawned per THE WAKE below -- unless
@@ -5572,13 +5573,13 @@ pm_wake_gate() {
         pm_event "wake-gate-error thread=${tid:0:8} agent=$agent reason=context"
         return 0
     fi
-    # A composed seat's gate may also choose the wake's pipeline row, its
-    # finalize floor and its start sha, by writing one token to each file below; the
-    # caller reads them after the gate (pm_spawn_wake's PM_GATE_* locals).
-    local -a gate_extra=()
+    # Any gate may choose the wake's start sha, and a composed seat's gate
+    # also its pipeline row and finalize floor, by writing one token to each
+    # file below; the caller reads them after the gate (pm_spawn_wake's
+    # PM_GATE_* locals).
+    local -a gate_extra=("FS_HOOK_CHECKOUT_FILE=$ctx/checkout")
     [[ -z "$has_pipelines" ]] || gate_extra+=("FS_HOOK_PIPELINE_SIZE_FILE=$ctx/pipeline-size")
     [[ -z "$has_finalize" ]] || gate_extra+=("FS_HOOK_FINALIZE_FLOOR_FILE=$ctx/finalize-floor")
-    [[ -z "$has_pipelines" ]] || gate_extra+=("FS_HOOK_CHECKOUT_FILE=$ctx/checkout")
     pm_hook_env "wake-when" "$tid" "FS_HOOK_AGENT=$agent" "FS_HOOK_MESSAGE=$mid" \
         "FS_HOOK_MESSAGE_FILE=$msg_file" "FS_HOOK_EXPORT_FILE=$ctx/export.json" \
         "FS_HOOK_STATUS_FILE=$ctx/status.json" "${gate_extra[@]}"
@@ -5591,7 +5592,7 @@ pm_wake_gate() {
     ) || rc=$?
     if (( rc == 0 )); then
         [[ -z "$has_pipelines" ]] || PM_GATE_SIZE_TOKEN="$(pm_gate_token "$ctx/pipeline-size")"
-        [[ -z "$has_pipelines" ]] || PM_GATE_CHECKOUT_TOKEN="$(pm_gate_token "$ctx/checkout")"
+        PM_GATE_CHECKOUT_TOKEN="$(pm_gate_token "$ctx/checkout")"
         [[ -z "$has_finalize" ]] || PM_GATE_FLOOR_TOKEN="$(pm_gate_token "$ctx/finalize-floor")"
     fi
     rm -rf -- "$ctx"
@@ -5631,15 +5632,16 @@ pm_composed_args() {
     fi
 }
 
-# A composed wake's run-record lines (none for any other seat); reads
-# pm_spawn_wake's own locals. A retry reads PIPELINE_SIZE/FINALIZE_FLOOR/
-# CHECKOUT back (the gate does not run again).
+# A wake's gate-chosen run-record lines: CHECKOUT for every seat, and a
+# composed wake's PIPELINE_SIZE/PIPELINE_SPEC/FINALIZE_FLOOR; reads
+# pm_spawn_wake's own locals. A retry reads them back (the gate does not
+# run again).
 pm_composed_record() {
+    printf 'CHECKOUT=%s\n' "$pm_wake_checkout"
     [[ -n "$pipelines" ]] || return 0
     printf 'PIPELINE_SIZE=%s\n' "$pm_wake_size"
     printf 'PIPELINE_SPEC=%s\n' "$pipeline_spec"
     printf 'FINALIZE_FLOOR=%s\n' "$pm_wake_floor"
-    printf 'CHECKOUT=%s\n' "$pm_wake_checkout"
 }
 
 # One token a wake gate left in file $1: its first line, trimmed, at most 4
@@ -5775,37 +5777,37 @@ pm_spawn_wake() {
     # checked again once the fetch-wait gates below have run.
     local pm_wake_checkout_wait=""
     local pipeline_step1_action="" pipeline_step1_harness="" pipeline_step1_model=""
+    local size_token="" floor_token="" checkout_token="" checkout_shown=""
+    if [[ -n "${PM_WAKE_ADMITTED:-}" ]]; then
+        size_token="${PM_WAKE_SIZE:-}" floor_token="${PM_WAKE_FLOOR:-}"
+        checkout_token="${PM_WAKE_CHECKOUT:-}"
+    elif [[ -n "$is_retry" ]]; then
+        local retry_rid
+        retry_rid="$(pm_seat_last_run "$tid" "$agent")"
+        if [[ -n "$retry_rid" ]]; then
+            size_token="$(fs_pm_env_get "$RUNS/$retry_rid.env" PIPELINE_SIZE)"
+            floor_token="$(fs_pm_env_get "$RUNS/$retry_rid.env" FINALIZE_FLOOR)"
+            checkout_token="$(fs_pm_env_get "$RUNS/$retry_rid.env" CHECKOUT)"
+        fi
+    else
+        size_token="$PM_GATE_SIZE_TOKEN" floor_token="$PM_GATE_FLOOR_TOKEN"
+        checkout_token="$PM_GATE_CHECKOUT_TOKEN"
+        pipeline_requested="$(pm_pipeline_token_shown "$size_token")"
+    fi
+    # The gate's start sha, for any seat: the wake checks it out instead of
+    # the review target or its lineage, and so it is the run's base. Only a
+    # sha the project repo has counts; a malformed token is today's checkout
+    # at once, the refused token shown in the event. A well-formed sha not
+    # there yet waits for the fetch-wait gates below (pm_wake_checkout_wait).
+    if [[ "$checkout_token" =~ $PM_FINALIZE_FLOOR_RE ]] \
+        && git -C "$project" cat-file -e "$checkout_token^{commit}" 2>/dev/null; then
+        pm_wake_checkout="$checkout_token"
+    elif [[ "$checkout_token" =~ $PM_FINALIZE_FLOOR_RE ]]; then
+        pm_wake_checkout_wait="$checkout_token"
+    elif [[ -n "$checkout_token" ]]; then
+        checkout_shown=" checkout_requested=$(pm_pipeline_token_shown "$checkout_token")"
+    fi
     if [[ -n "$pipelines" ]]; then
-        local size_token="" floor_token="" checkout_token="" checkout_shown=""
-        if [[ -n "${PM_WAKE_ADMITTED:-}" ]]; then
-            size_token="${PM_WAKE_SIZE:-}" floor_token="${PM_WAKE_FLOOR:-}"
-            checkout_token="${PM_WAKE_CHECKOUT:-}"
-        elif [[ -n "$is_retry" ]]; then
-            local retry_rid
-            retry_rid="$(pm_seat_last_run "$tid" "$agent")"
-            if [[ -n "$retry_rid" ]]; then
-                size_token="$(fs_pm_env_get "$RUNS/$retry_rid.env" PIPELINE_SIZE)"
-                floor_token="$(fs_pm_env_get "$RUNS/$retry_rid.env" FINALIZE_FLOOR)"
-                checkout_token="$(fs_pm_env_get "$RUNS/$retry_rid.env" CHECKOUT)"
-            fi
-        else
-            size_token="$PM_GATE_SIZE_TOKEN" floor_token="$PM_GATE_FLOOR_TOKEN"
-            checkout_token="$PM_GATE_CHECKOUT_TOKEN"
-            pipeline_requested="$(pm_pipeline_token_shown "$size_token")"
-        fi
-        # The gate's start sha: the wake checks it out instead of the review
-        # target, and so it is the run's base. Only a sha the project repo
-        # has counts; a malformed token is today's checkout at once, the
-        # refused token shown in the event. A well-formed sha not there yet
-        # waits for the fetch-wait gates below (pm_wake_checkout_wait).
-        if [[ "$checkout_token" =~ $PM_FINALIZE_FLOOR_RE ]] \
-            && git -C "$project" cat-file -e "$checkout_token^{commit}" 2>/dev/null; then
-            pm_wake_checkout="$checkout_token"
-        elif [[ "$checkout_token" =~ $PM_FINALIZE_FLOOR_RE ]]; then
-            pm_wake_checkout_wait="$checkout_token"
-        elif [[ -n "$checkout_token" ]]; then
-            checkout_shown=" checkout_requested=$(pm_pipeline_token_shown "$checkout_token")"
-        fi
         pm_wake_size="$(pm_pipeline_choose "$pipelines" "$size_token")"
         pipeline_spec="$(pm_pipeline_spec "$pipelines" "$pm_wake_size")"
         if [[ "$is_retry" == cover ]]; then
@@ -5898,15 +5900,17 @@ pm_spawn_wake() {
     # fetch above may have brought it in); still absent, the wake falls back
     # to today's checkout and the event shows the refused token. Logged
     # here, so a wake deferred above logs its pipeline once, when it starts.
-    if [[ -n "$pipelines" ]]; then
-        if [[ -n "$pm_wake_checkout_wait" ]]; then
-            if git -C "$project" cat-file -e "$pm_wake_checkout_wait^{commit}" 2>/dev/null; then
-                pm_wake_checkout="$pm_wake_checkout_wait"
-            else
-                checkout_shown=" checkout_requested=$(pm_pipeline_token_shown "$pm_wake_checkout_wait")"
-            fi
+    if [[ -n "$pm_wake_checkout_wait" ]]; then
+        if git -C "$project" cat-file -e "$pm_wake_checkout_wait^{commit}" 2>/dev/null; then
+            pm_wake_checkout="$pm_wake_checkout_wait"
+        else
+            checkout_shown=" checkout_requested=$(pm_pipeline_token_shown "$pm_wake_checkout_wait")"
         fi
+    fi
+    if [[ -n "$pipelines" ]]; then
         pm_event "pipeline thread=${tid:0:8} agent=$agent size=$pm_wake_size requested=$pipeline_requested spec=$pipeline_spec floor=${pm_wake_floor:--} checkout=${pm_wake_checkout:--}$checkout_shown"
+    elif [[ -n "$pm_wake_checkout$checkout_shown" ]]; then
+        pm_event "checkout thread=${tid:0:8} agent=$agent checkout=${pm_wake_checkout:--}$checkout_shown"
     fi
 
     # A `backend: k8s` seat with `grant: required` and no grant file yet
@@ -6393,8 +6397,8 @@ pm_spawn_wake() {
     # is HEAD, never the target, as in the k8s branch above.
     # A composed `sets` seat starts every wake from the target (see the
     # review-target block above), not only a target new to the clone.
-    # A composed seat's gate-chosen start sha (pm_wake_checkout) wins over
-    # all of that, on every wake that has one.
+    # A gate-chosen start sha (pm_wake_checkout) wins over all of that, on
+    # every wake that has one.
     local local_checkout=""
     if [[ -n "$pm_wake_checkout" ]]; then
         local_checkout="$pm_wake_checkout"
