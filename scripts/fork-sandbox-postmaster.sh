@@ -8975,11 +8975,29 @@ pm_hook_mark() {
 }
 
 pm_thread_message_count() {
-    local tid="$1" f n=0
-    for f in "$MAIL_ROOT/threads/$tid"/*.msg; do
-        [[ -e "$f" ]] && n=$(( n + 1 ))
-    done
+    local n
+    pm_thread_message_count_var n "$1"
     printf '%s' "$n"
+}
+
+# pm_thread_message_count into variable $1 (thread $2), without a fork: the
+# hook and deferral passes count every thread they visit on every pass.
+pm_thread_message_count_var() {
+    local _ptmc_f _ptmc_n=0
+    for _ptmc_f in "$MAIL_ROOT/threads/$2"/*.msg; do
+        [[ -e "$_ptmc_f" ]] && _ptmc_n=$(( _ptmc_n + 1 ))
+    done
+    printf -v "$1" '%s' "$_ptmc_n"
+}
+
+# File $2's content into variable $1 exactly as "$(cat -- "$2" 2>/dev/null)"
+# gives it -- trailing newlines dropped, empty when unreadable -- without
+# the fork. For the small marker files a per-pass walk compares against.
+pm_read_file_var() {
+    local _prf_v=""
+    { IFS= read -r -d '' _prf_v < "$2"; } 2>/dev/null || true
+    _prf_v="${_prf_v%"${_prf_v##*[!$'\n']}"}"
+    printf -v "$1" '%s' "$_prf_v"
 }
 
 # A thread is quiescent when nothing is running or waiting on it: no live
@@ -9117,11 +9135,19 @@ pm_hook_pass() {
         return 0
     fi
 
+    # Both walks visit every review target and every thread on every pass,
+    # nearly all unchanged since their marks were written: up to the mark
+    # comparison they spawn nothing (no basename, no command substitution).
+    local rt_version rt_sha m_target
     for rt in "$STATE/review-target"/*.env; do
         [[ -e "$rt" ]] || continue
-        tid="$(basename -- "$rt" .env)"
-        cur="$(fs_pm_env_get "$rt" VERSION) $(fs_pm_env_get "$rt" SHA)"
-        [[ "$(cat -- "$HOOK_MARKS/target/$tid" 2>/dev/null)" == "$cur" ]] && continue
+        tid="${rt##*/}"
+        tid="${tid%.env}"
+        fs_pm_env_read rt_version "$rt" VERSION
+        fs_pm_env_read rt_sha "$rt" SHA
+        cur="$rt_version $rt_sha"
+        pm_read_file_var m_target "$HOOK_MARKS/target/$tid"
+        [[ "$m_target" == "$cur" ]] && continue
         pm_hook_mark "$HOOK_MARKS/target" "$tid" "$cur"
         [[ -n "$(pm_hook_files on-target)" ]] || continue
         local present=0
@@ -9134,10 +9160,11 @@ pm_hook_pass() {
     local m_count m_flag flagged mark
     for d in "$MAIL_ROOT/threads"/*/; do
         [[ -d "$d" ]] || continue
-        tid="$(basename -- "$d")"
-        count="$(pm_thread_message_count "$tid")"
+        tid="${d%/}"
+        tid="${tid##*/}"
+        pm_thread_message_count_var count "$tid"
         (( count > 0 )) || continue
-        flagged="$(pm_thread_flagged "$tid")"
+        if [[ -e "$NEEDS_OPERATOR/$tid" ]]; then flagged=1; else flagged=0; fi
         m_count="" m_flag=""
         mark="$HOOK_MARKS/quiescent/$tid"
         { read -r m_count m_flag < "$mark"; } 2>/dev/null || true

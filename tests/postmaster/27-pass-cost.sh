@@ -22,7 +22,8 @@ set -uo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
 
 # Writes a store of $2 threads of $3 messages each under mail root $1, every
-# message already routed: the shape of a long-lived store between bursts.
+# message already routed, every odd thread with a review target: the shape
+# of a long-lived store between bursts.
 # Written directly (python, not `mail send`) because tens of thousands of
 # sends would take minutes; the files have the shape the mail writer gives
 # them ("<NNN>-<Message-ID>.msg", a header block, a blank line, a body).
@@ -42,6 +43,11 @@ for t in range(nt):
             f.write("Message-ID: %s\nThread-ID: %s\nFrom: @operator-x\n"
                     "To: @alice\nSubject: old\nX-Hops: 8\n\nold body\n" % (mid, tid))
         open(os.path.join(routed, mid), "w").close()
+    if t % 2:
+        rt = os.path.join(root, ".postmaster", "review-target")
+        os.makedirs(rt, exist_ok=True)
+        with open(os.path.join(rt, tid + ".env"), "w") as f:
+            f.write("BRANCH=pc-branch-%d\nSHA=%040x\nVERSION=1\nSET_BY=@alice\nSET_AT=0\n" % (t, t))
 PY
 }
 
@@ -50,28 +56,58 @@ if unshare -rpf --mount-proc true 2>/dev/null; then
     pc_have_pidns=1
 fi
 
-# Prints how many processes "$@" started, counted in a fresh pid namespace.
+# Prints how many processes "$@" started, counted in a fresh pid namespace,
+# and returns "$@"'s own status: a count of a command that failed (a stage
+# that does not exist, a deliver refused at startup) measures nothing.
 pc_forks() {
     # shellcheck disable=SC2016  # expanded by the inner bash
     unshare -rpf --mount-proc bash -c '
         read -r _ _ _ _ a < /proc/loadavg
-        "$@" > /dev/null 2>&1
+        rc=0
+        "$@" > /dev/null 2>&1 || rc=$?
         read -r _ _ _ _ b < /proc/loadavg
-        printf "%s" "$(( b - a ))"' _ "$@"
+        printf "%s" "$(( b - a ))"
+        exit "$rc"' _ "$@"
 }
 
-# The route pass alone, sourced (see the script's own tail), so the count
-# is the route pass's and nothing else's.
-pc_route_pass_only() {
+# Prints how many processes stage function "$2..." spent on mail root $1,
+# sourced (see the script's own tail) so the count is that stage's alone.
+pc_stage_forks() {
+    local root="$1"
+    shift
     # shellcheck disable=SC2016  # expanded by the inner bash
-    pc_forks bash -c 'source "$1"; pm_route_pass "$2"' _ "$postmaster" "$PROJECT_DIR"
+    FORK_SANDBOX_MAIL_ROOT="$root" pc_forks bash -c 'source "$1"; shift; "$@"' _ "$postmaster" "$@"
+}
+
+# Checks that stage "$2..." spends no more on the large store than on the
+# small one, beyond PC_SLACK; $1 names it.
+pc_check_stage() {
+    local label="$1" small large
+    shift
+    if (( ! pc_have_pidns )); then
+        ok "SKIP $label cost: no unprivileged pid namespace here"
+        return 0
+    fi
+    local small_rc=0 large_rc=0
+    small="$(pc_stage_forks "$PC_SMALL" "$@")" || small_rc=$?
+    large="$(pc_stage_forks "$PC_LARGE" "$@")" || large_rc=$?
+    printf '        %s: %s processes on the small store, %s on the large\n' "$label" "$small" "$large"
+    if (( small_rc || large_rc )) || [[ ! "$small" =~ ^[0-9]+$ || ! "$large" =~ ^[0-9]+$ ]]; then
+        no "$label: costs no more on the large store than on the small one" \
+            "not measured: exit $small_rc on the small store, $large_rc on the large; counts '$small' '$large'"
+    elif (( large - small <= PC_SLACK )); then
+        ok "$label: costs no more on the large store than on the small one"
+    else
+        no "$label: costs no more on the large store than on the small one" \
+            "small store $small, large store $large"
+    fi
 }
 
 PC_THREADS=1000
 PC_PER=20
-# A cost that does not grow with the store differs between a 10-message and
-# a 20,000-message store by at most a few processes (a glob that matches
-# nothing vs something); per-item spawning differs by tens of thousands.
+# A cost that does not grow with the store differs between the small store
+# and the large one by at most a few processes (a glob that matches nothing
+# vs something); per-item spawning differs by thousands.
 PC_SLACK=25
 
 new_scratch_root PC_SMALL
@@ -83,19 +119,30 @@ pc_make_store "$PC_LARGE" "$PC_THREADS" "$PC_PER"
 printf '\n== route pass: an already-routed message costs no process ==\n'
 # ============================================================
 
+pc_check_stage "route pass over $(( PC_THREADS * PC_PER )) routed messages" \
+    pm_route_pass "$PROJECT_DIR"
+
+# ============================================================
+printf '\n== every other stage: nothing to do costs nothing per item ==\n'
+# ============================================================
+# Two whole passes first, so every per-pass record (hook marks, the run
+# index) is in its steady state: what is measured is a pass that finds
+# nothing new.
+
+for pc_root in "$PC_SMALL" "$PC_LARGE"; do
+    FORK_SANDBOX_MAIL_ROOT="$pc_root" once
+    FORK_SANDBOX_MAIL_ROOT="$pc_root" once
+done
+pc_check_stage "hook pass over $PC_THREADS threads, half with a review target" \
+    pm_hook_pass "$PROJECT_DIR"
+# The measurement itself: a stage that cannot run counts as unmeasured,
+# never as cheap.
 if (( pc_have_pidns )); then
-    small="$(FORK_SANDBOX_MAIL_ROOT="$PC_SMALL" pc_route_pass_only)"
-    large="$(FORK_SANDBOX_MAIL_ROOT="$PC_LARGE" pc_route_pass_only)"
-    printf '        route pass: %s processes on 10 messages, %s on %s\n' \
-        "$small" "$large" "$(( PC_THREADS * PC_PER ))"
-    if (( large - small <= PC_SLACK )); then
-        ok "route pass over $(( PC_THREADS * PC_PER )) routed messages spawns no more than over 10"
+    if pc_stage_forks "$PC_SMALL" pm_no_such_stage >/dev/null; then
+        no "cost measurement: a command that fails is reported as failed" "it returned 0"
     else
-        no "route pass over $(( PC_THREADS * PC_PER )) routed messages spawns no more than over 10" \
-            "small store $small, large store $large"
+        ok "cost measurement: a command that fails is reported as failed"
     fi
-else
-    ok "SKIP route pass cost: no unprivileged pid namespace here"
 fi
 
 # ============================================================
@@ -130,8 +177,8 @@ check "marker created between passes: the message wakes no one" 0 \
 # routes again, exactly as a new one would (operator mail from a sender the
 # fleet does not know, addressed to alice).
 : > "$STUB_ARGV_LOG"
-old_tid="aaaa0007-0000-4000-8000-000000000007"
-old_mid="bbbb0007-0003-4000-8000-000000000003"
+old_tid="aaaa0006-0000-4000-8000-000000000006"
+old_mid="bbbb0006-0003-4000-8000-000000000003"
 rm -f -- "$PC_LARGE/.postmaster/routed/$old_mid"
 once
 check "marker removed between passes: the message routes again" 1 \
@@ -207,8 +254,8 @@ fi
 check "long-lived loop: the woken seat is carol" 1 \
     "$(grep -c -- "^sbx-mail-${tid3:0:8}-carol-" "$STUB_ARGV_LOG")"
 
-old_mid2="bbbb0009-0004-4000-8000-000000000004"
-old_tid2="aaaa0009-0000-4000-8000-000000000009"
+old_mid2="bbbb0008-0004-4000-8000-000000000004"
+old_tid2="aaaa0008-0000-4000-8000-000000000008"
 rm -f -- "$PC_LARGE/.postmaster/routed/$old_mid2"
 if pc_wait_spawns 2; then
     ok "long-lived loop: a marker removed between passes re-routes its message"
