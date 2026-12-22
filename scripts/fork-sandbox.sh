@@ -6311,8 +6311,11 @@ codex)
         codex_real="$(readlink -f "$codex_bin")"
         codex_bin_dir="$(readlink -f "$(dirname "$codex_bin")")"
         codex_root="$(dirname "$codex_bin_dir")"
+        # The first line is read whole and matched in the shell, not piped
+        # into `grep -q`: under pipefail, grep quitting at its first match
+        # can leave head failing on a closed pipe (ShellCheck SC2337).
         if [[ "$(head -c 2 "$codex_real" 2>/dev/null)" == '#!' ]] \
-            && head -1 "$codex_real" | grep -q node; then
+            && [[ "$(head -1 "$codex_real" 2>/dev/null)" == *node* ]]; then
             # The shebang is `env node`, so running the script by name would take
             # whatever node the sandbox PATH happens to offer -- the project's
             # pinned one, from a different major version. Name codex's own node
