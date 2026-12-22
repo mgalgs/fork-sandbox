@@ -384,6 +384,11 @@ fs_validate_scratch_dir() {
 # `realpath -m` gives it. A leaf of "", "." or ".." has no name to keep, so
 # it is resolved whole.
 #
+# Returns 1, with fs_reject_unsafe_chars's error, when the resolved
+# directory carries a character that rule refuses (a symlinked directory's
+# target name ending in a newline, say), rather than print a path that
+# names some other file.
+#
 # Callers that need an identity (one file named two ways, as the account
 # profiles' credential-to-profile map does) still compare `realpath -m`
 # forms; this is only the path that is stored, forwarded and watched.
@@ -399,8 +404,17 @@ fs_abs_path_keep_leaf() {
     else
         dir=.
     fi
-    dir="$("$FS_REALPATH" -m -- "$dir")" || return 1
-    printf '%s/%s\n' "${dir%/}" "$base"
+    # The sentinel keeps every byte of the resolved directory: a bare
+    # command substitution strips trailing newlines, so a symlinked
+    # directory whose target name ends in one would come out naming a
+    # different, similarly named sibling. The result is then held to the
+    # same unsafe-character rule as the path as given.
+    dir="$("$FS_REALPATH" -m -- "$dir" && printf x)" || return 1
+    dir="${dir%x}"
+    dir="${dir%$'\n'}"
+    dir="${dir%/}/$base"
+    fs_reject_unsafe_chars "$dir" || return 1
+    printf '%s\n' "$dir"
 }
 
 # Validate --session-state, --resume-session and --session-id together, the

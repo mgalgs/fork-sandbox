@@ -275,6 +275,25 @@ equals "flag tier: a relative Secret-mounted pin is made absolute, leaf kept" \
     "$sec/credentials.json" \
     "$(cd "$sd" && resolve "$sd" secret/credentials.json true false && printf '%s' "$FS_PROFILE_CLAUDE_CRED")"
 
+# fs_abs_path_keep_leaf itself: a directory alias is resolved, a final
+# symlink is kept, and a directory whose resolved name ends in a newline
+# (which a bare command substitution would strip, naming a sibling) is
+# refused rather than turned into another file's path.
+kd="$(newdir)"; kdr="$(realpath -m "$kd")"
+mkdir -p "$kd/real" "$kd/nl"$'\n'
+printf '{}\n' > "$kd/real/c.json"; printf '{}\n' > "$kd/nl/c.json"
+printf '{}\n' > "$kd/nl"$'\n'"/c.json"
+ln -s real "$kd/alias"; ln -s c.json "$kd/real/link.json"
+ln -s "nl"$'\n' "$kd/nlalias"
+equals "keep-leaf: a plain file behind a directory alias comes out as realpath -m gives it" \
+    "$kdr/real/c.json" "$(fs_abs_path_keep_leaf "$kd/alias/c.json")"
+equals "keep-leaf: a final symlink is kept" \
+    "$kdr/real/link.json" "$(fs_abs_path_keep_leaf "$kd/alias/link.json")"
+equals "keep-leaf: a top-level name resolves under /" "/c.json" "$(fs_abs_path_keep_leaf /c.json)"
+kout="$(fs_abs_path_keep_leaf "$kd/nlalias/c.json" 2>/dev/null)"; rc=$?
+equals "keep-leaf: a directory resolving to a name ending in a newline is refused, not stripped" \
+    "1/" "$rc/$kout"
+
 # A pin spelled through the caller's own symlink is handed over as the
 # profile's configured entry, not as that symlink: the run watches its path
 # for its whole life, and a private alias switched to another profile's
