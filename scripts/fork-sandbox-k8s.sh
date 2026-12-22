@@ -10934,17 +10934,42 @@ k8s_codex_keeper_start() {
         exec >/dev/null
         [[ -z "$K8S_DRIVER_LOCK_FD" ]] || exec {K8S_DRIVER_LOCK_FD}>&-
         [[ -z "$K8S_SUBMIT_LOCK_FD" ]] || exec {K8S_SUBMIT_LOCK_FD}>&-
-        last_hash="" warned_hash=""
+        last_hash="" warned_hash="" settled_sig="" key_conf="" hash="" exp=""
         while kill -0 "$parent_pid" 2>/dev/null; do
             if [[ "$managed" != 1 ]] \
                 && ! python3 "$script_dir/fork-sandbox-codex-refresh.py" "$auth_path"; then
                 echo "fork-sandbox-k8s: warning: host Codex token refresh failed." >&2
             fi
-            key_conf="$(k8s_render_codex_key_conf "$auth_path")" || key_conf=""
+            # Re-read the file only when its stat moved, the same check and
+            # 2s settle rule as k8s_claude_keeper_start's; what a read
+            # yields (the include, its hash, the token's exp) is kept for
+            # the ticks that skip it, and the expiry is still judged
+            # against the clock on every tick.
+            printf -v now '%(%s)T' -1
+            sig="$(LC_ALL=C exec "$FS_STAT" -L -c '%d:%i:%s:%.9Y:%.9Z' -- "$auth_path" 2>/dev/null)" || sig=""
+            if [[ -z "$settled_sig" || "$sig" != "$settled_sig" ]]; then
+                settled_sig=""
+                key_conf="$(k8s_render_codex_key_conf "$auth_path")" || key_conf=""
+                hash="" exp=""
+                if [[ -n "$key_conf" ]]; then
+                    hash="$(printf '%s' "$key_conf" | sha256sum)"
+                    hash="${hash%% *}"
+                    [[ "$managed" != 1 ]] || exp="$(k8s_codex_token_exp "$auth_path")"
+                fi
+                # Only a complete read settles: an empty include (no
+                # token, or a jq that failed) or a managed exp that did not
+                # decode is read again next tick, as before the stat check.
+                if [[ -n "$key_conf" ]] \
+                    && [[ "$managed" != 1 || "$exp" =~ ^[0-9]+$ ]] \
+                    && [[ "$sig" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9]+\.[0-9]+:([0-9]+)\.[0-9]+$ ]] \
+                    && (( now - 10#${BASH_REMATCH[1]} >= 2 )); then
+                    settled_sig="$sig"
+                fi
+            fi
             if [[ -n "$key_conf" ]]; then
-                hash="$(printf '%s' "$key_conf" | sha256sum | cut -d' ' -f1)"
+                # k8s_codex_token_fresh's test, on the exp read above.
                 if [[ "$managed" == 1 && "$hash" != "$warned_hash" ]] \
-                    && ! k8s_codex_token_fresh "$auth_path"; then
+                    && ! { [[ "$exp" =~ ^[0-9]+$ ]] && (( exp > now + 900 )); }; then
                     echo "fork-sandbox-k8s: warning: the managed Codex token expires within" >&2
                     echo "15 minutes; its maintainer has not rotated it yet." >&2
                     warned_hash="$hash"

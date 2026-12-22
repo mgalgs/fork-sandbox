@@ -38,6 +38,11 @@
 # symlink swap to a new target the way a mounted Secret updates (with the
 # new target's size and mtime equal to the old one's).
 #
+# The managed codex keeper (30s ticks) is stepped the same way: an idle
+# tick does not re-read the auth file, a rotated file is pushed on the
+# next tick, and its near-expiry warning still comes from the clock alone,
+# with the file untouched.
+#
 # Per-poll figures for the record (processes include the stubbed kubectl
 # and sleep themselves, one process per invocation, as the real ones are):
 #   before:                  pi 8 / 3 kubectl, claude 43.7 / 3,
@@ -114,7 +119,7 @@ case " $* " in
         exec 3<>"$COST_READY_FIFO"
         read -r -t 30 -u 3 _ || true
         printf '0\n' ;;
-    *"-claude-proxy -- sh -c "*)
+    *"-claude-proxy -- sh -c "*|*"-codex-proxy -- sh -c "*)
         if [[ -n "${COST_CAPTURE:-}" ]]; then
             : > "$COST_CAPTURE"
             while IFS= read -r line; do printf '%s\n' "$line" >> "$COST_CAPTURE"; done
@@ -130,8 +135,9 @@ cat > "$stub_dir/sleep" <<'STUB'
 [[ -n "${COST_READY_FIFO:-}" ]] || exit 0
 exec 3<>"$COST_READY_FIFO" 4<>"$COST_GO_FIFO"
 case "$1" in
-    2)
-        # Only the keeper's tick sleeps with stdout on /dev/null.
+    2|30)
+        # Only a keeper's tick (claude: 2s, codex: 30s) sleeps with stdout
+        # on /dev/null.
         [[ /proc/self/fd/1 -ef /dev/null ]] || exit 0
         printf 'r\n' >&3
         read -r -t 30 -u 4 _ || true ;;
@@ -397,7 +403,7 @@ keeper_start() {
 keeper_idle() { read -r -t 20 -u "$k_ready" _; }
 # keeper_tick: lets exactly one keeper tick run, and waits for it to end.
 keeper_tick() { printf 'g\n' >&"$k_go"; keeper_idle; }
-pushes() { grep -c -- '-claude-proxy -- sh -c' "$k_w/kubectl.log" 2>/dev/null || true; }
+pushes() { grep -c -- "-${k_proxy:-claude}-proxy -- sh -c" "$k_w/kubectl.log" 2>/dev/null || true; }
 reads() { grep -c . "$k_w/jq.log" 2>/dev/null || true; }
 keeper_stop() {
     : > "$k_w/done"
@@ -503,6 +509,74 @@ else
     keeper_stop
 fi
 k_lc=""
+
+printf '\n== the managed codex keeper: reads on change, warns on the clock ==\n'
+# codex_auth <file> <token-prefix> <exp>: a codex auth.json whose access
+# token is a JWT-shaped string carrying <exp>.
+codex_auth() {
+    local payload
+    payload="$(printf '{"exp":%s}' "$3" | base64 | tr -d '\n=')"
+    printf '{"tokens":{"access_token":"%s.%s.sig","account_id":"acct-cost"}}\n' \
+        "$2" "$payload" > "$1"
+}
+rd_codex="$cost_tmp/codex-seat"; mkdir -p "$rd_codex"
+# Fresh for 905s from now: still fresh (over the 900s margin) at the
+# keeper's first tick, below it a few seconds later with no change to
+# the file at all.
+codex_auth "$rd_codex/auth.json" cost-codex-0001 "$(( $(date +%s) + 905 ))"
+printf 'harness=codex\nCODEX_AUTH_PATH=%s\nCODEX_AUTH_MANAGED=1\n' "$rd_codex/auth.json" \
+    > "$rd_codex/run.env"
+sleep 2.5
+k_proxy=codex
+keeper_start "$rd_codex"
+if ! keeper_idle; then
+    no "codex: the keeper starts" "$(cat "$k_w/err")"
+else
+    c_r0="$(reads)" c_n0="$(pushes)"
+    if [[ "$c_n0" == 1 ]] && ! grep -q 'expires within' "$k_w/err"; then
+        ok "codex: pushed once on start, no expiry warning yet"
+    else
+        no "codex: pushed once on start, no expiry warning yet" "pushes=$c_n0 $(cat "$k_w/err")"
+    fi
+    # Tick until the clock crosses the margin (at most ~8s).
+    for _ in 1 2 3 4 5 6 7 8; do
+        grep -q 'expires within' "$k_w/err" && break
+        sleep 1
+        keeper_tick
+    done
+    if grep -q 'expires within' "$k_w/err"; then
+        ok "codex: the expiry warning still comes on the clock, with no file change"
+    else
+        no "codex: the expiry warning still comes on the clock, with no file change" "$(cat "$k_w/err")"
+    fi
+    if [[ "$(reads)" == "$c_r0" ]]; then
+        ok "codex: idle ticks do not re-read an unchanged auth file"
+    else
+        no "codex: idle ticks do not re-read an unchanged auth file" "reads $c_r0 -> $(reads)"
+    fi
+    codex_auth "$rd_codex/auth.json" cost-codex-0002 "$(( $(date +%s) + 7200 ))"
+    keeper_tick
+    if [[ "$(pushes)" == 2 ]] && grep -qF 'cost-codex-0002' "$k_w/capture"; then
+        ok "codex: a rotated auth file is pushed on the next tick"
+    else
+        no "codex: a rotated auth file is pushed on the next tick" "pushes=$(pushes)"
+    fi
+    # A read that fails once on a settled-age file is retried next tick.
+    codex_auth "$rd_codex/auth.json" cost-codex-0003 "$(( $(date +%s) + 7200 ))"
+    sleep 2.2
+    : > "$k_w/jq-fail"
+    keeper_tick
+    c_n1="$(pushes)"
+    rm -f -- "$k_w/jq-fail"
+    keeper_tick
+    if [[ "$c_n1" == 2 && "$(pushes)" == 3 ]] && grep -qF 'cost-codex-0003' "$k_w/capture"; then
+        ok "codex: a failed read is retried and pushed on the next tick"
+    else
+        no "codex: a failed read is retried and pushed on the next tick" "pushes failed=$c_n1 after=$(pushes)"
+    fi
+fi
+keeper_stop
+k_proxy=claude
 
 printf '\n%d ok / %d fail\n' "$pass" "$fail"
 (( fail == 0 ))
