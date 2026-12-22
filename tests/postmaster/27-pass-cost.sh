@@ -25,10 +25,10 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
 # message already routed, every odd thread with a review target, every third
 # with a spent retry record, every fifth with a spent wake deferral, every
 # fourth with an empty held-seat dir, every seventh with a standing
-# finalize hold, every ninth with a standing grant hold: the shape of a
-# long-lived store between bursts. Records the postmaster writes itself
-# (retry, held) take the shape its writers (pm_retry_raw_write,
-# pm_held_write) give them.
+# finalize hold, every ninth with a standing grant hold, every tenth with a
+# recently harvested k8s run: the shape of a long-lived store between
+# bursts. Records the postmaster writes itself (retry, held) take the shape
+# its writers (pm_retry_raw_write, pm_held_write) give them.
 # Written directly (python, not `mail send`) because tens of thousands of
 # sends would take minutes; the files have the shape the mail writer gives
 # them ("<NNN>-<Message-ID>.msg", a header block, a blank line, a body).
@@ -88,6 +88,17 @@ for t in range(nt):
         os.makedirs(hd, exist_ok=True)
         with open(os.path.join(hd, "karl"), "w") as f:
             f.write("TRIGGER=%s\nSINCE=0\nRETRY=\nQUIET=0\n" % tid)
+    if t % 10 == 3:
+        # A k8s run harvested just now: well inside the retention window.
+        pm = os.path.join(root, ".postmaster")
+        for sub in ("runs", "harvested"):
+            os.makedirs(os.path.join(pm, sub), exist_ok=True)
+        rid = "pc-k8s-run-%d" % t
+        with open(os.path.join(pm, "runs", rid + ".env"), "w") as f:
+            f.write("AGENT=karen\nTHREAD=%s\nBACKEND=k8s\n"
+                    "BRANCH=sbx-mail-%s-karen-1\nRUN_DIR=/nonexistent/%s\n"
+                    % (tid, tid[:8], rid))
+        open(os.path.join(pm, "harvested", rid), "w").close()
 PY
 }
 
@@ -185,6 +196,11 @@ pc_check_stage "held pass over $(( PC_THREADS / 4 )) released threads and $(( PC
     pm_held_pass "$PROJECT_DIR"
 pc_check_stage "finalize-held pass over $(( PC_THREADS / 7 )) standing holds" \
     pm_finalize_held_pass "$PROJECT_DIR"
+# A due retention sweep (its throttle stamp cleared), every k8s run inside
+# the window: nothing to probe or reap.
+rm -f -- "$PC_SMALL/.postmaster/k8s-retention-last" "$PC_LARGE/.postmaster/k8s-retention-last"
+pc_check_stage "due k8s-retention sweep over $(( PC_THREADS / 10 )) recent k8s runs" \
+    pm_k8s_retention_pass
 # The measurement itself: a stage that cannot run counts as unmeasured,
 # never as cheap.
 if (( pc_have_pidns )); then

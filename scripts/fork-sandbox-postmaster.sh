@@ -8458,9 +8458,13 @@ pm_k8s_retention_pass() {
     mkdir -p -- "$reaped"
     printf '%s\n' "$now" > "$stamp"
     local k8s="${FORK_SANDBOX_POSTMASTER_K8S:-$script_dir/fork-sandbox-k8s.sh}"
-    local f rid branch harvested_at probe_rc tried=0 backend
+    local f rid branch harvested_at probe_rc tried=0 backend i line
+    local -a cands=() markers=()
+    local -A harvested_mtime=()
     # Every harvested record, not just live ones: no index covers these. The
-    # per-record work is fork-free up to the stat of a k8s run's marker.
+    # per-record work is fork-free; the harvest markers of every unreaped
+    # k8s run (each one younger than the retention window until it is due)
+    # are then stat'd together, a few processes per sweep, not one per run.
     for f in "$RUNS"/*.env; do
         [[ -e "$f" ]] || continue
         rid="${f##*/}"; rid="${rid%.env}"
@@ -8468,7 +8472,20 @@ pm_k8s_retention_pass() {
         [[ -e "$HARVESTED/$rid" && ! -e "$reaped/$rid" ]] || continue
         fs_pm_env_read backend "$f" BACKEND
         [[ "$backend" == k8s ]] || continue
-        harvested_at="$("$FS_STAT" -c %Y -- "$HARVESTED/$rid" 2>/dev/null)" || continue
+        cands+=("$f")
+        markers+=("$HARVESTED/$rid")
+    done
+    # In chunks, so no argument list nears ARG_MAX. A marker that is gone or
+    # unreadable prints nothing and is skipped, as its own stat failing was.
+    for (( i = 0; i < ${#markers[@]}; i += 500 )); do
+        while IFS= read -r -d '' line; do
+            harvested_mtime[${line#* }]="${line%% *}"
+        done < <("$FS_STAT" --printf '%Y %n\0' -- "${markers[@]:i:500}" 2>/dev/null || true)
+    done
+    for f in "${cands[@]}"; do
+        rid="${f##*/}"; rid="${rid%.env}"
+        harvested_at="${harvested_mtime[$HARVESTED/$rid]:-}"
+        [[ "$harvested_at" =~ ^[0-9]+$ ]] || continue
         (( now - harvested_at >= retention )) || continue
         branch="$(fs_pm_env_get "$f" BRANCH)"
         if [[ ! "$branch" =~ $PM_K8S_REAP_BRANCH_RE ]]; then
