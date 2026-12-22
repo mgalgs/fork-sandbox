@@ -4293,11 +4293,25 @@ fs_resolve_account_profile() {
 
     if [[ -n "$flag_cred" ]]; then
         # $canon (fully resolved) chose the profile above, since a profile
-        # is keyed by the file itself however it is spelled; the run is
-        # handed the path with its final symlink kept, so a mounted Secret
-        # that swaps underneath it is still followed (see
-        # fs_abs_path_keep_leaf).
-        FS_PROFILE_CLAUDE_CRED="$(fs_abs_path_keep_leaf "$flag_cred")"
+        # is keyed by the file itself however it is spelled. The run is
+        # handed that profile's own configured pool entry for the file, not
+        # the caller's spelling of it: a run watches its credential path for
+        # as long as it lives, and a caller's private symlink switched to
+        # another profile's file later would feed that file's token into a
+        # run whose profile, repo guard and record all say this one. The
+        # entry keeps its final symlink, so a pool entry that is a mounted
+        # Secret is still followed as it swaps (see fs_abs_path_keep_leaf).
+        local -a flag_pool
+        local flag_entry flag_chosen=""
+        IFS=':' read -r -a flag_pool <<< "${FS_PROFILE_POOL[$FS_PROFILE]}"
+        for flag_entry in "${flag_pool[@]}"; do
+            if [[ "$("$FS_REALPATH" -m "$flag_entry")" == "$canon" ]]; then
+                flag_chosen="$flag_entry"
+                break
+            fi
+        done
+        [[ -n "$flag_chosen" ]] || flag_chosen="$flag_cred"
+        FS_PROFILE_CLAUDE_CRED="$(fs_abs_path_keep_leaf "$flag_chosen")"
         FS_PROFILE_CLAUDE_VIA="flag"
         if [[ ! -f "$FS_PROFILE_CLAUDE_CRED" ]]; then
             echo "Error: --claude-credentials names '$FS_PROFILE_CLAUDE_CRED'," >&2

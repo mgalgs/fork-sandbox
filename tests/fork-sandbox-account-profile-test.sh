@@ -275,6 +275,21 @@ equals "flag tier: a relative Secret-mounted pin is made absolute, leaf kept" \
     "$sec/credentials.json" \
     "$(cd "$sd" && resolve "$sd" secret/credentials.json true false && printf '%s' "$FS_PROFILE_CLAUDE_CRED")"
 
+# A pin spelled through the caller's own symlink is handed over as the
+# profile's configured entry, not as that symlink: the run watches its path
+# for its whole life, and a private alias switched to another profile's
+# file later must not feed that file into a run billed and guarded as this
+# profile.
+ad="$(newdir)"; aa="$(fake_cred "$ad/alpha.json")"; ab="$(fake_cred "$ad/beta.json")"
+printf 'PROFILE_alpha_CLAUDE_POOL=%s\nPROFILE_beta_CLAUDE_POOL=%s\n' "$aa" "$ab" > "$ad/profiles.env"
+ln -s alpha.json "$ad/my-pin.json"
+resolve "$ad" "$ad/my-pin.json" true false; rc=$?
+equals "flag tier: a pin through a caller's alias is handed the profile's own entry" \
+    "0/alpha/flag/$aa" "$rc/$FS_PROFILE/$FS_PROFILE_CLAUDE_VIA/$FS_PROFILE_CLAUDE_CRED"
+resolve "$sd" "$sec/..ts1/credentials.json" true false; rc=$?
+equals "flag tier: a Secret's file pinned by its resolved path is handed the mounted entry" \
+    "0/$sec/credentials.json" "$rc/$FS_PROFILE_CLAUDE_CRED"
+
 stray="$(fake_cred "$d/stray.json")"
 out="$(resolve_err "$d" "$stray" true false)"
 contains "flag tier: a pinned path in no profile is refused" "which is in no" "$out"
