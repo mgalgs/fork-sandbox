@@ -44,6 +44,8 @@
 #                            composed 46.7 / 4
 #   keeper reads on change:  claude 18.7 / 3, composed 21.7 / 4
 #   poll loop spawns less:   pi 4 / 3, claude 14.7 / 3, composed 16.7 / 4
+#   quota-blocked submit, per 10s quota poll: 7.5 before, 5.2 after, with
+#   the same kubectl calls
 # The ceilings below fail a regression to anything near those figures.
 
 set -uo pipefail
@@ -53,12 +55,15 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 
 repo_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-k8s_sh="$repo_dir/scripts/fork-sandbox-k8s.sh"
+# COST_K8S_SH: measure another copy of the script (an older revision, for
+# the before figures below), from the same scripts/ directory.
+k8s_sh="${COST_K8S_SH:-$repo_dir/scripts/fork-sandbox-k8s.sh}"
 
 # Per-poll ceilings. Measured after the change: see the header.
 COST_PI_MAX_PROCS=${COST_PI_MAX_PROCS:-5}
 COST_PLAIN_MAX_PROCS=${COST_PLAIN_MAX_PROCS:-16}
 COST_COMPOSED_MAX_PROCS=${COST_COMPOSED_MAX_PROCS:-18}
+COST_QUOTA_MAX_PROCS=${COST_QUOTA_MAX_PROCS:-6}
 COST_PLAIN_KUBECTL=3
 COST_COMPOSED_KUBECTL=4
 COST_SHORT=2
@@ -66,7 +71,7 @@ COST_LONG=8
 
 pass=0; fail=0
 cost_tmp="$(mktemp -d)"
-cleanup() { rm -rf -- "$cost_tmp"; }
+cleanup() { [[ -n "${COST_KEEP_TMP:-}" ]] || rm -rf -- "$cost_tmp"; }
 trap cleanup EXIT
 ok() { printf '  ok    %s\n' "$1"; pass=$(( pass + 1 )); }
 no() { printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2"; fail=$(( fail + 1 )); }
@@ -272,6 +277,99 @@ else
             no "$kind seat: at most $max_p processes per poll" "got $pp_procs"
         fi
     done
+fi
+
+printf '\n== a submit blocked on the namespace quota: processes per blocked poll ==\n'
+# The Job controller is refused the agent pod for quota (a FailedCreate
+# event) until the virtual clock reaches COST_ROOM_AT; submit polls the pod
+# and the events, then waits a K8S_QUOTA_POLL_SECONDS (10s) quota step. `date +%s`
+# reads the virtual clock and `sleep N` advances it, so the wait costs no
+# wall time. Measured like the poll above: the difference between a run
+# blocked for COST_LONG and one blocked for COST_SHORT minutes of
+# polls, per poll.
+qstub_dir="$cost_tmp/qstubs"; mkdir -p "$qstub_dir"
+real_date="$(type -P date)"
+cat > "$qstub_dir/kubectl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$COST_LOG"
+read -r clock < "$COST_CLOCK"
+case " $* " in
+    *" apply "*|*" exec "*) while IFS= read -r _; do :; done ;;
+    *" get events "*)
+        (( clock >= COST_ROOM_AT )) \
+            || printf 'Error creating: pods "stub-agent-x" is forbidden: exceeded quota: fork-sandbox-quota' ;;
+    *" get resourcequota "*) printf '9 10' ;;
+    *" get pod -l job-name="*" -o name "*) (( clock < COST_ROOM_AT )) || printf 'pod/stub-pod\n' ;;
+    *" get "*) printf 'stub-pod\n' ;;
+esac
+exit 0
+STUB
+cat > "$qstub_dir/sleep" <<'STUB'
+#!/usr/bin/env bash
+read -r clock < "$COST_CLOCK"
+printf '%s\n' "$(( clock + ${1%%.*} ))" > "$COST_CLOCK"
+STUB
+cat > "$qstub_dir/date" <<STUB
+#!/usr/bin/env bash
+if [[ "\$*" == "+%s" ]]; then read -r c < "\$COST_CLOCK"; printf '%s\n' "\$c"; exit 0; fi
+exec "$real_date" "\$@"
+STUB
+cat > "$qstub_dir/git" <<'STUB'
+#!/usr/bin/env bash
+case " $* " in *" push "*) exit 0 ;; esac
+exec /usr/bin/git "$@"
+STUB
+chmod +x "$qstub_dir/kubectl" "$qstub_dir/sleep" "$qstub_dir/date" "$qstub_dir/git"
+proj_dir="$cost_tmp/proj"
+git init -q "$proj_dir"
+git -C "$proj_dir" -c user.email=t@fork-sandbox.invalid -c user.name=Tester commit -q --allow-empty -m init
+printf 'Do the thing.\n' > "$cost_tmp/handoff.md"
+
+# quota_measure <blocked seconds>: sets q_procs, q_rc, q_out.
+quota_measure() {
+    local w="$cost_tmp/q.$RANDOM$RANDOM" rd
+    mkdir -p "$w"
+    printf '1000000\n' > "$w/clock"
+    # shellcheck disable=SC2016  # expanded by the inner bash
+    q_procs="$(W="$w" PATH="$qstub_dir:$PATH" COST_LOG="$w/kubectl.log" COST_CLOCK="$w/clock" \
+        COST_ROOM_AT=$(( 1000000 + $1 )) FS_K8S_PUSH_SLOT_DIR="$w/slots" \
+        HOME="$w" FORK_SANDBOX_CONFIG_DIR="$config_dir" \
+        unshare -rpf --mount-proc bash -c '
+            read -r _ _ _ _ a < /proc/loadavg
+            rc=0
+            "$@" > "$W/out" 2>&1 < /dev/null || rc=$?
+            read -r _ _ _ _ b < /proc/loadavg
+            printf "%s %s" "$(( b - a ))" "$rc"' _ \
+        "$k8s_sh" submit --branch "cost-quota-$1" --model moonshotai/kimi-k3 --harness pi \
+        "$proj_dir" "$cost_tmp/handoff.md" 2>&1)"
+    q_rc="${q_procs#* }"; q_procs="${q_procs%% *}"
+    q_out="$w/out"
+    rd="$(sed -n 's/^  run dir:  *//p' "$w/out" | head -1)"
+    [[ -n "$rd" && -d "$rd" && "$rd" == /var/tmp/claude-scratch/forks/claude-fork-sandbox.* ]] \
+        && rm -rf -- "$rd"
+}
+
+if (( ! have_pidns )); then
+    ok "quota-wait cost checks skipped: unprivileged pid namespaces are unavailable here"
+else
+    quota_measure $(( COST_SHORT * 60 ))
+    qs="$q_procs" qs_rc="$q_rc"
+    quota_measure $(( COST_LONG * 60 ))
+    if [[ "$qs_rc" != 0 || "$q_rc" != 0 ]]; then
+        no "quota-blocked submits complete" "rc=$qs_rc/$q_rc $(tail -5 "$q_out")"
+    elif ! grep -q 'waiting for namespace quota' "$q_out"; then
+        no "the submit really waited on the quota" "$(tail -5 "$q_out")"
+    else
+        # One poll per 10s quota step: 6 a minute.
+        q_per="$(awk -v a="$qs" -v b="$q_procs" -v n=$(( (COST_LONG - COST_SHORT) * 6 )) \
+            'BEGIN { printf "%.1f", (b - a) / n }')"
+        printf '  info  quota-blocked submit: %s processes per 10s poll\n' "$q_per"
+        if awk -v v="$q_per" -v m="$COST_QUOTA_MAX_PROCS" 'BEGIN { exit !(v <= m) }'; then
+            ok "quota-blocked submit: at most $COST_QUOTA_MAX_PROCS processes per poll"
+        else
+            no "quota-blocked submit: at most $COST_QUOTA_MAX_PROCS processes per poll" "got $q_per"
+        fi
+    fi
 fi
 
 printf '\n== the keeper picks up a rotated credential on its next tick ==\n'

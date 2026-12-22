@@ -6903,23 +6903,28 @@ K8S_QW_START=""      # epoch the current quota block began, empty when not block
 K8S_QW_TOTAL=0       # seconds spent quota-blocked in earlier blocks
 K8S_QW_LAST_MSG=""   # epoch of the last progress line
 
-# Prints "<used> <hard>" for the quota's pods, or nothing when the quota
-# cannot be read (no such quota, no RBAC to read it): callers treat that as
-# "no known limit", never as full.
+# Sets K8S_QUOTA_PODS_USED and K8S_QUOTA_PODS_HARD to the quota's pods and
+# returns 0, or returns 1 when the quota cannot be read (no such quota, no
+# RBAC to read it): callers treat that as "no known limit", never as full.
+# Globals rather than printed, and kubectl as the substitution's own
+# process (K8S_KUBECTL), so a blocked submit's poll forks one process for
+# this read, not three.
+K8S_QUOTA_PODS_USED="" K8S_QUOTA_PODS_HARD=""
 k8s_quota_pods_state() {
     local out used hard
-    out="$(kubectl get resourcequota "$K8S_QUOTA_NAME" \
-        -o jsonpath='{.status.used.pods} {.status.hard.pods}' 2>/dev/null)" || return 0
+    K8S_QUOTA_PODS_USED="" K8S_QUOTA_PODS_HARD=""
+    out="$(exec "${K8S_KUBECTL[@]}" get resourcequota "$K8S_QUOTA_NAME" \
+        -o jsonpath='{.status.used.pods} {.status.hard.pods}' 2>/dev/null)" || return 1
     read -r used hard <<< "$out"
-    [[ "$used" =~ ^[0-9]+$ && "$hard" =~ ^[0-9]+$ ]] || return 0
-    printf '%s %s\n' "$used" "$hard"
+    [[ "$used" =~ ^[0-9]+$ && "$hard" =~ ^[0-9]+$ ]] || return 1
+    K8S_QUOTA_PODS_USED="$used" K8S_QUOTA_PODS_HARD="$hard"
 }
 
 # One blocked iteration: fails submit once the budget is spent, prints a
 # progress line to stderr at most once a minute, then sleeps. $1 is the
 # progress text used when the quota's own numbers cannot be read.
 k8s_quota_wait_step() {
-    local fallback="$1" now state used hard
+    local fallback="$1" now
     now="$(date +%s)"
     [[ -n "$K8S_QW_START" ]] || K8S_QW_START="$now"
     if (( K8S_QW_TOTAL + now - K8S_QW_START >= K8S_QUOTA_WAIT_SECONDS )); then
@@ -6929,10 +6934,8 @@ k8s_quota_wait_step() {
         exit 1
     fi
     if [[ -z "$K8S_QW_LAST_MSG" ]] || (( now - K8S_QW_LAST_MSG >= 60 )); then
-        state="$(k8s_quota_pods_state)"
-        if [[ -n "$state" ]]; then
-            read -r used hard <<< "$state"
-            echo "fork-sandbox-k8s: waiting for namespace quota: pods $used/$hard" >&2
+        if k8s_quota_pods_state; then
+            echo "fork-sandbox-k8s: waiting for namespace quota: pods $K8S_QUOTA_PODS_USED/$K8S_QUOTA_PODS_HARD" >&2
         else
             echo "fork-sandbox-k8s: waiting for namespace quota: $fallback" >&2
         fi
@@ -6951,13 +6954,11 @@ k8s_quota_wait_end() {
 # Waits until the quota has room for $1 more pods (no-op when the quota is
 # unreadable).
 k8s_quota_wait_for_room() {
-    local need="$1" state used hard
+    local need="$1"
     while :; do
-        state="$(k8s_quota_pods_state)"
-        [[ -n "$state" ]] || break
-        read -r used hard <<< "$state"
-        (( hard - used >= need )) && break
-        k8s_quota_wait_step "pods $used/$hard"
+        k8s_quota_pods_state || break
+        (( K8S_QUOTA_PODS_HARD - K8S_QUOTA_PODS_USED >= need )) && break
+        k8s_quota_wait_step "pods $K8S_QUOTA_PODS_USED/$K8S_QUOTA_PODS_HARD"
     done
     k8s_quota_wait_end
 }
@@ -6988,9 +6989,9 @@ k8s_apply_waiting_for_quota() {
 # True when Job $1's controller has been refused a pod create for quota.
 k8s_job_quota_blocked() {
     local msgs
-    msgs="$(kubectl get events \
+    msgs="$(exec "${K8S_KUBECTL[@]}" get events \
         --field-selector "involvedObject.kind=Job,involvedObject.name=$1,reason=FailedCreate" \
-        -o jsonpath='{.items[*].message}' 2>/dev/null || true)"
+        -o jsonpath='{.items[*].message}' 2>/dev/null)" || true
     [[ "$msgs" == *"exceeded quota"* ]]
 }
 
@@ -9856,7 +9857,10 @@ EOF
     # covered IN ADDITION to that base margin, not instead of it.
     local pod_budget=$(( 180 + services_ready_max )) pod_start pod_elapsed pod_remaining
     pod_start="$(date +%s)"
-    while [[ -z "$(kubectl get pod -l "job-name=$safe_name" -o name 2>/dev/null || true)" ]]; do
+    local job_pods=""
+    # One kubectl process per poll (see K8S_KUBECTL).
+    while job_pods="$(exec "${K8S_KUBECTL[@]}" get pod -l "job-name=$safe_name" -o name 2>/dev/null)" || true
+        [[ -z "$job_pods" ]]; do
         # A Job controller refused a pod by the namespace quota is a wait on
         # the quota's own budget; the pod-ready budget restarts each blocked
         # iteration, so time spent here never eats it.
