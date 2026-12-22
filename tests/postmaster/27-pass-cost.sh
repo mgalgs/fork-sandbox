@@ -24,10 +24,11 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
 # Writes a store of $2 threads of $3 messages each under mail root $1, every
 # message already routed, every odd thread with a review target, every third
 # with a spent retry record, every fifth with a spent wake deferral, every
-# fourth with an empty held-seat dir, every ninth with a standing grant
-# hold: the shape of a long-lived store between bursts. Records the
-# postmaster writes itself (retry, held) take the shape its writers
-# (pm_retry_raw_write, pm_held_write) give them.
+# fourth with an empty held-seat dir, every seventh with a standing
+# finalize hold, every ninth with a standing grant hold: the shape of a
+# long-lived store between bursts. Records the postmaster writes itself
+# (retry, held) take the shape its writers (pm_retry_raw_write,
+# pm_held_write) give them.
 # Written directly (python, not `mail send`) because tens of thousands of
 # sends would take minutes; the files have the shape the mail writer gives
 # them ("<NNN>-<Message-ID>.msg", a header block, a blank line, a body).
@@ -72,6 +73,14 @@ for t in range(nt):
     if t % 4 == 3:
         # The dir a released held seat leaves behind.
         os.makedirs(os.path.join(root, ".postmaster", "held", tid), exist_ok=True)
+    if t % 7 == 5:
+        # A held composed wake whose cover-only retry already ran: it stands
+        # until the operator acts.
+        fd = os.path.join(root, ".postmaster", "finalize-held", tid)
+        os.makedirs(fd, exist_ok=True)
+        with open(os.path.join(fd, "erin"), "w") as f:
+            f.write("HELD_RUN=pc-held-%d\nTRIGGER=%s\nSINCE=0\nEXIT=2\n"
+                    "RETRY_RUN=pc-cover-%d\nPENDING=\nREASON=\n" % (t, tid, t))
     if t % 9 == 4:
         # A k8s seat held for a grant that has not come (karl: grant:
         # required; not quiet): it stands, and its thread stays busy.
@@ -174,6 +183,8 @@ pc_check_stage "deferral pass over $(( PC_THREADS / 5 )) flagged wake deferrals"
     pm_deferral_pass
 pc_check_stage "held pass over $(( PC_THREADS / 4 )) released threads and $(( PC_THREADS / 9 )) standing grant holds" \
     pm_held_pass "$PROJECT_DIR"
+pc_check_stage "finalize-held pass over $(( PC_THREADS / 7 )) standing holds" \
+    pm_finalize_held_pass "$PROJECT_DIR"
 # The measurement itself: a stage that cannot run counts as unmeasured,
 # never as cheap.
 if (( pc_have_pidns )); then

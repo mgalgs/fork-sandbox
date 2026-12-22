@@ -5374,16 +5374,22 @@ pm_finalize_held_pass() {
     for tid_dir in "$FINALIZE_HELD"/*/; do
         [[ -d "$tid_dir" ]] || continue
         local tid
-        tid="$(basename -- "$tid_dir")"
+        tid="${tid_dir%/}"
+        tid="${tid##*/}"
         # An exit-2 hold whose harvest never got to its one cover-only
         # retry (the process died between the two): RETRY_RUN is still
         # empty, so it is spawned now. pm_cover_retry_spawn sets RETRY_RUN
-        # whatever happens, so this happens once.
+        # whatever happens, so this happens once. Every other hold stands
+        # until the operator acts and is met here every pass: it costs no
+        # process.
         for hf in "$tid_dir"*; do
             [[ -f "$hf" ]] || continue
-            local hagent hreason
-            hagent="$(basename -- "$hf")"
-            [[ "$(fs_pm_env_get "$hf" EXIT)" == 2 && -z "$(fs_pm_env_get "$hf" RETRY_RUN)" ]] || continue
+            local hagent hreason hexit hretry
+            hagent="${hf##*/}"
+            fs_pm_env_read hexit "$hf" EXIT
+            [[ "$hexit" == 2 ]] || continue
+            fs_pm_env_read hretry "$hf" RETRY_RUN
+            [[ -z "$hretry" ]] || continue
             fs_pm_find_live_run "$hagent" "$tid" >/dev/null && continue
             hreason="$(fs_pm_env_get "$hf" REASON)"
             pm_cover_retry_spawn "$project" "$tid" "$hagent" "$(fs_pm_env_get "$hf" HELD_RUN)" 2 "${hreason:-unknown}"
