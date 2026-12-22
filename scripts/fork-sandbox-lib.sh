@@ -2560,6 +2560,11 @@ fs_claude_log() {
 # which is unconditionally, on every exit of the process that installs it.
 _FS_CLAUDE_REFRESH_LOCK1_HELD=""
 _FS_CLAUDE_REFRESH_LOCK2_HELD=""
+# The two lock paths the latest fs_claude_refresh_if_needed call derived
+# from its resolved credential file, so the emergency cleanup releases the
+# locks that were taken, not ones named after a symlink's directory.
+_FS_CLAUDE_REFRESH_LOCK1_PATH=""
+_FS_CLAUDE_REFRESH_LOCK2_PATH=""
 
 # Does the actual refresh, once both locks are held and the re-check under
 # them still says the token is due. Builds a scratch CLAUDE_CONFIG_DIR
@@ -2763,6 +2768,11 @@ _fs_claude_refresh_emergency_cleanup() {
     # refresh done by something outside this run.
     _fs_claude_refresh_finish || true
     [[ -n "$_FS_CLAUDE_REFRESH_SCRATCH" ]] && rm -rf "$_FS_CLAUDE_REFRESH_SCRATCH" 2>/dev/null
+    # The lock paths fs_claude_refresh_if_needed actually took, when it
+    # recorded them: it resolves a symlinked credential before locking, so
+    # the caller's own <lock1>/<lock2> may name the link's directory.
+    lock1="${_FS_CLAUDE_REFRESH_LOCK1_PATH:-$lock1}"
+    lock2="${_FS_CLAUDE_REFRESH_LOCK2_PATH:-$lock2}"
     if [[ -n "$_FS_CLAUDE_REFRESH_LOCK2_HELD" ]]; then
         rmdir "$lock2" 2>/dev/null
         _FS_CLAUDE_REFRESH_LOCK2_HELD=""
@@ -2869,11 +2879,31 @@ fs_claude_refresh_if_needed() {
         return 0
     fi
 
+    # The refresh transaction -- both locks, the scratch copy, and the
+    # merge's temp file and final rename -- works on the file this path
+    # names right now, resolved through every symlink. The caller may hold
+    # a path whose final component is a symlink on purpose (a watched,
+    # mounted Secret: see fs_abs_path_keep_leaf), and that path must stay
+    # as it is for the caller; but a rename onto it would replace the link
+    # with a regular file, leaving the login it pointed at holding a spent
+    # refresh token, and claude itself locks the real file's directory, not
+    # the link's. Resolved once per call, so a link swapped between calls
+    # is followed on the next one.
+    cred_file="$("$FS_REALPATH" -e -- "$cred_file")" || {
+        fs_claude_log "claude-sandboxed: the host's Claude token is due for a refresh, but its credential file could not be resolved; skipping the host token refresh this time."
+        return 0
+    }
+
     local dir lock1 lock2 budget
     dir="$(dirname -- "$cred_file")"
     lock1="$dir/.oauth_refresh.lock"
     lock2="$("$FS_REALPATH" -m "$dir").lock"
     budget="${FS_CLAUDE_REFRESH_LOCK_BUDGET_SEC:-30}"
+    # For _fs_claude_refresh_emergency_cleanup: the locks this call takes,
+    # which follow the resolved file and so may not be the ones its caller
+    # derived from the path it holds.
+    _FS_CLAUDE_REFRESH_LOCK1_PATH="$lock1"
+    _FS_CLAUDE_REFRESH_LOCK2_PATH="$lock2"
 
     if ! _fs_claude_take_lock "$lock1" "$budget"; then
         fs_claude_log "claude-sandboxed: could not acquire $lock1 within ${budget}s (another process appears to be refreshing; ${mins_left}m left); skipping the host token refresh this time."

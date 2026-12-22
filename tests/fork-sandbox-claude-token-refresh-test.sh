@@ -262,6 +262,64 @@ else
     no "the refresh scratch dir is gone after a successful refresh" "count went from $before_scratch to $after_scratch"
 fi
 
+printf '\n== a symlinked credential: the refresh writes through to the target and keeps the link ==\n'
+# A watched credential may be a symlink on purpose (a mounted Secret's
+# credentials.json -> ..data/credentials.json). The merge must land in the
+# file it points at, not replace the link with a regular file, and the
+# locks must be the target directory's, where claude itself takes them.
+link_dir="$work/link-alias"; target_dir="$work/link-target"
+mkdir -p "$link_dir" "$target_dir"
+write_cred "$target_dir/credentials.json" 30
+ln -s ../link-target/credentials.json "$link_dir/credentials.json"
+STUB_MODE=success fs_claude_refresh_if_needed "$link_dir/credentials.json" "$stub"
+if [[ -L "$link_dir/credentials.json" ]]; then
+    ok "a refresh through a symlinked credential leaves the symlink in place"
+else
+    no "a refresh through a symlinked credential leaves the symlink in place" "$(ls -l "$link_dir")"
+fi
+link_at="$(jq -r '.claudeAiOauth.accessToken' "$target_dir/credentials.json" 2>/dev/null)"
+if [[ "$link_at" == stub-new-access-* ]]; then
+    ok "a refresh through a symlinked credential updates the file it points at"
+else
+    no "a refresh through a symlinked credential updates the file it points at" "accessToken is '$link_at'"
+fi
+if ! compgen -G "$link_dir/.credentials.json.*" >/dev/null \
+    && [[ ! -d "$link_dir/.oauth_refresh.lock" && ! -d "$target_dir/.oauth_refresh.lock" \
+        && ! -d "$(realpath -m "$target_dir").lock" ]]; then
+    ok "a refresh through a symlinked credential leaves no temp file or lock behind"
+else
+    no "a refresh through a symlinked credential leaves no temp file or lock behind" "$(ls -a "$link_dir" "$target_dir")"
+fi
+
+printf '\n== a symlinked credential: an interrupted refresh releases the target'"'"'s locks ==\n'
+# The keeper's EXIT trap names locks derived from the link's directory; the
+# call itself locked the target's, and the cleanup must release those.
+ilink_dir="$work/ilink-alias"; itarget_dir="$work/ilink-target"
+mkdir -p "$ilink_dir" "$itarget_dir"
+write_cred "$itarget_dir/credentials.json" 10
+ln -s ../ilink-target/credentials.json "$ilink_dir/credentials.json"
+(
+    trap '_fs_claude_refresh_emergency_cleanup "$ilink_dir/.oauth_refresh.lock" "$(realpath -m "$ilink_dir").lock"' EXIT
+    STUB_MODE=sleep STUB_SLEEP_SECS=4 STUB_SLEEP_THEN_SUCCEED=1 \
+        fs_claude_refresh_if_needed "$ilink_dir/credentials.json" "$stub"
+) &
+ilink_pid=$!
+sleep 2
+kill -TERM "$ilink_pid" 2>/dev/null
+wait "$ilink_pid" 2>/dev/null
+ilink_at="$(jq -r '.claudeAiOauth.accessToken' "$itarget_dir/credentials.json" 2>/dev/null)"
+if [[ -L "$ilink_dir/credentials.json" && "$ilink_at" == stub-new-access-* ]]; then
+    ok "an interrupted refresh through a symlink merges into the target and keeps the link"
+else
+    no "an interrupted refresh through a symlink merges into the target and keeps the link" "accessToken '$ilink_at'; $(ls -l "$ilink_dir")"
+fi
+if [[ ! -d "$itarget_dir/.oauth_refresh.lock" && ! -d "$(realpath -m "$itarget_dir").lock" ]]; then
+    ok "an interrupted refresh through a symlink releases the target directory's locks"
+else
+    no "an interrupted refresh through a symlink releases the target directory's locks" "a lock dir is still present"
+    rmdir "$itarget_dir/.oauth_refresh.lock" "$(realpath -m "$itarget_dir").lock" 2>/dev/null || true
+fi
+
 printf '\n== re-check under the lock: a concurrent refresh wins the race, so the stub is never called ==\n'
 race_cred="$work/race-credentials.json"
 write_cred "$race_cred" 20
