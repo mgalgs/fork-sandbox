@@ -13129,7 +13129,9 @@ k8s_push_slot_take() {
         fi
         fds+=("$fd")
     done
-    start="$(date +%s)"
+    # The clock is bash's own: this polls every second while all slots
+    # are busy.
+    printf -v start '%(%s)T' -1
     while true; do
         for i in "${!fds[@]}"; do
             # -E 3: flock(1) exits 1 on some plain errors too, so give
@@ -13142,8 +13144,9 @@ k8s_push_slot_take() {
                     [[ "$fd" == "$K8S_PUSH_SLOT_FD" ]] || exec {fd}>&-
                 done
                 if [[ "$waited" == true ]]; then
+                    printf -v now '%(%s)T' -1
                     echo "fork-sandbox-k8s: got repository push slot $i after" \
-                        "$(( $(date +%s) - start ))s." >&2
+                        "$(( now - start ))s." >&2
                 fi
                 return 0
             fi
@@ -13154,7 +13157,7 @@ k8s_push_slot_take() {
                 return 0
             fi
         done
-        now="$(date +%s)"
+        printf -v now '%(%s)T' -1
         if [[ "$waited" == false ]]; then
             echo "fork-sandbox-k8s: all $cap repository push slots are busy" \
                 "(K8S_PUSH_CONCURRENCY=$cap); waiting up to ${max_wait}s for one." >&2
