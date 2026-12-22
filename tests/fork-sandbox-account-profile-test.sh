@@ -250,6 +250,31 @@ PATH="$hook_bin:$PATH" resolve "$d" "$a1" true false
 equals "flag tier: a pinned path in a multi-entry pool is used as given, no hook" \
     "flag/alpha/$a1" "$FS_PROFILE_CLAUDE_VIA/$FS_PROFILE/$FS_PROFILE_CLAUDE_CRED"
 
+# A credential mounted the way a Kubernetes Secret is: credentials.json ->
+# ..data/credentials.json, ..data -> ..ts1/. The run is handed the path with
+# its final symlink kept, so a later swap of ..data is followed; the
+# profile is still found by the file itself, however it is spelled.
+sd="$(newdir)"; sec="$sd/secret"
+mkdir -p "$sec/..ts1"
+printf '{"claudeAiOauth":{"accessToken":"fixture"}}\n' > "$sec/..ts1/credentials.json"
+ln -s ..ts1 "$sec/..data"
+ln -s ..data/credentials.json "$sec/credentials.json"
+printf 'DEFAULT_PROFILE=gamma\nPROFILE_gamma_CLAUDE_POOL=%s\n' "$sec/credentials.json" > "$sd/profiles.env"
+resolve "$sd" "" true false; rc=$?
+equals "a Secret-mounted pool entry is handed over with its final symlink kept" \
+    "0/gamma/profile/$sec/credentials.json" \
+    "$rc/$FS_PROFILE/$FS_PROFILE_CLAUDE_VIA/$FS_PROFILE_CLAUDE_CRED"
+resolve "$sd" "$sec/credentials.json" true false; rc=$?
+equals "flag tier: a Secret-mounted pin keeps its final symlink too" \
+    "0/gamma/flag/$sec/credentials.json" \
+    "$rc/$FS_PROFILE/$FS_PROFILE_CLAUDE_VIA/$FS_PROFILE_CLAUDE_CRED"
+resolve "$sd" "$sec/..ts1/credentials.json" true false; rc=$?
+equals "flag tier: the same file pinned by its resolved path still finds its profile" \
+    "0/gamma" "$rc/$FS_PROFILE"
+equals "flag tier: a relative Secret-mounted pin is made absolute, leaf kept" \
+    "$sec/credentials.json" \
+    "$(cd "$sd" && resolve "$sd" secret/credentials.json true false && printf '%s' "$FS_PROFILE_CLAUDE_CRED")"
+
 stray="$(fake_cred "$d/stray.json")"
 out="$(resolve_err "$d" "$stray" true false)"
 contains "flag tier: a pinned path in no profile is refused" "which is in no" "$out"

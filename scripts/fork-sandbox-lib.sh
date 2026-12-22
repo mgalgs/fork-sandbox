@@ -370,6 +370,39 @@ fs_validate_scratch_dir() {
     return 0
 }
 
+# fs_abs_path_keep_leaf <path>: <path> made absolute and normalized the way
+# `realpath -m` would, except that the final component is kept as written
+# rather than followed if it is a symlink. Only its directory is resolved.
+#
+# For a credential file that a run keeps watching. A mounted Kubernetes
+# Secret is `credentials.json -> ..data/credentials.json` with `..data ->
+# ..<timestamp>/`; an update writes a new ..<timestamp>/, swaps ..data and
+# deletes the old directory. A fully resolved path names that old
+# directory, which is gone after the first update, so whatever watches it
+# never sees a newer token. Keeping the leaf keeps the symlink chain the
+# swap goes through. A path whose leaf is not a symlink gets exactly what
+# `realpath -m` gives it. A leaf of "", "." or ".." has no name to keep, so
+# it is resolved whole.
+#
+# Callers that need an identity (one file named two ways, as the account
+# profiles' credential-to-profile map does) still compare `realpath -m`
+# forms; this is only the path that is stored, forwarded and watched.
+fs_abs_path_keep_leaf() {
+    local p="$1" dir base
+    base="${p##*/}"
+    case "$base" in
+        "" | . | ..) "$FS_REALPATH" -m -- "$p"; return ;;
+    esac
+    if [[ "$p" == */* ]]; then
+        dir="${p%/*}"
+        [[ -n "$dir" ]] || dir=/
+    else
+        dir=.
+    fi
+    dir="$("$FS_REALPATH" -m -- "$dir")" || return 1
+    printf '%s/%s\n' "${dir%/}" "$base"
+}
+
 # Validate --session-state, --resume-session and --session-id together, the
 # same rules regardless of whether the run ends up local or on --k8s: a
 # caller asking what a run would do (--dry-run, or a --k8s submit that fails
@@ -4229,10 +4262,15 @@ fs_resolve_account_profile() {
     fi
 
     if [[ -n "$flag_cred" ]]; then
-        FS_PROFILE_CLAUDE_CRED="$canon"
+        # $canon (fully resolved) chose the profile above, since a profile
+        # is keyed by the file itself however it is spelled; the run is
+        # handed the path with its final symlink kept, so a mounted Secret
+        # that swaps underneath it is still followed (see
+        # fs_abs_path_keep_leaf).
+        FS_PROFILE_CLAUDE_CRED="$(fs_abs_path_keep_leaf "$flag_cred")"
         FS_PROFILE_CLAUDE_VIA="flag"
-        if [[ ! -f "$canon" ]]; then
-            echo "Error: --claude-credentials names '$canon'," >&2
+        if [[ ! -f "$FS_PROFILE_CLAUDE_CRED" ]]; then
+            echo "Error: --claude-credentials names '$FS_PROFILE_CLAUDE_CRED'," >&2
             echo "which does not exist." >&2
             return 1
         fi
@@ -4272,7 +4310,7 @@ fs_resolve_account_profile() {
             return 1
         fi
     fi
-    FS_PROFILE_CLAUDE_CRED="$("$FS_REALPATH" -m "$FS_PROFILE_CLAUDE_CRED")"
+    FS_PROFILE_CLAUDE_CRED="$(fs_abs_path_keep_leaf "$FS_PROFILE_CLAUDE_CRED")"
     if [[ ! -f "$FS_PROFILE_CLAUDE_CRED" ]]; then
         echo "Error: account profile '$FS_PROFILE' chose Claude credential" >&2
         echo "'$FS_PROFILE_CLAUDE_CRED', which does not exist. Fix" >&2

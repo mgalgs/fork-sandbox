@@ -7682,7 +7682,7 @@ cmd_submit() {
         # to keep from drifting.
         fs_reject_unsafe_chars "$claude_credentials_flag" || exit 1
         local claude_credentials_flag_resolved
-        claude_credentials_flag_resolved="$("$FS_REALPATH" -m "$claude_credentials_flag")"
+        claude_credentials_flag_resolved="$(fs_abs_path_keep_leaf "$claude_credentials_flag")"
         if [[ ! -f "$claude_credentials_flag_resolved" ]]; then
             echo "Error: --claude-credentials names" >&2
             echo "'$claude_credentials_flag_resolved', which does not exist." >&2
@@ -7752,7 +7752,12 @@ cmd_submit() {
             # relative path stored verbatim would read differently
             # depending on the caller's cwd once it is recorded into
             # run.env/summary.json.
-            claude_credentials_override="$("$FS_REALPATH" -m "$claude_credentials_override")"
+            # The final symlink is kept, not followed: this path is what
+            # run.env records and the keeper watches, and a mounted Secret
+            # updates by swapping the link chain under it, deleting the
+            # directory a fully resolved path would name (see
+            # fs_abs_path_keep_leaf).
+            claude_credentials_override="$(fs_abs_path_keep_leaf "$claude_credentials_override")"
             if [[ "$claude_credentials_via" == "flag" \
                 && ! -f "$claude_credentials_override" ]]; then
                 echo "Error: --claude-credentials names" >&2

@@ -4765,7 +4765,10 @@ if [[ "$k8s_mode" == true ]]; then
         # equivalent before its existence check: a relative path stored
         # verbatim, forwarded across the exec below, would read differently
         # once fork-sandbox-k8s.sh applies its own (different) cwd.
-        claude_credentials_resolved="$("$FS_REALPATH" -m "$claude_credentials_resolved")"
+        # The final symlink is kept, not followed: the cluster seat's
+        # keeper watches this path, and a mounted Secret updates by
+        # swapping the link chain under it (see fs_abs_path_keep_leaf).
+        claude_credentials_resolved="$(fs_abs_path_keep_leaf "$claude_credentials_resolved")"
         if [[ "$claude_credentials_via" == "flag" \
             && ! -f "$claude_credentials_resolved" ]]; then
             echo "Error: --claude-credentials names '$claude_credentials_resolved'," >&2
@@ -6641,7 +6644,12 @@ if [[ -n "$claude_credentials_resolved" ]]; then
     # on --foreground. Checked for existence here too, so a typo fails
     # before the clone, the branch and the tmux session are created, not
     # deep inside fs_read_claude_credential after all of that already exists.
-    claude_credentials_resolved="$("$FS_REALPATH" -m "$claude_credentials_resolved")"
+    # The final symlink is kept, not followed: a composed --k8s run
+    # forwards this path to the seat's keeper, and a local run's live-sync
+    # loop reads it too, so a credential that updates by swapping a
+    # symlink chain (a mounted Secret) stays followed -- see
+    # fs_abs_path_keep_leaf. A path that is not a symlink is unchanged.
+    claude_credentials_resolved="$(fs_abs_path_keep_leaf "$claude_credentials_resolved")"
     if [[ "$claude_credentials_via" == "flag" ]]; then
         # An explicit --claude-credentials is the operator naming a
         # specific file by hand -- fail loud rather than silently drop it,

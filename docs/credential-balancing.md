@@ -271,7 +271,12 @@ A run with a claude leg gets two extra keys, wherever that run's outcome is
 recorded — `run.env`, `summary.json`, and the JSONL row
 `sandbox-run-log.py` appends:
 
-- `claude_credentials_source` — the resolved path, or the literal `default`.
+- `claude_credentials_source` — the chosen path made absolute, or the
+  literal `default`. Its directories are resolved, but a symlink in its last
+  component is kept: a credential mounted from a Kubernetes Secret
+  (`credentials.json -> ..data/credentials.json`) updates by swapping that
+  link chain, so a run that watches the file keeps following it. Cooldowns
+  and account profiles still key on the fully resolved file.
 - `claude_credentials_via` — `flag` | `claude-env` | `balance` | `default`,
   naming which of the four precedence tiers actually decided it. Under
   account profiles it is `flag`, `balance`, or `profile` (the profile's
