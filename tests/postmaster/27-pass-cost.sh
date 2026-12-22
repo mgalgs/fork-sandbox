@@ -24,9 +24,10 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
 # Writes a store of $2 threads of $3 messages each under mail root $1, every
 # message already routed, every odd thread with a review target, every third
 # with a spent retry record, every fifth with a spent wake deferral, every
-# ninth with a standing grant hold: the shape of a long-lived store between
-# bursts. Records the postmaster writes itself (retry, held) take the shape
-# its writers (pm_retry_raw_write, pm_held_write) give them.
+# fourth with an empty held-seat dir, every ninth with a standing grant
+# hold: the shape of a long-lived store between bursts. Records the
+# postmaster writes itself (retry, held) take the shape its writers
+# (pm_retry_raw_write, pm_held_write) give them.
 # Written directly (python, not `mail send`) because tens of thousands of
 # sends would take minutes; the files have the shape the mail writer gives
 # them ("<NNN>-<Message-ID>.msg", a header block, a blank line, a body).
@@ -68,6 +69,9 @@ for t in range(nt):
             f.write("carol %s 0 4\n" % tid)
         with open(os.path.join(pm, "deferral-marks", tid), "w") as f:
             f.write("%d\n" % per)
+    if t % 4 == 3:
+        # The dir a released held seat leaves behind.
+        os.makedirs(os.path.join(root, ".postmaster", "held", tid), exist_ok=True)
     if t % 9 == 4:
         # A k8s seat held for a grant that has not come (karl: grant:
         # required; not quiet): it stands, and its thread stays busy.
@@ -168,6 +172,8 @@ pc_check_stage "regate-timer pass over $(( PC_THREADS / 5 )) spent wake deferral
     pm_regate_timer_pass "$PROJECT_DIR"
 pc_check_stage "deferral pass over $(( PC_THREADS / 5 )) flagged wake deferrals" \
     pm_deferral_pass
+pc_check_stage "held pass over $(( PC_THREADS / 4 )) released threads and $(( PC_THREADS / 9 )) standing grant holds" \
+    pm_held_pass "$PROJECT_DIR"
 # The measurement itself: a stage that cannot run counts as unmeasured,
 # never as cheap.
 if (( pc_have_pidns )); then

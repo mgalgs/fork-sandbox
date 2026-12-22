@@ -8843,15 +8843,24 @@ pm_retry_pass() {
 # work, not wait a full pass behind it.
 pm_held_pass() {
     local project="$1" tid_dir
-    mkdir -p -- "$STATE/held"
+    # An agent's `grant` field, resolved once per pass ("-" when it does not
+    # resolve): a hold stands until its grant arrives, so every standing
+    # hold meets this every pass, and holds share their agents. Per pass,
+    # not longer, so a fleet edit between passes is honoured.
+    local -A grant_of=()
+    [[ -d "$STATE/held" ]] || mkdir -p -- "$STATE/held"
+    # A released seat's record is removed but its thread's dir is not, so
+    # this walk meets every thread that ever held a seat: an empty dir
+    # costs no process (no basename).
     for tid_dir in "$STATE/held"/*/; do
         [[ -d "$tid_dir" ]] || continue
         local tid f
-        tid="$(basename -- "$tid_dir")"
+        tid="${tid_dir%/}"
+        tid="${tid##*/}"
         for f in "$tid_dir"*; do
             [[ -f "$f" ]] || continue
             local agent
-            agent="$(basename -- "$f")"
+            agent="${f##*/}"
             # A live run for this pair means the seat is no longer
             # actually held (e.g. a stale record left over from before it
             # last went into hold) -- leave it for a later pass rather
@@ -8863,19 +8872,26 @@ pm_held_pass() {
             if [[ -e "$MAIL_ROOT/.postmaster/grants/$tid.env" ]]; then
                 release=1
             else
-                local resolve_out g
-                if resolve_out="$("$FLEET" resolve "$agent" 2>/dev/null)"; then
-                    g="$(printf '%s\n' "$resolve_out" | sed -n '15p')"
-                    [[ "$g" != required ]] && release=1
-                else
-                    release=1
+                if [[ -z "${grant_of[$agent]+set}" ]]; then
+                    local resolve_out
+                    local -a resolve_lines
+                    if resolve_out="$("$FLEET" resolve "$agent" 2>/dev/null)"; then
+                        # Line 15, as `sed -n 15p` gives it, without the fork.
+                        mapfile -t resolve_lines <<< "$resolve_out"
+                        grant_of[$agent]="${resolve_lines[14]:-}"
+                    else
+                        grant_of[$agent]=-
+                    fi
                 fi
+                [[ "${grant_of[$agent]}" != required ]] && release=1
             fi
             if (( ! release )); then
                 # A quiet hold (a pending grant) whose timeout has run out
                 # flags now, once, exactly as a hold without the header
                 # would have when it began.
-                if [[ "$(fs_pm_env_get "$f" QUIET)" == 1 ]] && ! pm_grant_pending_quiet "$tid"; then
+                local quiet
+                fs_pm_env_read quiet "$f" QUIET
+                if [[ "$quiet" == 1 ]] && ! pm_grant_pending_quiet "$tid"; then
                     local q_trigger
                     q_trigger="$(fs_pm_env_get "$f" TRIGGER)"
                     pm_held_write "$tid" "$agent" "$q_trigger" "$(fs_pm_env_get "$f" SINCE)" \
