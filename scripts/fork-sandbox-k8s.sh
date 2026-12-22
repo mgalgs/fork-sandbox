@@ -10688,12 +10688,33 @@ K8S_PLACEHOLDER_EXPIRES_AT_MS=4102444800000
 # and live nginx key in step with the HOST's own Claude credential file
 # (<cred-file>) for as long as cmd_wait -- via `wait`, `run` or `resume` --
 # is still blocked waiting on this run's pod. Mirrors claude-sandboxed's
-# own live-sync loop almost exactly (see there): every 2s it reads the
-# host credential's access token (a local file read, cheap) and pushes it,
-# via k8s_push_claude_key, when it differs from the last one THIS keeper
-# pushed; about every 60s, first in the same tick, it calls
-# fs_claude_refresh_if_needed, so a refresh the keeper itself triggers
-# costs the pod no extra window on a token about to be revoked.
+# own live-sync loop almost exactly (see there): every 2s it checks the
+# host credential's access token and pushes it, via k8s_push_claude_key,
+# when it differs from the last one THIS keeper pushed; about every 60s,
+# first in the same tick, it calls fs_claude_refresh_if_needed, so a
+# refresh the keeper itself triggers costs the pod no extra window on a
+# token about to be revoked.
+#
+# A tick re-reads the file (jq, then a hash) only when it may have
+# changed: a postmaster waits on dozens of seats at once, and those reads
+# every 2s per seat were most of what a waiting seat cost it. The check is
+# one `stat -L` -- symlinks followed, since a mounted Secret updates by an
+# atomic swap of its ..data symlink -- taking device, inode, size and the
+# nanosecond mtime and ctime together: a rewrite in place changes the
+# ctime even when it keeps the size and forges the mtime, and a swap or a
+# rename over the file changes the inode. Only a read that left nothing
+# to do (the token unchanged, pushed, or empty) settles a signature; a
+# failed push, or a jq that failed to read the file, is retried on the
+# next tick, as before. File timestamps are
+# coarse (a clock tick, or a whole second on some filesystems), so a
+# second write landing in the same tick as the one already read could
+# keep every stat field, the "racy" case git's index has too. The same
+# answer: a signature whose ctime is under 2s older than the clock read
+# just BEFORE the stat is not settled, and the file is read again on the
+# next tick. Any later write then carries a later ctime. A signature that
+# is not the expected shape (a stat without %.9Y) is never settled either,
+# which is the old read-every-tick behaviour; stat runs under LC_ALL=C so
+# a locale with a comma decimal separator does not make every one so.
 #
 # The "last pushed" value is held only as a hash, in a shell variable,
 # never written to disk or a log -- and it starts EMPTY, not seeded from
@@ -10750,25 +10771,49 @@ k8s_claude_keeper_start() {
         # from the last one pushed" and pushes it, regardless of whether
         # the on-disk file has moved since submit.
         last_pushed_hash=""
+        # The credential file's stat signature (see this function's header)
+        # as of the last read that left nothing to do; empty means "read it
+        # on the next tick".
+        settled_sig=""
         tick=0
         while kill -0 "$parent_pid" 2>/dev/null; do
             if (( tick % 30 == 0 )); then
                 fs_claude_refresh_if_needed "$cred_file" "$host_claude_bin"
             fi
             if [[ -f "$cred_file" ]]; then
-                token="$(jq -r '.claudeAiOauth.accessToken // ""' "$cred_file" 2>/dev/null)" || token=""
-                if [[ -n "$token" ]]; then
-                    hash="$(printf '%s' "$token" | sha256sum | cut -d' ' -f1)"
-                    if [[ "$hash" != "$last_pushed_hash" ]]; then
-                        exp_ms="$(jq -r '.claudeAiOauth.expiresAt // 0' "$cred_file" 2>/dev/null)" || exp_ms=0
-                        [[ "$exp_ms" =~ ^[0-9]+$ ]] || exp_ms=0
-                        left_min=$(( exp_ms / 60000 - $(date +%s) / 60 ))
-                        hm="$(printf '%dh%02dm' $(( left_min / 60 )) $(( left_min % 60 )))"
-                        if printf '%s' "$token" | k8s_push_claude_key "$safe_name" "$hm"; then
-                            last_pushed_hash="$hash"
+                # The clock first, then the stat: see the header.
+                printf -v now '%(%s)T' -1
+                sig="$(LC_ALL=C exec "$FS_STAT" -L -c '%d:%i:%s:%.9Y:%.9Z' -- "$cred_file" 2>/dev/null)" || sig=""
+                if [[ -z "$settled_sig" || "$sig" != "$settled_sig" ]]; then
+                    settled_sig="" settle=true
+                    # A read that failed (jq's own exit, not an absent
+                    # token) never settles: the next tick reads again, as
+                    # every tick did before the stat check.
+                    token="$(jq -r '.claudeAiOauth.accessToken // ""' "$cred_file" 2>/dev/null)" \
+                        || { token=""; settle=false; }
+                    if [[ -n "$token" ]]; then
+                        hash="$(printf '%s' "$token" | sha256sum)"
+                        hash="${hash%% *}"
+                        if [[ "$hash" != "$last_pushed_hash" ]]; then
+                            exp_ms="$(jq -r '.claudeAiOauth.expiresAt // 0' "$cred_file" 2>/dev/null)" || exp_ms=0
+                            [[ "$exp_ms" =~ ^[0-9]+$ ]] || exp_ms=0
+                            left_min=$(( exp_ms / 60000 - $(date +%s) / 60 ))
+                            hm="$(printf '%dh%02dm' $(( left_min / 60 )) $(( left_min % 60 )))"
+                            if printf '%s' "$token" | k8s_push_claude_key "$safe_name" "$hm"; then
+                                last_pushed_hash="$hash"
+                            else
+                                settle=false
+                            fi
                         fi
                     fi
+                    if [[ "$settle" == true \
+                        && "$sig" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9]+\.[0-9]+:([0-9]+)\.[0-9]+$ ]] \
+                        && (( now - 10#${BASH_REMATCH[1]} >= 2 )); then
+                        settled_sig="$sig"
+                    fi
                 fi
+            else
+                settled_sig=""
             fi
             tick=$(( tick + 1 ))
             sleep 2
