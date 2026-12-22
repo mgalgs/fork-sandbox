@@ -9024,13 +9024,16 @@ pm_thread_is_quiescent() {
     local -a live
     fs_pm_thread_runs live "$tid" live
     (( ${#live[@]} == 0 )) || return 1
-    [[ "$(pm_thread_unrouted_count "$tid")" == 0 ]] || return 1
+    local unrouted st
+    pm_thread_unrouted_count_var unrouted "$tid"
+    [[ "$unrouted" == 0 ]] || return 1
     # On a closed thread a pending retry or a held seat will never fire (the
     # retry and held passes refuse and drop them), so neither keeps it busy.
     pm_upstream_closed "$tid" && return 0
     for f in "$RETRIES/$tid"/*; do
         [[ -f "$f" ]] || continue
-        [[ "$(fs_pm_env_get "$f" STATE)" == pending ]] && return 1
+        fs_pm_env_read st "$f" STATE
+        [[ "$st" == pending ]] && return 1
     done
     for f in "$STATE/held/$tid"/* "$FETCH_WAIT/$tid"/*; do
         [[ -e "$f" ]] && return 1
@@ -9439,13 +9442,22 @@ cmd_deliver() {
 # message whose route plan still has seats is routed: a wake gate runs while
 # its own message's plan is open, and must not see that message as unrouted.
 pm_thread_unrouted_count() {
-    local tid="$1" f mid unrouted=0
-    for f in "$MAIL_ROOT/threads/$tid"/*.msg; do
-        [[ -e "$f" ]] || continue
-        pm_header_var mid "$f" Message-ID
-        [[ -n "$mid" && -e "$ROUTED/$mid" ]] || unrouted=$(( unrouted + 1 ))
-    done
+    local unrouted
+    pm_thread_unrouted_count_var unrouted "$1"
     printf '%s' "$unrouted"
+}
+
+# pm_thread_unrouted_count into variable $1 (thread $2), without a fork:
+# pm_thread_is_quiescent asks it of every busy thread the hook and deferral
+# passes visit, on every pass.
+pm_thread_unrouted_count_var() {
+    local _ptuc_f _ptuc_mid _ptuc_n=0
+    for _ptuc_f in "$MAIL_ROOT/threads/$2"/*.msg; do
+        [[ -e "$_ptuc_f" ]] || continue
+        pm_header_var _ptuc_mid "$_ptuc_f" Message-ID
+        [[ -n "$_ptuc_mid" && -e "$ROUTED/$_ptuc_mid" ]] || _ptuc_n=$(( _ptuc_n + 1 ))
+    done
+    printf -v "$1" '%s' "$_ptuc_n"
 }
 
 # The per-thread JSON view of `status`. Facts are gathered here as a stream of

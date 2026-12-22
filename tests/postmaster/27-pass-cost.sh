@@ -23,10 +23,10 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
 
 # Writes a store of $2 threads of $3 messages each under mail root $1, every
 # message already routed, every odd thread with a review target, every third
-# with a spent retry record, every fifth with a spent wake deferral: the
-# shape of a long-lived store between bursts.
-# Records the postmaster writes itself (retry) take the shape its writer
-# (pm_retry_raw_write) gives them.
+# with a spent retry record, every fifth with a spent wake deferral, every
+# ninth with a standing grant hold: the shape of a long-lived store between
+# bursts. Records the postmaster writes itself (retry, held) take the shape
+# its writers (pm_retry_raw_write, pm_held_write) give them.
 # Written directly (python, not `mail send`) because tens of thousands of
 # sends would take minutes; the files have the shape the mail writer gives
 # them ("<NNN>-<Message-ID>.msg", a header block, a blank line, a body).
@@ -68,6 +68,13 @@ for t in range(nt):
             f.write("carol %s 0 4\n" % tid)
         with open(os.path.join(pm, "deferral-marks", tid), "w") as f:
             f.write("%d\n" % per)
+    if t % 9 == 4:
+        # A k8s seat held for a grant that has not come (karl: grant:
+        # required; not quiet): it stands, and its thread stays busy.
+        hd = os.path.join(root, ".postmaster", "held", tid)
+        os.makedirs(hd, exist_ok=True)
+        with open(os.path.join(hd, "karl"), "w") as f:
+            f.write("TRIGGER=%s\nSINCE=0\nRETRY=\nQUIET=0\n" % tid)
 PY
 }
 
