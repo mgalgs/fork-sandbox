@@ -595,6 +595,23 @@ fs_pm_env_read() {
     printf -v "$1" '%s' "$_fs_v"
 }
 
+# fs_pm_env_slurp <assoc> <file>: every NAME=VALUE line of a run record into
+# associative array <assoc> (cleared first), last match wins, so one read of
+# the file answers what would otherwise be one fs_pm_env_read per key.
+fs_pm_env_slurp() {
+    local -n _fs_a="$1"
+    local _fs_l="" _fs_k
+    _fs_a=()
+    [[ -f "$2" ]] || return 0
+    while IFS= read -r _fs_l || [[ -n "$_fs_l" ]]; do
+        _fs_k="${_fs_l%%=*}"
+        if [[ -n "$_fs_k" && "$_fs_k" != "$_fs_l" ]]; then
+            _fs_a["$_fs_k"]="${_fs_l#*=}"
+        fi
+    done < "$2"
+    return 0
+}
+
 # ---- run index ----
 #
 # The run store ($RUNS/<rid>.env, one record per run, plus a

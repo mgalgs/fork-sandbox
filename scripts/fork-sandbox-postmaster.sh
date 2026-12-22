@@ -9561,31 +9561,31 @@ cmd_status_json() {
         fi
         printf '%s\0' budget "$budget" "$budget_source" spawns_total "${total//[[:space:]]/}"
 
-        local rid agent run_state run_dir resumed
+        # One fork-free read per record: a thread can carry hundreds of runs,
+        # and this runs on every wake gate and every hook's status call.
+        local rid run_state rsha rver
+        local -A rv=()
         local -a rids
         fs_pm_thread_runs rids "$tid"
         for rid in "${rids[@]}"; do
             f="$RUNS/$rid.env"
             run_state=live
             [[ -e "$HARVESTED/$rid" ]] && run_state=harvested
-            agent="$(fs_pm_env_get "$f" AGENT)"
-            run_dir="$(fs_pm_env_get "$f" RUN_DIR)"
-            resumed="$(fs_pm_env_get "$f" RESUMED)"
+            fs_pm_env_slurp rv "$f"
             # The review-target pair comes from the every-seat WOKEN_AT_* keys;
             # a run recorded before they existed falls back to the key a
             # moved seat always had.
-            local rsha rver
-            rsha="$(fs_pm_env_get "$f" WOKEN_AT_SHA)"
-            rver="$(fs_pm_env_get "$f" WOKEN_AT_VERSION)"
+            rsha="${rv[WOKEN_AT_SHA]-}"
+            rver="${rv[WOKEN_AT_VERSION]-}"
             if [[ -z "$rsha" ]]; then
-                rsha="$(fs_pm_env_get "$f" REVIEW_TARGET_SHA)"
-                rver="$(fs_pm_env_get "$f" REVIEW_TARGET_VERSION)"
+                rsha="${rv[REVIEW_TARGET_SHA]-}"
+                rver="${rv[REVIEW_TARGET_VERSION]-}"
             fi
-            printf '%s\0' run "$rid" "$agent" "$run_state" "$run_dir" "$resumed" \
-                "$(fs_pm_env_get "$f" TRIGGER)" "$rsha" "$rver" \
-                "$(fs_pm_env_get "$f" HARVESTED_AT)" "$(fs_pm_env_get "$f" REPLIES)" \
-                "$(fs_pm_env_get "$f" REPLY_FILES)" "$(fs_pm_env_get "$f" OUTCOME)" \
-                "$(fs_pm_env_get "$f" RETRY_OF)" "$(fs_pm_env_get "$f" SPAWNED_AT)"
+            printf '%s\0' run "$rid" "${rv[AGENT]-}" "$run_state" "${rv[RUN_DIR]-}" \
+                "${rv[RESUMED]-}" "${rv[TRIGGER]-}" "$rsha" "$rver" \
+                "${rv[HARVESTED_AT]-}" "${rv[REPLIES]-}" \
+                "${rv[REPLY_FILES]-}" "${rv[OUTCOME]-}" \
+                "${rv[RETRY_OF]-}" "${rv[SPAWNED_AT]-}"
         done
 
         local wda wdm
