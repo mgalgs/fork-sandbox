@@ -23802,6 +23802,30 @@ if grep -qF "Claude credential $rdcolcd_cred is cooled down until $rdcolcd_want"
 else
     no "collect says which credential is cooled down, and until when" "$(cat "$rdcolcd_out")"
 fi
+# A source that is a symlink (kept, so the keeper follows a mounted
+# Secret) and that names another login by the time collect runs: the
+# cooldown goes on the file run.env's claude_credentials_cooldown_key
+# recorded at submit, never on the link's current target.
+rdcolcd5_state="$(newdir)"; tmpdirs+=("$rdcolcd5_state")
+rdcolcd5_creds="$(newdir)"; tmpdirs+=("$rdcolcd5_creds")
+printf '{}\n' > "$rdcolcd5_creds/a.json"; printf '{}\n' > "$rdcolcd5_creds/b.json"
+ln -s b.json "$rdcolcd5_creds/current.json"
+rdcolcd5_a="$(realpath -m "$rdcolcd5_creds/a.json")"
+rdcolcd5_b="$(realpath -m "$rdcolcd5_creds/b.json")"
+rdcolcd5_run_dir="$(mktemp -d /var/tmp/claude-scratch/forks/fs-k8s-test-rdcolcd5.XXXXXX)"; tmpdirs+=("$rdcolcd5_run_dir")
+printf 'RUNNER=1\nharness=claude\nmodel=sonnet\nclaude_credentials_source=%s\nclaude_credentials_via=flag\nclaude_credentials_cooldown_key=%s\n' \
+    "$rdcolcd5_creds/current.json" "$rdcolcd5_a" > "$rdcolcd5_run_dir/run.env"
+rdcolcd5_pod_dir="$(newdir)"; tmpdirs+=("$rdcolcd5_pod_dir")
+jq -cn --arg m "$rdcolcd_msg" '{exit_code:1, harness_error:$m, claude_usage_limit_error:$m}' \
+    > "$rdcolcd5_pod_dir/summary.json"
+XDG_STATE_HOME="$rdcolcd5_state" K8S_STUB_RUN_COMPLETE=0 \
+    K8S_STUB_RUN_DIR_PULL_PATH="$rdcolcd5_run_dir" K8S_STUB_RUN_DIR_PULL_SRC="$rdcolcd5_pod_dir" \
+    collectstub_collect "$rdcolcd_log" "$rdcolcd_out" \
+    --branch fs-k8s-test-rdcolcd5 --run-dir "$rdcolcd5_run_dir" "$proj_dir"
+check "collect cools down the file a symlinked source named at submit, not its target now" \
+    "true false" \
+    "$(jq -r --arg a "$rdcolcd5_a" --arg b "$rdcolcd5_b" '"\(has($a)) \(has($b))"' \
+        "$rdcolcd5_state/fork-sandbox/claude-cooldowns.json" 2>/dev/null)"
 # A legacy single-seat claude pod reports no summary.json: its captured
 # events.jsonl is read instead.
 rdcolcd2_rd="$(mktemp -d /var/tmp/claude-scratch/forks/claude-fork-sandbox.fs-k8s-test-cd2.XXXXXX)"

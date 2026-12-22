@@ -9538,6 +9538,18 @@ EOF
         if [[ "$harness" == claude || "$pipeline_has_claude" == 1 ]]; then
             printf 'claude_credentials_source=%s\n' "${claude_credentials_override:-default}"
             printf 'claude_credentials_via=%s\n' "$claude_credentials_via"
+            # The file the source named at submit, fully resolved: what a
+            # usage-limit cooldown found at collect is keyed on. The source
+            # keeps its final symlink so the keeper follows a mounted
+            # Secret, and resolving it only at collect -- which can run long
+            # after the failure -- would cool down whatever the link names
+            # by then, not the login this run was launched on. Read back by
+            # cmd_collect only; a run.env without it falls back to the
+            # source.
+            if [[ -n "$claude_credentials_override" ]]; then
+                printf 'claude_credentials_cooldown_key=%s\n' \
+                    "$(_fs_claude_cooldown_key "$claude_credentials_override")"
+            fi
             # Read back by cmd_wait (via --run-dir, from k8s_run_tail or a
             # hand-run `wait --run-dir`) to find the file-backed credential
             # to keep alive -- never its content, only the path. Empty for
@@ -12566,6 +12578,12 @@ cmd_collect() {
         run_log_image_source="$(read_env_value "$run_dir/run.env" image_source || true)"
         run_log_claude_source="$(read_env_value "$run_dir/run.env" claude_credentials_source || true)"
         run_log_claude_via="$(read_env_value "$run_dir/run.env" claude_credentials_via || true)"
+        # What the cooldown below keys on: the submit-time resolution of
+        # the source (see cmd_submit's claude_credentials_cooldown_key),
+        # else the source itself, for a run.env written before it existed.
+        local run_cooldown_cred=""
+        run_cooldown_cred="$(read_env_value "$run_dir/run.env" claude_credentials_cooldown_key || true)"
+        [[ -n "$run_cooldown_cred" ]] || run_cooldown_cred="$run_log_claude_source"
         run_log_profile="$(read_env_value "$run_dir/run.env" account_profile || true)"
         run_log_profile_via="$(read_env_value "$run_dir/run.env" account_profile_via || true)"
         # Legacy single-seat pods write events.jsonl, not summary.json.
@@ -12951,7 +12969,7 @@ cmd_collect() {
         [[ "$runner_mode" != 1 && "$events_capture_ok" == true ]] \
             && cooldown_evidence="$evidence_dir"
         k8s_record_claude_cooldown "$run_dir" "$runner_mode" \
-            "$run_log_harness" "$run_log_claude_source" "$run_log_claude_via" \
+            "$run_log_harness" "$run_cooldown_cred" "$run_log_claude_via" \
             "$cooldown_evidence"
         # Its codex twin, for the codex home the run's login came from.
         k8s_record_codex_cooldown "$run_dir" "$runner_mode"

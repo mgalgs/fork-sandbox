@@ -192,6 +192,11 @@ equals "run.env records the credential path unresolved" \
 equals "run.env's credential source is the unresolved path too" \
     "claude_credentials_source=$sec/credentials.json" \
     "$(grep '^claude_credentials_source=' "$run_dir/run.env" 2>/dev/null)"
+# A usage-limit cooldown found at collect is keyed on the file the source
+# named at submit, not on whatever the link names by the time collect runs.
+equals "run.env keys a cooldown on the file the source named at submit" \
+    "claude_credentials_cooldown_key=$(realpath -m "$sec/..ts1/credentials.json")" \
+    "$(grep '^claude_credentials_cooldown_key=' "$run_dir/run.env" 2>/dev/null)"
 
 printf '\n== a plain credential file is recorded as before ==\n'
 # A directory symlink on the way to a plain file is still resolved, as
