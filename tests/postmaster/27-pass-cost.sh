@@ -210,6 +210,12 @@ if (( pc_have_pidns )); then
         ok "cost measurement: a command that fails is reported as failed"
     fi
 fi
+# And the whole of it: one `deliver --once` (lock, startup checks, every
+# stage, the pass event), as the deliver loop runs it every interval.
+pc_check_stage "whole deliver --once pass with no new mail" \
+    "$postmaster" deliver --project "$PROJECT_DIR" --once
+FORK_SANDBOX_MAIL_ROOT="$PC_LARGE" once
+printf '        large store, no new mail: %s\n' "$(grep '^pm pass ' "$work/once.out")"
 
 # ============================================================
 printf '\n== large store: new mail routes as on a small one ==\n'
