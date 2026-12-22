@@ -2196,6 +2196,13 @@ kubectl() {
     command kubectl --context="$K8S_CONTEXT" -n "$K8S_NAMESPACE" "$@"
 }
 
+# The same call as an argv, for reads on a path that polls for as long as
+# a seat waits: `x="$(exec "${K8S_KUBECTL[@]}" get ... 2>/dev/null)"` is
+# one process, where `x="$(kubectl get ... 2>/dev/null)"` forks a subshell
+# to run the function above in and then kubectl beside it (the redirection
+# keeps bash from exec'ing a substitution's last command on its own).
+K8S_KUBECTL=(kubectl --context="$K8S_CONTEXT" -n "$K8S_NAMESPACE")
+
 # Report the stderr a failed kubectl read captured to $file, instead of
 # discarding it (a 2>/dev/null on the read throws away the only thing that
 # would explain the failure). Prints a labeled heading line, then the
@@ -11227,20 +11234,24 @@ cmd_wait() {
         && [[ "$(read_env_value "$run_dir/run.env" RUNNER || true)" == 1 ]]; then
         runner_mode=true
     fi
-    start_ts=$(date +%s)
+    # A waiting seat repeats this loop for hours, beside dozens of others
+    # in one postmaster, so a poll spawns nothing it does not need: each
+    # read below is one kubectl process (see K8S_KUBECTL), and the clock
+    # is bash's own.
+    printf -v start_ts '%(%s)T' -1
     last_report_ts=$start_ts
     run_complete=""
     while true; do
         # One kubectl exec per probe, as the header comment promises -- this
         # single call both checks for the sentinel and reads it, so a
         # completed run needs no second round trip.
-        if run_complete="$(kubectl exec "${probe_kubectl_opts[@]}" -c agent "$pod_name" -- cat /work/.run-complete 2>/dev/null)"; then
+        if run_complete="$(exec "${K8S_KUBECTL[@]}" exec "${probe_kubectl_opts[@]}" -c agent "$pod_name" -- cat /work/.run-complete 2>/dev/null)"; then
             break
         fi
 
         if [[ "$runner_mode" == true ]]; then
-            runner_status="$(kubectl get pod "${runner_kubectl_opts[@]}" \
-                "$pod_name" -o json 2>/dev/null || true)"
+            runner_status="$(exec "${K8S_KUBECTL[@]}" get pod "${runner_kubectl_opts[@]}" \
+                "$pod_name" -o json 2>/dev/null)" || true
             if [[ -n "$runner_status" ]] && k8s_runner_dead_json <<< "$runner_status"; then
                 [[ "$probe" == true ]] || k8s_save_terminal_status "$run_dir" "$runner_status"
                 if [[ "$probe" != true ]]; then
@@ -11283,7 +11294,7 @@ cmd_wait() {
         # collect reads the outbox the same way, and exec cannot run
         # against an exited container -- so nothing this tool offers can
         # reach what is left in the pod's /work volume.
-        phase="$(kubectl get pod "${probe_kubectl_opts[@]}" "$pod_name" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+        phase="$(exec "${K8S_KUBECTL[@]}" get pod "${probe_kubectl_opts[@]}" "$pod_name" -o jsonpath='{.status.phase}' 2>/dev/null)" || true
         if [[ "$phase" == Failed ]]; then
             if [[ "$probe" != true && -n "$run_dir" ]]; then
                 k8s_capture_terminal_pod "$run_dir" "$pod_name"
@@ -11313,8 +11324,8 @@ cmd_wait() {
             [[ "$probe" == true ]] || wait_terminal_teardown=true
             exit 2
         fi
-        job_failed="$(kubectl get job "${probe_kubectl_opts[@]}" "$safe_name" \
-            -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || true)"
+        job_failed="$(exec "${K8S_KUBECTL[@]}" get job "${probe_kubectl_opts[@]}" "$safe_name" \
+            -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null)" || true
         if [[ "$job_failed" == True ]]; then
             if [[ "$probe" != true && -n "$run_dir" ]]; then
                 k8s_capture_terminal_pod "$run_dir" "$pod_name"
@@ -11329,7 +11340,7 @@ cmd_wait() {
             exit 2
         fi
 
-        now=$(date +%s)
+        printf -v now '%(%s)T' -1
         elapsed=$(( now - start_ts ))
         if (( elapsed >= timeout )); then
             if [[ "$probe" == true ]]; then

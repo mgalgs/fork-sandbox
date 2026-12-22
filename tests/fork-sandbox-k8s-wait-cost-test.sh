@@ -10,8 +10,9 @@
 # runner check on a composed seat) beside the claude credential keeper (a
 # 2s loop). This drives that waiting phase -- `wait --run-dir`, the same
 # call run and resume make through k8s_run_tail -- against a stubbed
-# kubectl, for a plain seat (harness=claude) and a composed one (RUNNER=1),
-# and counts per 10s poll:
+# kubectl, for a plain pi seat (no credential, so no keeper), a plain
+# claude seat and a composed one (RUNNER=1, a claude credential), and
+# counts per 10s poll:
 #   - kubectl invocations, from the stub's argv log;
 #   - processes started, all kinds: the command runs as pid 1's child in a
 #     fresh pid namespace (`unshare -rpf --mount-proc`), where the last pid
@@ -39,9 +40,10 @@
 #
 # Per-poll figures for the record (processes include the stubbed kubectl
 # and sleep themselves, one process per invocation, as the real ones are):
-#   before:                  plain 43.7 processes / 3 kubectl,
-#                            composed 46.7 processes / 4 kubectl
-#   keeper reads on change:  plain 18.7 / 3, composed 21.7 / 4
+#   before:                  pi 8 / 3 kubectl, claude 43.7 / 3,
+#                            composed 46.7 / 4
+#   keeper reads on change:  claude 18.7 / 3, composed 21.7 / 4
+#   poll loop spawns less:   pi 4 / 3, claude 14.7 / 3, composed 16.7 / 4
 # The ceilings below fail a regression to anything near those figures.
 
 set -uo pipefail
@@ -54,8 +56,9 @@ repo_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 k8s_sh="$repo_dir/scripts/fork-sandbox-k8s.sh"
 
 # Per-poll ceilings. Measured after the change: see the header.
-COST_PLAIN_MAX_PROCS=${COST_PLAIN_MAX_PROCS:-20}
-COST_COMPOSED_MAX_PROCS=${COST_COMPOSED_MAX_PROCS:-24}
+COST_PI_MAX_PROCS=${COST_PI_MAX_PROCS:-5}
+COST_PLAIN_MAX_PROCS=${COST_PLAIN_MAX_PROCS:-16}
+COST_COMPOSED_MAX_PROCS=${COST_COMPOSED_MAX_PROCS:-18}
 COST_PLAIN_KUBECTL=3
 COST_COMPOSED_KUBECTL=4
 COST_SHORT=2
@@ -102,6 +105,7 @@ case " $* " in
         printf '%s\n' "$n" > "$COST_COUNTER"
         (( n > COST_TICKS )) || exit 1
         # Let the keeper finish the tick it is in before the wait ends.
+        [[ "$COST_KEEPER" == 1 ]] || { printf '0\n'; exit 0; }
         exec 3<>"$COST_READY_FIFO"
         read -r -t 30 -u 3 _ || true
         printf '0\n' ;;
@@ -127,6 +131,7 @@ case "$1" in
         printf 'r\n' >&3
         read -r -t 30 -u 4 _ || true ;;
     10)
+        [[ "$COST_KEEPER" == 1 ]] || exit 0
         if [[ -n "${COST_DONE:-}" ]]; then
             # Stepped by hand: the poll loop just idles.
             exec 5<>"$COST_IDLE_FIFO"
@@ -161,13 +166,18 @@ cred_json() {  # cred_json <token>
 
 pod_json='{"metadata":{"name":"stub-pod"},"status":{"phase":"Running","initContainerStatuses":[{"name":"init","state":{"terminated":{"exitCode":0,"reason":"Completed"}}}],"containerStatuses":[{"name":"agent","state":{"running":{"startedAt":"2026-01-01T00:00:00Z"}}}]}}'
 
-# make_run_dir <name> <runner 0|1>: a run directory shaped as cmd_submit
-# leaves it for a claude seat, plain or composed.
+# make_run_dir <name> <runner 0|1> [pi]: a run directory shaped as
+# cmd_submit leaves it for a claude seat, plain or composed, or for a pi
+# seat (no credential to keep, so no keeper).
 make_run_dir() {
     local d="$cost_tmp/$1"
     mkdir -p "$d"
-    cred_json cost-token-0001 > "$d/credentials.json"
-    printf 'harness=claude\nCLAUDE_CREDENTIAL_PATH=%s\n' "$d/credentials.json" > "$d/run.env"
+    if [[ "${3:-}" == pi ]]; then
+        printf 'harness=pi\n' > "$d/run.env"
+    else
+        cred_json cost-token-0001 > "$d/credentials.json"
+        printf 'harness=claude\nCLAUDE_CREDENTIAL_PATH=%s\n' "$d/credentials.json" > "$d/run.env"
+    fi
     [[ "$2" == 1 ]] && printf 'RUNNER=1\n' >> "$d/run.env"
     printf '%s\n' "$d"
 }
@@ -175,14 +185,14 @@ make_run_dir() {
 have_pidns=0
 unshare -rpf --mount-proc true 2>/dev/null && have_pidns=1
 
-# measure <run_dir> <polls>: sets m_procs, m_kubectl, m_rc.
+# measure <run_dir> <polls> <keeper 0|1>: sets m_procs, m_kubectl, m_rc.
 measure() {
-    local rd="$1" ticks="$2" w="$cost_tmp/m.$RANDOM$RANDOM"
+    local rd="$1" ticks="$2" keeper="$3" w="$cost_tmp/m.$RANDOM$RANDOM"
     mkdir -p "$w"
     mkfifo "$w/ready" "$w/go"
     m_rc=0
     # shellcheck disable=SC2016  # expanded by the inner bash
-    m_procs="$(W="$w" PATH="$stub_dir:$PATH" COST_LOG="$w/kubectl.log" COST_COUNTER="$w/counter" \
+    m_procs="$(W="$w" COST_KEEPER="$keeper" PATH="$stub_dir:$PATH" COST_LOG="$w/kubectl.log" COST_COUNTER="$w/counter" \
         COST_TICKS="$ticks" COST_READY_FIFO="$w/ready" COST_GO_FIFO="$w/go" \
         COST_POD_JSON="$pod_json" FORK_SANDBOX_CONFIG_DIR="$config_dir" \
         unshare -rpf --mount-proc bash -c '
@@ -198,16 +208,17 @@ measure() {
     m_err="$w/err"
 }
 
-# per_poll <label> <run_dir>: sets pp_procs, pp_kubectl (per 10s poll).
+# per_poll <label> <run_dir> <keeper 0|1>: sets pp_procs, pp_kubectl (per
+# 10s poll).
 per_poll() {
-    local label="$1" rd="$2" sp sk lp lk
-    measure "$rd" "$COST_SHORT"
+    local label="$1" rd="$2" keeper="$3" sp sk lp lk
+    measure "$rd" "$COST_SHORT" "$keeper"
     if [[ "$m_rc" != 0 || "$m_out" != 0 ]]; then
         no "$label: a ${COST_SHORT}-poll wait completes" "rc=$m_rc out=$m_out err=$(cat "$m_err")"
         return 1
     fi
     sp="$m_procs" sk="$m_kubectl"
-    measure "$rd" "$COST_LONG"
+    measure "$rd" "$COST_LONG" "$keeper"
     if [[ "$m_rc" != 0 || "$m_out" != 0 ]]; then
         no "$label: a ${COST_LONG}-poll wait completes" "rc=$m_rc out=$m_out err=$(cat "$m_err")"
         return 1
@@ -222,6 +233,7 @@ per_poll() {
 # Every fixture credential is written here, then left to age: the keeper
 # settles on a file only once its ctime is 2s in the past (see
 # k8s_claude_keeper_start), as any credential a seat waits on for long is.
+rd_pi="$(make_run_dir seat-pi 0 pi)"
 rd_plain="$(make_run_dir seat-plain 0)"
 rd_composed="$(make_run_dir seat-composed 1)"
 rd_same="$(make_run_dir rot-same 0)"
@@ -242,14 +254,13 @@ printf '== a waiting seat: kubectl calls and processes per poll ==\n'
 if (( ! have_pidns )); then
     ok "per-poll cost checks skipped: unprivileged pid namespaces are unavailable here"
 else
-    for kind in plain composed; do
-        max_p=$COST_PLAIN_MAX_PROCS want_k=$COST_PLAIN_KUBECTL
-        if [[ "$kind" == composed ]]; then
-            max_p=$COST_COMPOSED_MAX_PROCS want_k=$COST_COMPOSED_KUBECTL
-        fi
-        rd="$rd_plain"
-        [[ "$kind" == composed ]] && rd="$rd_composed"
-        per_poll "$kind seat" "$rd" || continue
+    for kind in pi plain composed; do
+        case "$kind" in
+            pi) max_p=$COST_PI_MAX_PROCS want_k=$COST_PLAIN_KUBECTL rd="$rd_pi" keeper=0 ;;
+            plain) max_p=$COST_PLAIN_MAX_PROCS want_k=$COST_PLAIN_KUBECTL rd="$rd_plain" keeper=1 ;;
+            composed) max_p=$COST_COMPOSED_MAX_PROCS want_k=$COST_COMPOSED_KUBECTL rd="$rd_composed" keeper=1 ;;
+        esac
+        per_poll "$kind seat" "$rd" "$keeper" || continue
         if awk -v v="$pp_kubectl" -v w="$want_k" 'BEGIN { exit !(v == w) }'; then
             ok "$kind seat: $want_k kubectl calls per poll, no more than before"
         else
@@ -274,7 +285,7 @@ keeper_start() {
     exec {k_ready}<>"$k_w/ready" {k_go}<>"$k_w/go"
     # k_lc, when set, is the keeper's locale.
     env ${k_lc:+LC_ALL="$k_lc"} \
-        PATH="$jq_stub_dir:$stub_dir:$PATH" COST_JQ_LOG="$k_w/jq.log" \
+        COST_KEEPER=1 PATH="$jq_stub_dir:$stub_dir:$PATH" COST_JQ_LOG="$k_w/jq.log" \
         COST_JQ_FAIL="$k_w/jq-fail" \
         COST_LOG="$k_w/kubectl.log" COST_DONE="$k_w/done" \
         COST_READY_FIFO="$k_w/ready" COST_GO_FIFO="$k_w/go" COST_IDLE_FIFO="$k_w/idle" \
