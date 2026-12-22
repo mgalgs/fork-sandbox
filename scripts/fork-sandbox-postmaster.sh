@@ -9052,19 +9052,23 @@ pm_thread_is_quiescent() {
 # wake-deferred lines alone flag only once one of them has spent its timed
 # re-gates (pm_deferral_spent); a budget-reserved record flags at once.
 pm_deferral_pass() {
-    local f tid count reason keyword deferred
+    local f tid count reason keyword deferred mark
     local -A seen=()
     for f in "$WAKE_DEFERRED"/* "$BUDGET_RESERVED"/*; do
         [[ -s "$f" ]] || continue
         tid="${f##*/}"
         [[ -z "${seen[$tid]:-}" ]] || continue
         seen[$tid]=1
-        count="$(pm_thread_message_count "$tid")"
+        # A record already flagged at this count stands until a wake clears
+        # it, so this walk meets it every pass: up to the mark it is
+        # fork-free.
+        pm_thread_message_count_var count "$tid"
         (( count > 0 )) || continue
         # A closed thread is finished: a deferred or reserved wake is
         # nothing the operator needs to hear about.
         pm_upstream_closed "$tid" && continue
-        [[ "$(cat -- "$DEFERRAL_MARKS/$tid" 2>/dev/null)" == "$count" ]] && continue
+        pm_read_file_var mark "$DEFERRAL_MARKS/$tid"
+        [[ "$mark" == "$count" ]] && continue
         pm_thread_is_quiescent "$tid" || continue
         deferred=0
         [[ -s "$WAKE_DEFERRED/$tid" ]] && pm_deferral_spent "$tid" && deferred=1

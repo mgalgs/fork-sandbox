@@ -166,6 +166,8 @@ pc_check_stage "retry pass over $(( PC_THREADS / 3 )) spent retry records" \
     pm_retry_pass "$PROJECT_DIR"
 pc_check_stage "regate-timer pass over $(( PC_THREADS / 5 )) spent wake deferrals" \
     pm_regate_timer_pass "$PROJECT_DIR"
+pc_check_stage "deferral pass over $(( PC_THREADS / 5 )) flagged wake deferrals" \
+    pm_deferral_pass
 # The measurement itself: a stage that cannot run counts as unmeasured,
 # never as cheap.
 if (( pc_have_pidns )); then
