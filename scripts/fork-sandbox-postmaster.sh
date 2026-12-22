@@ -3700,7 +3700,7 @@ pm_hook_reap() {
         if [[ -f "$rec/exit" ]]; then
             rc="$(pm_trim "$(cat -- "$rec/exit" 2>/dev/null)")"
             case "$rc" in
-                124|137) rc=timeout ;;
+                124|137) rc="timeout" ;;
                 ''|*[!0-9]*) rc=lost ;;
             esac
         elif pm_hook_is_gone "$rec"; then
