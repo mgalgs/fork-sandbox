@@ -734,10 +734,12 @@
 # `pipeline thread=<t> agent=<a> size=<key> requested=<raw token or -> spec=<spec>
 # floor=<sha or -> checkout=<sha or ->[ checkout_requested=<raw token>]` event
 # (the last only when a non-empty checkout token was refused). Its spawn is `fork-sandbox.sh --branch <b>
-# --pipeline <spec> --network <n> --wake-reply [--review-brief <file>]
-# [--finalize-script <file> [--finalize-floor <sha>]]` plus everything any
-# wake passes (clone dir or --k8s and its outbox, attach/thread dirs,
-# grants, checkout, services) -- and NO --harness, --model, --effort,
+# --pipeline <spec> --network <n> [--effort <level>] --wake-reply
+# [--review-brief <file>] [--finalize-script <file> [--finalize-floor <sha>]]`
+# plus everything any wake passes (clone dir or --k8s and its outbox,
+# attach/thread dirs, grants, checkout, services) -- --effort only when the
+# seat's fleet.yaml sets `thinking` (the effort of every code and plan
+# segment) -- and NO --harness, --model,
 # --pi-args, --preset or --timeout: the spec names every seat, and
 # fork-sandbox.sh's own default bounds the run (none locally, where every
 # leg is bounded on its own; on k8s, `fork-sandbox-k8s.sh run`'s composed
@@ -5687,8 +5689,15 @@ pm_wake_gate() {
 # The flags only a composed wake passes, appended to the array named $1;
 # reads pm_spawn_wake's own locals. --wake-reply is always there: the reply
 # is the code leg's, and later legs may change the branch under it.
+# --effort is the seat's fleet.yaml `thinking`, when set: fork-sandbox.sh
+# applies it to every code and plan segment of the row (review and
+# maintain keep their own high default), and `fleet check` already held
+# every row's code and plan seats to a harness that takes it. `fleet
+# resolve` blanks a persona's thinking for a composed seat, so only
+# fleet.yaml can set it.
 pm_composed_args() {
     local -n ca_args="$1"
+    [[ -z "$thinking" ]] || ca_args+=(--effort "$thinking")
     if [[ -n "$PM_COVER_SPEC" ]]; then
         # A cover-only retry: no review leg to tell anything, no reply
         # instructions beyond the cover rule (fork-sandbox.sh --cover-only).
@@ -6186,7 +6195,8 @@ pm_spawn_wake() {
         if [[ -n "$pipelines" ]]; then
             # A composed seat: the spec names every seat's harness and model,
             # and fork-sandbox.sh's own composed default bounds the run, so
-            # none of --harness/--model/--effort/--pi-args/--preset/--timeout.
+            # none of --harness/--model/--pi-args/--preset/--timeout.
+            # --effort (fleet thinking) rides pm_composed_args.
             spawn_args=(--branch "$branch" --pipeline "$pipeline_spec" --network "$network")
             pm_composed_args spawn_args
             session_harness=""

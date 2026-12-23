@@ -94,8 +94,9 @@
 # must compile (`check` runs fork-sandbox-pipeline-spec.py on it) and hold
 # at least one `c` and one `r` segment. The seat's wake-when gate picks the
 # row per wake (see fork-sandbox-postmaster.sh's THE WAKE). A `pipelines`
-# seat may not set `preset`, `harness`, `model` or `thinking` in
-# fleet.yaml; its persona frontmatter's values for those four are ignored
+# seat may not set `preset`, `harness` or `model` in fleet.yaml; its
+# fleet.yaml `thinking` is the --effort of every code and plan segment.
+# Its persona frontmatter's preset/harness/model/thinking are ignored
 # (by `check` and `resolve` alike, so a wake never sees them), not refused.
 # Every other frontmatter field resolves as usual. Both backends accept it. `review-brief: <file>` and
 # `finalize: <file>` (fleet.yaml only, each a bare file name under the
@@ -188,8 +189,9 @@
 #                  xs=csonnet1-ropus1`); review-brief and finalize (22nd,
 #                  23rd) are full paths under the personas directory. All
 #                  three are fleet.yaml-only, empty when unset. A seat
-#                  with pipelines prints empty harness/model/thinking/
-#                  preset lines: its frontmatter's values are ignored.
+#                  with pipelines prints empty harness/model/preset
+#                  lines, and thinking only from fleet.yaml: its
+#                  frontmatter's values are ignored.
 #   resolve-on-failure <name>
 #                  Print one line for one agent: its fleet.yaml
 #                  `on-failure` value, `flag` or `note`, `flag` when unset
@@ -373,6 +375,39 @@ fleet_validate_thread() {
     return 0
 }
 
+# A composed seat's fleet.yaml `thinking` is the postmaster's --effort for
+# every code and plan segment of the row a wake runs (the launcher applies
+# it to those seats only, and refuses a seat on a harness with no effort).
+# $1 agent, $2 row key, $3 an already-compiled spec: every code and plan
+# step's agent must be a claude or agy seat. Prints one error per segment.
+check_row_code_effort() {
+    local name="$1" key="$2" spec="$3" rc=0 parsed k steps=0
+    local kind f2 f3 f4
+    local -A row_harness=() row_action=() row_agent=()
+    parsed="$(python3 "$script_dir/fork-sandbox-pipeline-spec.py" "$spec" \
+        | python3 "$script_dir/fork-sandbox-preset-parse.py" /dev/stdin \
+            "$spec" "--pipeline $spec")" || return 1
+    while IFS=$'\t' read -r kind f2 f3 f4; do
+        case "$kind.$f3" in
+            agent.harness) row_harness[$f2]="$f4" ;;
+            pipeline.*) [[ "$f2" == steps ]] && steps="$f3" ;;
+            step.action) row_action[$f2]="$f4" ;;
+            step.agent) row_agent[$f2]="$f4" ;;
+        esac
+    done <<< "$parsed"
+    for ((k = 1; k <= steps; k++)); do
+        case "${row_action[$k]}" in code|plan) ;; *) continue ;; esac
+        case "${row_harness[${row_agent[$k]}]}" in
+            claude|agy) ;;
+            *)
+                echo "Error: agents.$name.pipelines.$key: '$spec' step $k (${row_action[$k]}, agent '${row_agent[$k]}') runs on ${row_harness[${row_agent[$k]}]}, which takes no effort; agents.$name.thinking sets the effort of every code and plan segment, so drop it or seat that segment on claude or agy." >&2
+                rc=1
+                ;;
+        esac
+    done
+    return "$rc"
+}
+
 cmd_check() {
     local cluster=0
     [[ "${1-}" == --cluster ]] && cluster=1
@@ -467,6 +502,8 @@ cmd_check() {
             if ! compile_err="$(python3 "$script_dir/fork-sandbox-pipeline-spec.py" "$row_spec" 2>&1 >/dev/null)"; then
                 echo "Error: agents.$name.pipelines.$row_key: '$row_spec' does not compile as a --pipeline spec: ${compile_err#Error: }" >&2
                 rc=1
+            elif [[ -n "$fleet_thinking" ]]; then
+                check_row_code_effort "$name" "$row_key" "$row_spec" || rc=1
             fi
         done
         local seat_field seat_path

@@ -33,6 +33,12 @@ export FORK_SANDBOX_POSTMASTER_K8S="$K8S_WAKE_BIN/fork-sandbox-k8s.sh"
 for cs_seat in pam pag; do
     printf 'Composed fixture seat.\n' > "$FORK_SANDBOX_PERSONAS_DIR/$cs_seat.md"
 done
+# pex (local) and pek (k8s) set fleet.yaml `thinking`: the --effort of every
+# code and plan segment. Their persona's own thinking stays ignored.
+for cs_seat in pex pek; do
+    printf -- '---\nthinking: low\n---\nComposed fixture seat.\n' \
+        > "$FORK_SANDBOX_PERSONAS_DIR/$cs_seat.md"
+done
 # pat (local) and pak (k8s) wear a shared persona's defaults: a composed
 # seat ignores them, so check passes and no wake carries them (the "no
 # --harness/--model/--effort/--preset" checks below).
@@ -64,6 +70,15 @@ sed -i 's/^agents:$/agents:\
     backend: k8s\
     grant: required\
     pipelines: {default: copus1-ropus1, l: pfable1-copus1-ropus3}\
+    wake-when: gate\
+  pex:\
+    thinking: xhigh\
+    pipelines: {default: copus1-rastra1, l: copus1-rastra1-ropus1-mopus1}\
+    wake-when: gate\
+  pek:\
+    backend: k8s\
+    thinking: xhigh\
+    pipelines: {default: copus1-ropus1, l: copus1-ropus1-ropus1-mopus1}\
     wake-when: gate/' "$FORK_SANDBOX_FLEET_FILE"
 sed -i 's/^  karen:$/  karen:\n    wake-when: gate/; s/^  alice: {}$/  alice:\n    wake-when: gate/' \
     "$FORK_SANDBOX_FLEET_FILE"
@@ -187,6 +202,20 @@ check "k8s args: the xs row" "csonnet1-ropus1" "$(flag_value --pipeline)"
 for cs_flag in --timeout --harness --model --effort --pi-args --preset --review-brief; do
     check "k8s args: no $cs_flag" 0 "$(flag_count "$cs_flag")"
 done
+
+# fleet.yaml `thinking` on a composed seat rides as --effort, on every row
+# and both backends; the launcher applies it to the code and plan segments.
+for cs_case in pex: pex:l pek: pek:l; do
+    cs_seat="${cs_case%%:*}" cs_size="${cs_case#*:}"
+    if [[ -n "$cs_size" ]]; then cs_wake "$cs_seat" "$cs_size"; else cs_wake "$cs_seat"; fi
+    check "thinking ($cs_seat ${cs_size:-default}): --effort is passed once" 1 "$(flag_count --effort)"
+    check "thinking ($cs_seat ${cs_size:-default}): --effort is fleet.yaml's, not the persona's" \
+        xhigh "$(flag_value --effort)"
+    check "thinking ($cs_seat ${cs_size:-default}): still a composed wake" 1 "$(flag_count --wake-reply)"
+done
+check "thinking: the l row runs the four-segment spec" "copus1-ropus1-ropus1-mopus1" \
+    "$(flag_value --pipeline)"
+check "thinking: the k8s wake is a k8s wake" 1 "$(flag_count --k8s)"
 
 # Session args follow step 1: kept for a claude code step, dropped for a
 # plan-first or codex-first row; --refresh-at follows the same rule.

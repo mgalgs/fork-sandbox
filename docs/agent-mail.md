@@ -723,7 +723,9 @@ frontmatter carrying `description`, `harness`, `model`, `network`
 harness set) wakes with `--effort <value>`, so the value must be one of
 `low`, `medium`, `high`, `xhigh` or `max`; `fleet check` refuses anything
 else, and refuses `thinking` on a claude seat that also has a `preset`.
-A codex seat ignores it.
+A codex seat ignores it. On a composed seat (`pipelines:`, below) only
+fleet.yaml's `thinking` counts, as the effort of its code and plan
+segments.
 
 ```markdown
 ---
@@ -810,13 +812,23 @@ of one session. Keys are size tokens (`^[a-z][a-z0-9-]{0,15}$`), values
 inline specs; `default` is required. `fleet check` compiles every spec with
 the same compiler `--pipeline` uses, and refuses one that does not hold at
 least one `c` and one `r` segment: a composed seat never runs code
-unreviewed. The seat may not set `preset`, `harness`, `model` or
-`thinking` in fleet.yaml: the spec names every step's harness, model and
-effort. The persona frontmatter's values for those four are **ignored**
-for a composed seat (by `fleet check`, `fleet resolve` and the
-postmaster's wakes alike), not refused, so a shared persona carrying
-`harness: claude` / `model: opus` defaults still works as a composed seat;
-every other frontmatter field resolves as usual. Both backends accept it. Which row a wake runs
+unreviewed. The seat may not set `preset`, `harness` or `model` in
+fleet.yaml: the spec names every step's harness and model. fleet.yaml
+`thinking` **is** allowed beside `pipelines:`, with one meaning: the
+reasoning effort of the **code and plan segments** of whichever row a wake
+runs (and of the fix legs, which ride the code seat). It is passed as
+`--effort <level>` on every wake of the seat, so it takes the `--effort`
+vocabulary (`low`, `medium`, `high`, `xhigh`, `max`); review and maintain
+segments keep their own `high` default. `fleet check` refuses a row whose
+code or plan segment sits on a harness with no effort (codex, pi), naming
+the row and the segment, and `fleet resolve` prints the value on the
+thinking line. Without it a composed wake carries no `--effort`. The
+persona frontmatter's values for `preset`, `harness`, `model` and
+`thinking` are **ignored** for a composed seat (by `fleet check`, `fleet
+resolve` and the postmaster's wakes alike), not refused, so a shared
+persona carrying `harness: claude` / `model: opus` / `thinking: high`
+defaults still works as a composed seat and never silently sets its
+effort; every other frontmatter field resolves as usual. Both backends accept it. Which row a wake runs
 is the wake-when gate's choice (rule 5's `FS_HOOK_PIPELINE_SIZE_FILE`),
 `default` otherwise. Two companion keys, fleet.yaml only and valid only
 alongside `pipelines:`, each name a file directly under the personas
@@ -2560,8 +2572,10 @@ token that was refused (see the start sha below).
 The spawn passes `--pipeline <spec>`, `--wake-reply`, and, when the seat
 sets them, `--review-brief <file>` and `--finalize-script <file>` (with
 `--finalize-floor <sha>` when the gate wrote a valid floor at admission,
-recorded and reused like the size). It passes **no** `--harness`,
-`--model`, `--effort`, `--pi-args`, `--preset` or `--timeout`: the spec
+recorded and reused like the size), plus `--effort <level>` when the seat
+sets fleet.yaml `thinking` (the code and plan segments' effort, above).
+It passes **no** `--harness`,
+`--model`, `--pi-args`, `--preset` or `--timeout`: the spec
 names every seat, and `fork-sandbox.sh`'s own default bounds the run (a
 local run has no overall limit, every leg is bounded on its own; a `--k8s`
 run takes `fork-sandbox-k8s.sh run`'s composed default, 3600 s per leg the

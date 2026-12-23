@@ -784,6 +784,80 @@ if K8S_ARGV_LOG="$k8s_codex_argv_log" HOME="$k8s_dryrun_home" \
 else
     no "--k8s --harness codex with a postmaster wake's flags launches" "$(cat "$err")"
 fi
+# --effort over a --pipeline/--preset: every code and plan segment's effort
+# (and their fix legs', which ride the code seat), on the local and --k8s
+# paths alike; review and maintain segments keep their own high default.
+out="$(run --pipeline copus1-rastra1-ropus1-mopus1 --effort xhigh 2>"$err")"
+for eff_line in "s1_claude_args=--effort xhigh" \
+    "s2_codex_args=-c model_reasoning_effort=high" "s2fix_claude_args=--effort xhigh" \
+    "s3_claude_args=--effort high" "s3fix_claude_args=--effort xhigh" \
+    "s4_claude_args=--effort high" "s4fix_claude_args=--effort xhigh"; do
+    contains "--effort on a composed spec: $eff_line" "$out" "$eff_line"
+done
+out="$(run --pipeline copus1-rastra1-ropus1-mopus1 2>"$err")"
+lacks "without --effort a composed spec's code seat carries none" "$out" "s1_claude_args="
+lacks "without --effort a composed spec's fix seats carry none" "$out" "fix_claude_args="
+out="$(run --pipeline pfable-csonnet-copus-ropus --effort max 2>"$err")"
+for eff_line in "s1_claude_args=--effort max" "s2_claude_args=--effort max" \
+    "s3_claude_args=--effort max" "s4_claude_args=--effort high" \
+    "s4fix_claude_args=--effort max"; do
+    contains "--effort reaches every plan and code segment: $eff_line" "$out" "$eff_line"
+done
+out="$(run --pipeline cneon-copus-ropus --effort low 2>"$err")"
+contains "--effort lands on an agy code segment's agy-args" "$out" "s1_agy_args=--effort low"
+refuses "--effort names a composed spec's codex code segment" \
+    "step 2 (code, agent 'coder2')" --pipeline copus-csol-ropus --effort high
+refuses "--effort names a legacy-shaped spec's codex code segment" \
+    "step 1
+(code, agent 'coder') is a codex seat" --pipeline csol-ropus --effort high
+refuses "--effort over a spec with no coding seat is refused" \
+    "no code or plan step" --pipeline ropus-rsonnet --effort high
+cat > "$presets_dir/effort-shared.yaml" <<'EOF'
+agents:
+  coder: {harness: claude, model: sonnet}
+  reviewer: {harness: claude, model: opus}
+pipeline:
+  - action: code
+    agent: coder
+  - action: review
+    repeat: 1
+    agent: coder
+  - action: review
+    repeat: 1
+    agent: reviewer
+EOF
+refuses "--effort refuses an agent that both codes and reviews" \
+    "agent 'coder'" --preset effort-shared --effort high
+out="$(HOME="$k8s_dryrun_home" "$launcher" --dry-run --k8s \
+    --pipeline copus1-ropus1-ropus1-mopus1 --effort xhigh \
+    "$k8s_dryrun_proj" "$k8s_dryrun_handoff" 2>"$err")" || true
+contains "--k8s --effort on a composed spec runs in runner mode" "$out" "k8s=runner"
+contains "--k8s --effort lands on the code seat" "$out" "s1_claude_args=--effort xhigh"
+contains "--k8s --effort lands on a fix seat" "$out" "s4fix_claude_args=--effort xhigh"
+contains "--k8s --effort leaves the maintainer at high" "$out" "s4_claude_args=--effort high"
+# The pod's real leg commands, from the run dir the launcher hands to a
+# stubbed fork-sandbox-k8s.sh (the stub copy made for the codex test above).
+if K8S_ARGV_LOG="$k8s_codex_argv_log" HOME="$k8s_dryrun_home" \
+    "$k8s_codex_stub_dir/scripts/fork-sandbox.sh" --k8s \
+    --pipeline copus1-ropus1-ropus1-mopus1 --effort xhigh --network pinned \
+    --branch fs-preset-k8s-effort --no-services \
+    "$k8s_dryrun_proj" "$k8s_dryrun_handoff" >/dev/null 2>"$err"; then
+    eff_run_dir="$(sed -n 3p "$k8s_codex_argv_log")"
+    [[ "$eff_run_dir" == /var/tmp/claude-scratch/* ]] && tmpdirs+=("$eff_run_dir")
+    eff_cmds="$(grep -E '^s[0-9]+(fix)?_sandbox_cmd=' "$eff_run_dir/run.sh" 2>/dev/null \
+        | sed -E 's/^(s[0-9]+(fix)?)_sandbox_cmd=.* (--effort [a-z]+) \)$/\1 \3/')"
+    check "--k8s --effort: each code/fix leg runs at xhigh, each review/maintain leg at high" \
+        "s1 --effort xhigh
+s2 --effort high
+s2fix --effort xhigh
+s3 --effort high
+s3fix --effort xhigh
+s4 --effort high
+s4fix --effort xhigh" "$eff_cmds"
+else
+    no "--k8s --effort on a composed spec launches" "$(cat "$err")"
+fi
+
 refuses "--k8s --harness codex --network sealed stays refused" \
     "--network sealed is not supported with --k8s" \
     --k8s --harness codex --model sol --network sealed
@@ -5357,9 +5431,41 @@ refuses "--pi-args is refused against a composed pipeline preset" \
 refuses "--codex-args is refused against a composed pipeline preset" \
     "cannot be combined with preset 'composed-cargs'" \
     --preset composed-cargs --codex-args '-c model_reasoning_effort=high'
-refuses "--effort is refused against a composed pipeline preset" \
-    "--effort cannot be combined with preset 'composed-cargs'" \
-    --preset composed-cargs --effort high
+# --effort is the one exception: it has a meaning over a composed pipeline
+# (every coding seat's effort), so it lands on the coder's own claude-args,
+# replacing the --effort the agent carried, and never on a reviewer. Here
+# the coder also reviews, so it is refused, naming the agent, rather than
+# raising that review leg's effort too.
+refuses "--effort over a composed preset whose coder also reviews is refused" \
+    "agent 'coder'
+sits a coding seat and step 2 (review)" --preset composed-cargs --effort xhigh
+cat > "$presets_dir/effort-own.yaml" <<'EOF'
+agents:
+  coder:
+    harness: claude
+    model: sonnet
+    claude-args: --verbose --effort=high
+  reviewer:
+    harness: claude
+    model: opus
+    claude-args: --effort low
+pipeline:
+  - action: code
+    agent: coder
+  - action: review
+    repeat: 1
+    agent: reviewer
+  - action: review
+    repeat: 1
+    agent: reviewer
+EOF
+out="$(run --preset effort-own --effort xhigh 2>"$err")"
+contains "--effort over a composed preset replaces the code seat's own --effort" \
+    "$out" "s1_claude_args=--verbose --effort xhigh"
+contains "--effort over a composed preset leaves the reviewer's own --effort" \
+    "$out" "s2_claude_args=--effort low"
+contains "--effort over a composed preset reaches the fix seat" \
+    "$out" "s3fix_claude_args=--verbose --effort xhigh"
 
 # The transcript store wires into the pipeline's own first code step's
 # seat now, not just the legacy implement seat -- composed-cargs's first

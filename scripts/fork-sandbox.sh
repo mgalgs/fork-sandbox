@@ -130,6 +130,16 @@
 #                        it); with --harness agy it is agy's own --effort,
 #                        which agy may refuse for a tier that lacks the
 #                        level (docs/agy.md). Refused for pi and codex.
+#                        With --pipeline/--preset it is the effort of
+#                        EVERY code and plan segment, and of the fix legs
+#                        that ride a code seat, on the local and --k8s
+#                        paths alike, replacing any --effort the seat's
+#                        own claude-args/agy-args carried; review and
+#                        maintain segments keep their own (an inline
+#                        spec's high). Refused, naming the segment, when a
+#                        code or plan segment sits on pi or codex, when
+#                        one agent both codes and reviews, or when the
+#                        pipeline has no coding seat.
 # --pi-args "...":       extra arguments passed verbatim to pi, e.g.
 #                        "--thinking low". Only with --harness pi, the
 #                        harness that starts pi.
@@ -251,8 +261,9 @@
 #                        leg, each building on every earlier verdict.
 #                        Every r and m seat runs at high reasoning effort
 #                        (claude and agy --effort high, codex -c
-#                        model_reasoning_effort=high); c seats and flag-only
-#                        runs are unchanged. See docs/presets.md.
+#                        model_reasoning_effort=high); c and p seats get
+#                        --effort's level when it is given, the CLI default
+#                        otherwise. See docs/presets.md.
 # --task-meta '<json>':  one JSON object of orchestrator-supplied task
 #                        metadata -- kind, difficulty, size,
 #                        prompt_template_id, stage -- stored beside the run
@@ -3137,6 +3148,105 @@ if [[ -n "$preset_name" ]]; then
         done
     fi
 
+    # --effort over a composed pipeline: the effort of every CODING seat --
+    # each code and plan step's agent, and each review/maintain step's fix
+    # seat (fix legs are code legs) -- never a review or maintain leg, which
+    # keep their own arguments (an inline spec's high default). It lands in
+    # those agents' own claude-args/agy-args, the per-seat route that already
+    # reaches every leg an agent sits on the local and --k8s paths alike,
+    # replacing any --effort the agent carried. A legacy-shaped pipeline
+    # keeps the scalar route (effort_arg onto the code seat's arguments,
+    # further down); this block clears effort_arg so nothing downstream
+    # applies it a second time. Refused, naming the seat, where a coding seat
+    # is on a harness with no effort (pi, codex), where a coding agent also
+    # sits a review or maintain step (its review legs would change too), and
+    # where the pipeline has no coding seat at all: never dropped silently.
+    if [[ -n "$effort_arg" && "$preset_is_legacy_shaped" != true ]]; then
+        declare -A pce_agents=()
+        pce_refuse() {
+            echo "Error: --effort cannot be combined with preset '$preset_name': $1" >&2
+            shift
+            local line
+            for line in "$@"; do echo "$line" >&2; done
+            exit 1
+        }
+        for ((pce_k = 1; pce_k <= preset_step_count; pce_k++)); do
+            pce_agent="${preset_step_agent[$pce_k]}"
+            case "${preset_step_action[$pce_k]}" in
+                code|plan) pce_agents[$pce_agent]="step $pce_k (${preset_step_action[$pce_k]}, agent '$pce_agent')" ;;
+                *)
+                    if [[ "$preset_ro_multi" != true && -n "${preset_step_fix_seat[$pce_k]:-}" ]]; then
+                        pce_fix="${preset_step_fix_seat[$pce_k]}"
+                        [[ -n "${pce_agents[$pce_fix]:-}" ]] \
+                            || pce_agents[$pce_fix]="step $pce_k's fix seat (agent '$pce_fix')"
+                    fi
+                    ;;
+            esac
+        done
+        if (( ${#pce_agents[@]} == 0 )); then
+            pce_refuse "it has no code or plan step" \
+                "and no fix seat, so there is no coding leg for the effort to reach."
+        fi
+        for ((pce_k = 1; pce_k <= preset_step_count; pce_k++)); do
+            pce_agent="${preset_step_agent[$pce_k]}"
+            case "${preset_step_action[$pce_k]}" in
+                review|maintain)
+                    if [[ -n "${pce_agents[$pce_agent]:-}" ]]; then
+                        pce_refuse "agent '$pce_agent'" \
+                            "sits a coding seat and step $pce_k (${preset_step_action[$pce_k]}), and --effort sets" \
+                            "coding legs only. Give the two seats separate agents."
+                    fi
+                    ;;
+            esac
+        done
+        for pce_agent in "${!pce_agents[@]}"; do
+            case "${preset_agent_harness[$pce_agent]}" in
+                claude)
+                    pce_args="$(sed -E 's/(^|[[:space:]])--effort(=|[[:space:]]+)[^[:space:]]+//g; s/^[[:space:]]+//' \
+                        <<< "${preset_agent_cargs[$pce_agent]}")"
+                    preset_agent_cargs[$pce_agent]="${pce_args:+$pce_args }--effort $effort_arg"
+                    ;;
+                agy)
+                    # agy-args holds nothing but --effort: replace it outright.
+                    preset_agent_yargs[$pce_agent]="--effort $effort_arg"
+                    ;;
+                *)
+                    pce_refuse "${pce_agents[$pce_agent]}" \
+                        "is a ${preset_agent_harness[$pce_agent]} seat, and --effort sets the claude CLI's or agy's" \
+                        "effort, which a ${preset_agent_harness[$pce_agent]} seat never starts."
+                    ;;
+            esac
+        done
+        # Each fix seat's arguments were resolved by the parser from its
+        # agent; refresh them from the agents just updated.
+        for ((pce_k = 1; pce_k <= preset_step_count; pce_k++)); do
+            pce_fix="${preset_step_fix_seat[$pce_k]:-}"
+            [[ -n "$pce_fix" && -n "${pce_agents[$pce_fix]:-}" ]] || continue
+            case "${preset_agent_harness[$pce_fix]}" in
+                claude) preset_step_fix_args[pce_k]="${preset_agent_cargs[$pce_fix]}" ;;
+                agy) preset_step_fix_args[pce_k]="${preset_agent_yargs[$pce_fix]}" ;;
+            esac
+        done
+        effort_arg=""
+        unset pce_k pce_agent pce_fix pce_args pce_agents
+        unset -f pce_refuse
+    elif [[ -n "$effort_arg" && "$harness_given" != true \
+        && "${preset_step_action[1]:-}" == code ]]; then
+        # Legacy-shaped: the scalar route below applies it, and refuses a
+        # harness with no effort generically; name the seat here instead.
+        pce_agent="${preset_step_agent[1]}"
+        case "${preset_agent_harness[$pce_agent]}" in
+            claude|agy) ;;
+            *)
+                echo "Error: --effort cannot be combined with preset '$preset_name': step 1" >&2
+                echo "(code, agent '$pce_agent') is a ${preset_agent_harness[$pce_agent]} seat, and --effort sets the" >&2
+                echo "claude CLI's or agy's effort, which a ${preset_agent_harness[$pce_agent]} seat never starts." >&2
+                exit 1
+                ;;
+        esac
+        unset pce_agent
+    fi
+
     preset_ro_review=false
     if [[ "$preset_ro_multi" == true ]]; then
         # There is no single seat for a seat-override flag to land on, so
@@ -4282,12 +4392,8 @@ if [[ -n "$preset_name" && "$preset_is_legacy_shaped" != true ]]; then
         echo "composed pipeline; give the agent its own claude-args key instead." >&2
         exit 1
     fi
-    if [[ -n "$effort_arg" ]]; then
-        echo "Error: --effort cannot be combined with preset '$preset_name':" >&2
-        echo "composed pipeline; give the agent its own claude-args or agy-args key" >&2
-        echo "instead." >&2
-        exit 1
-    fi
+    # --effort is not refused here: it was compiled onto every coding
+    # seat's own arguments right after the parse.
     if [[ -n "$pi_extra_args" ]]; then
         echo "Error: --pi-args cannot be combined with preset '$preset_name':" >&2
         echo "composed pipeline; give the agent its own pi-args key instead." >&2

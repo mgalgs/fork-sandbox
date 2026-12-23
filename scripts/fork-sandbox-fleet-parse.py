@@ -67,12 +67,15 @@ runs a composed pipeline through `pipelines` instead).
 required. Every spec must hold at least one `c` and one `r` segment (a
 composed seat never runs code unreviewed); whether it compiles is checked
 bash-side with the spec compiler itself. A seat with `pipelines` may not
-set `preset`, `harness`, `model` or `thinking` in fleet.yaml: the spec
-names every step's harness, model and effort. The persona frontmatter's
-values for those four are ignored for such a seat (by `check` here and by
-fleet.sh's `resolve`), not refused: shared personas carry defaults a fleet
-entry cannot unset, and the `pipelines:` table is the more specific
-source. Every other frontmatter field resolves as usual. Both
+set `preset`, `harness` or `model` in fleet.yaml: the spec names every
+step's harness and model. fleet.yaml `thinking` is allowed beside it and
+means the reasoning effort of every code and plan segment (an --effort
+level; review and maintain segments keep their own high default); each
+row's code and plan seats must take it, checked bash-side. The persona
+frontmatter's values for `preset`, `harness`, `model` and `thinking` are
+ignored for such a seat (by `check` here and by fleet.sh's `resolve`),
+not refused: shared personas carry defaults a fleet entry cannot unset,
+and the `pipelines:` table is the more specific source. Every other frontmatter field resolves as usual. Both
 backends accept it. `review-brief` and `finalize` are fleet.yaml-only,
 valid only alongside `pipelines`, and name files directly under the
 personas directory (the persona override's bare-name rule; existence is
@@ -266,9 +269,14 @@ LLM_ONLY_FIELDS = ("harness", "model", "network", "thinking", "triage",
                     "finalize")
 # A `pipelines:` seat runs whatever its chosen spec names, so these may not
 # sit beside it in fleet.yaml, and a persona frontmatter's values for them
-# are ignored: the spec already names every step's harness, model and
-# effort, and a preset is a second pipeline.
-PIPELINES_EXCLUSIVE = ("preset", "harness", "model", "thinking")
+# (and for `thinking`) are ignored: the spec already names every step's
+# harness and model, and a preset is a second pipeline. fleet.yaml
+# `thinking` IS allowed beside `pipelines`: it is the --effort of every
+# code and plan segment of the row a wake runs (fork-sandbox-fleet.sh's
+# check holds each row's code and plan seats to a harness that takes it).
+# A persona's `thinking` stays ignored, so a shared persona's default
+# never silently sets it.
+PIPELINES_EXCLUSIVE = ("preset", "harness", "model")
 # Size keys of a `pipelines:` table: the token a wake-when gate writes.
 PIPELINE_KEY_RE = re.compile(r"^[a-z][a-z0-9-]{0,15}$")
 # What fork-sandbox-pipeline-spec.py's segments can spell, joined by `-`.
@@ -415,8 +423,9 @@ def check_thinking_effort(harness, thinking, preset, path, errors):
     """A claude seat's `thinking` becomes `claude --effort <thinking>` at
     wake, so it must be a level the CLI takes. `harness` is the resolved
     value, with empty already defaulted to claude as postmaster.sh does.
-    fork-sandbox.sh refuses --effort beside a composed preset, so a claude
-    seat with a preset may not set thinking at all."""
+    A claude seat with a preset may not set thinking at all: the preset's
+    agents carry their own claude-args. (A `pipelines:` seat's thinking is
+    checked separately, by the caller.)"""
     if harness != "claude" or not thinking:
         return
     if thinking not in EFFORT_LEVELS:
@@ -1099,10 +1108,10 @@ def cmd_check(fleet_file, label, personas_dir):
                 # the more specific source and says "the spec decides", so
                 # the persona's own harness/model/thinking/preset (shared
                 # personas carry defaults a fleet entry cannot unset) are
-                # ignored, not refused. fleet.yaml setting them beside
-                # `pipelines:` is still refused below.
+                # ignored, not refused. fleet.yaml setting harness/model/
+                # preset beside `pipelines:` is still refused below.
                 fm = dict(fm)
-                for field in PIPELINES_EXCLUSIVE:
+                for field in PIPELINES_EXCLUSIVE + ("thinking",):
                     fm[field] = ""
             check_network_harness_pair(
                 agent["harness"] or fm["harness"],
@@ -1111,20 +1120,28 @@ def cmd_check(fleet_file, label, personas_dir):
             resolved_presets[name] = agent["preset"] or fm.get("preset", "")
             resolved_protocols[name] = (agent["protocol"]
                                         or fm.get("protocol", ""))
-            check_thinking_effort(
-                agent["harness"] or fm["harness"] or "claude",
-                agent["thinking"] or fm["thinking"],
-                resolved_presets[name], f"agents.{name}", errors)
             if agent["pipelines"]:
                 # fleet.yaml only: the frontmatter's values were dropped
-                # above. Setting one here beside `pipelines:` is the
-                # operator contradicting themselves.
+                # above. Setting harness/model/preset here beside
+                # `pipelines:` is the operator contradicting themselves.
+                # `thinking` is the one exception (PIPELINES_THINKING).
                 for field in PIPELINES_EXCLUSIVE:
                     if agent[field]:
                         errors.append(
                             f"agents.{name}.{field}: not allowed alongside "
                             f"'pipelines' -- the spec names every seat's "
-                            f"harness, model and effort")
+                            f"harness and model")
+                if agent["thinking"] and agent["thinking"] not in EFFORT_LEVELS:
+                    errors.append(
+                        f"agents.{name}.thinking: beside 'pipelines' this "
+                        f"is the --effort level of every code and plan "
+                        f"segment, one of {', '.join(EFFORT_LEVELS)}; not "
+                        f"'{agent['thinking']}'")
+            else:
+                check_thinking_effort(
+                    agent["harness"] or fm["harness"] or "claude",
+                    agent["thinking"] or fm["thinking"],
+                    resolved_presets[name], f"agents.{name}", errors)
             resolved_seat_keys[name] = (agent["pipelines"],
                                         agent["review-brief"],
                                         agent["finalize"])

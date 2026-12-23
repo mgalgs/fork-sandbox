@@ -403,7 +403,14 @@ claude harness, `codex-args: -c model_reasoning_effort=high` on a codex
 one and `agy-args: --effort high` on an agy one, reaching that agent's own
 legs only. Code and plan seats, and any pi
 seat, get no arguments, and the spec has no syntax for choosing the
-effort — a preset file does.
+effort — a preset file does, and so does the launcher's `--effort
+<level>`: over a `--pipeline` or `--preset` it sets every code and plan
+segment's effort (and the fix legs', which ride a code seat), on the local
+and `--k8s` paths alike, replacing any `--effort` those agents' own
+`claude-args`/`agy-args` carried, and never touching a review or maintain
+leg. It is refused, naming the segment, when a code or plan segment sits on
+codex or pi, when one agent both codes and reviews or maintains, and when
+the pipeline has no coding seat at all.
 
 The spec compiles to the preset document a hand-written preset with the
 same shape would be, and from there runs the `--preset` path unchanged:

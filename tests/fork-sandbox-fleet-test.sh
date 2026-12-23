@@ -2233,6 +2233,16 @@ lacks "cluster: the claude-only default row adds no error with the claude creden
     "$cl_out" "agents.alpha.pipelines.default"
 cl_run --cluster 1 1
 check "cluster: every pipelines row passes once each harness is credentialed" "0" "$cl_rc"
+# fleet.yaml `thinking` beside pipelines (the effort of every code and plan
+# segment) passes the cluster check too.
+cl_fleet <<'EOF'
+agents:
+  alpha: {backend: k8s, thinking: xhigh, pipelines: {default: copus1-rastra1-ropus1-mopus1}}
+  beta: {harness: pi, backend: k8s}
+EOF
+cl_run --cluster 1 1
+check "cluster: a pipelines seat with thinking passes" "0" "$cl_rc"
+[[ "$cl_rc" == 0 ]] || printf '        %s\n' "$cl_out"
 
 # A preset name with no file that parses as a --pipeline spec must get the
 # same cluster harness-compatibility check a preset file gets -- before
@@ -2353,6 +2363,51 @@ EOF
     check "pipelines ($pl_backend): other frontmatter fields still resolve" \
         "pinned|Strums for all." "$r_network|$r_description"
 done
+# fleet.yaml `thinking` IS allowed beside pipelines: the --effort of every
+# code and plan segment. resolve prints it on the thinking line; the
+# persona's own thinking stays ignored, so a shared default never sets it.
+for pl_backend in local k8s; do
+    cat > "$pl_fleet" <<EOF
+agents:
+  strummer:
+    persona: strum-all.md
+    backend: $pl_backend
+    thinking: xhigh
+    pipelines: {default: copus1-rastra1, l: copus1-rastra1-ropus1-mopus1, p: pfable1-copus1-ropus1}
+EOF
+    pl_err="$("$fleet" check 2>&1)"; pl_rc=$?
+    check "pipelines ($pl_backend): fleet.yaml thinking beside pipelines passes check" \
+        "0" "$pl_rc"
+    [[ "$pl_rc" == 0 ]] || printf '        %s\n' "$pl_err"
+    resolve_lines strummer
+    check "pipelines ($pl_backend): resolve prints fleet.yaml's thinking, not the persona's" \
+        "|xhigh||" "$r_harness|$r_thinking|$r_model|$r_preset"
+done
+bad "pipelines: thinking outside the effort vocabulary is refused" \
+    "agents.strummer.thinking: beside 'pipelines' this is the --effort level of every code and plan segment" <<'EOF'
+agents:
+  strummer:
+    thinking: huge
+    pipelines: {default: copus1-ropus1}
+EOF
+for pl_row in csol1-ropus1 copus1-cluna1-ropus1; do
+    pl_seg="step 1 (code, agent 'coder') runs on codex"
+    [[ "$pl_row" == copus1-* ]] && pl_seg="step 2 (code, agent 'coder2') runs on codex"
+    bad "pipelines: thinking beside a row coding on a harness with no effort ($pl_row) is refused" \
+        "agents.strummer.pipelines.xs: '$pl_row' $pl_seg" "agents.strummer.thinking" <<EOF
+agents:
+  strummer:
+    thinking: high
+    pipelines: {default: copus1-ropus1, xs: $pl_row}
+EOF
+done
+cat > "$pl_fleet" <<'EOF'
+agents:
+  strummer:
+    pipelines: {default: copus1-ropus1, xs: csol1-ropus1}
+EOF
+check "pipelines: a codex code row passes check without thinking" "0" \
+    "$("$fleet" check >/dev/null 2>&1; echo $?)"
 cat > "$pl_fleet" <<'EOF'
 agents:
   strummer:
@@ -2402,7 +2457,7 @@ agents:
   strummer:
     pipelines: copus1-ropus1
 EOF
-for pl_co in "preset: deep" "harness: claude" "model: opus" "thinking: high"; do
+for pl_co in "preset: deep" "harness: claude" "model: opus"; do
     bad "pipelines: refused beside ${pl_co%%:*}" \
         "agents.strummer.${pl_co%%:*}: not allowed alongside 'pipelines'" <<EOF
 agents:
