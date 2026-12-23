@@ -1,6 +1,8 @@
 # Per-run Codex Responses proxy. Only this run's agent pod may reach it.
 # The real access token is mounted only here; the agent uses a placeholder.
 # The host keeper replaces upstream-key.conf and reloads nginx on refresh.
+# Both containers' resources come from the K8S_RUN_PROXY_* keys (the
+# __RUN_PROXY_*__ placeholders), as in 31-claude-proxy.yaml.
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -136,6 +138,13 @@ spec:
         readOnlyRootFilesystem: true
         capabilities:
           drop: ["ALL"]
+      resources:
+        requests:
+          cpu: __RUN_PROXY_REQUESTS_CPU__
+          memory: __RUN_PROXY_REQUESTS_MEMORY__
+        limits:
+          cpu: __RUN_PROXY_LIMITS_CPU__
+          memory: __RUN_PROXY_LIMITS_MEMORY__
       volumeMounts:
         - name: key-secret
           mountPath: /etc/nginx/key-secret
@@ -152,6 +161,13 @@ spec:
         readOnlyRootFilesystem: true
         capabilities:
           drop: ["ALL"]
+      resources:
+        requests:
+          cpu: __RUN_PROXY_REQUESTS_CPU__
+          memory: __RUN_PROXY_REQUESTS_MEMORY__
+        limits:
+          cpu: __RUN_PROXY_LIMITS_CPU__
+          memory: __RUN_PROXY_LIMITS_MEMORY__
       volumeMounts:
         - name: conf
           mountPath: /etc/nginx/nginx.conf

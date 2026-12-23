@@ -10,7 +10,10 @@
 # the rest of this run's objects by `rm`. The namespace and every object
 # name below carry placeholder tokens; fork-sandbox-k8s.sh substitutes them
 # from K8S_NAMESPACE, the run's own $safe_name and K8S_CLUSTER_DOMAIN
-# before applying. The token itself is never in this file -- it comes
+# before applying. Both containers' resources carry __RUN_PROXY_*__
+# placeholders, substituted from the K8S_RUN_PROXY_* keys (small defaults,
+# never the LimitRange's 2Gi: this Pod exists, and holds quota, while its
+# agent waits for room). The token itself is never in this file -- it comes
 # from a per-run Secret, created the same way fork-sandbox-upstream-key
 # is (see cmd_submit), and included into nginx's config from a path
 # nginx.conf never otherwise names, so a `kubectl get configmap` never
@@ -212,6 +215,13 @@ spec:
         readOnlyRootFilesystem: true
         capabilities:
           drop: ["ALL"]
+      resources:
+        requests:
+          cpu: __RUN_PROXY_REQUESTS_CPU__
+          memory: __RUN_PROXY_REQUESTS_MEMORY__
+        limits:
+          cpu: __RUN_PROXY_LIMITS_CPU__
+          memory: __RUN_PROXY_LIMITS_MEMORY__
       volumeMounts:
         - name: key-secret
           mountPath: /etc/nginx/key-secret
@@ -228,6 +238,13 @@ spec:
         readOnlyRootFilesystem: true
         capabilities:
           drop: ["ALL"]
+      resources:
+        requests:
+          cpu: __RUN_PROXY_REQUESTS_CPU__
+          memory: __RUN_PROXY_REQUESTS_MEMORY__
+        limits:
+          cpu: __RUN_PROXY_LIMITS_CPU__
+          memory: __RUN_PROXY_LIMITS_MEMORY__
       volumeMounts:
         - name: conf
           mountPath: /etc/nginx/nginx.conf

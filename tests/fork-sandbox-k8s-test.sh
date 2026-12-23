@@ -5674,6 +5674,116 @@ if grep -q '__RUN_NAME__' "$claude_submit_out" || grep -q '__NAMESPACE__' "$clau
 else
     ok "submit --dry-run --harness claude leaves no unsubstituted placeholder"
 fi
+if grep -q '__RUN_PROXY_' "$claude_submit_out"; then
+    no "submit --dry-run --harness claude leaves no __RUN_PROXY_* placeholder" \
+        "$(grep '__RUN_PROXY_' "$claude_submit_out")"
+else
+    ok "submit --dry-run --harness claude leaves no __RUN_PROXY_* placeholder"
+fi
+
+printf '\n== K8S_RUN_PROXY_* keys: explicit resources on the per-run proxy Pod ==\n'
+# Both containers of a per-run proxy Pod (seed-key and nginx) carry explicit
+# resources: the K8S_RUN_PROXY_* defaults when no key is set -- never the
+# LimitRange default, which let queued proxies fill limits.memory -- and the
+# configured values when keys are set. run_proxy_resources ROLE prints, for
+# the ROLE-proxy Pod document on stdin, each container's name followed by
+# its resources stanza.
+run_proxy_resources() {
+    awk -v role="$1" '
+        /^---$/ { inpod = 0; kind = "" }
+        /^kind: / { kind = $2 }
+        kind == "Pod" && $0 ~ ("^  name: .*-" role "-proxy$") { inpod = 1 }
+        inpod && /^  volumes:$/ { inpod = 0 }
+        inpod && /^    - name: / { print; res = 0 }
+        inpod && /^      resources:$/ { res = 1; print; next }
+        inpod && res && /^        / { print; next }
+        inpod && res { res = 0 }'
+}
+run_proxy_stanza() {
+    # run_proxy_stanza RCPU RMEM LCPU LMEM -> the expected seed-key + nginx block
+    local c
+    for c in seed-key nginx; do
+        printf '    - name: %s\n      resources:\n        requests:\n          cpu: %s\n          memory: %s\n        limits:\n          cpu: %s\n          memory: %s\n' \
+            "$c" "$1" "$2" "$3" "$4"
+    done
+}
+run_proxy_claude_render() {
+    # run_proxy_claude_render CONFIG_DIR -> submit --dry-run --harness claude on stdout
+    HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$1" "$k8s_sh" submit --dry-run \
+        --branch fs-k8s-test-run-proxy --model sonnet --harness claude \
+        "$proj_dir" "$handoff_file" 2>/dev/null
+}
+check "claude-proxy: both containers carry the K8S_RUN_PROXY_* defaults with no key set" \
+    "$(run_proxy_stanza 25m 32Mi 500m 128Mi)" \
+    "$(run_proxy_claude_render "$config_dir" | run_proxy_resources claude)"
+run_proxy_set_cfg="$(agent_res_cfg K8S_RUN_PROXY_REQUESTS_CPU=50m K8S_RUN_PROXY_REQUESTS_MEMORY=64Mi \
+    K8S_RUN_PROXY_LIMITS_CPU=1 K8S_RUN_PROXY_LIMITS_MEMORY=256Mi)"
+run_proxy_set_out="$(run_proxy_claude_render "$run_proxy_set_cfg")"
+check "claude-proxy: both containers carry the configured K8S_RUN_PROXY_* values" \
+    "$(run_proxy_stanza 50m 64Mi '"1"' 256Mi)" \
+    "$(run_proxy_resources claude <<< "$run_proxy_set_out")"
+check "claude-proxy: one key set leaves the other three at their defaults" \
+    "$(run_proxy_stanza 25m 32Mi 500m 1.5Gi)" \
+    "$(run_proxy_claude_render "$(agent_res_cfg K8S_RUN_PROXY_LIMITS_MEMORY=1.5Gi)" | run_proxy_resources claude)"
+check "claude-proxy: a key set to the empty string takes its default" \
+    "$(run_proxy_stanza 25m 32Mi 500m 128Mi)" \
+    "$(run_proxy_claude_render "$(agent_res_cfg K8S_RUN_PROXY_REQUESTS_MEMORY=)" | run_proxy_resources claude)"
+# The keys size the proxy only: the agent container renders as before.
+check "K8S_RUN_PROXY_* keys leave the agent container untouched" \
+    "$(run_proxy_claude_render "$config_dir" | agent_container_of)" \
+    "$(agent_container_of <<< "$run_proxy_set_out")"
+if command -v yamllint >/dev/null 2>&1; then
+    out="$(yamllint -d "{extends: default, rules: {line-length: disable}}" - <<< "$run_proxy_set_out" 2>&1)"
+    if [[ -z "$out" ]]; then ok "yamllint: claude render with K8S_RUN_PROXY_* keys set"
+    else no "yamllint: claude render with K8S_RUN_PROXY_* keys set" "$out"; fi
+fi
+
+# Refused, naming the key, before anything is applied: by install (stubbed
+# kubectl, empty call log) and by submit --dry-run.
+run_proxy_bad_cases=(
+    'bad cpu|K8S_RUN_PROXY_REQUESTS_CPU=lots|K8S_RUN_PROXY_REQUESTS_CPU|a Kubernetes cpu quantity'
+    'zero cpu limit|K8S_RUN_PROXY_LIMITS_CPU=0|K8S_RUN_PROXY_LIMITS_CPU|a Kubernetes cpu quantity'
+    'bad memory|K8S_RUN_PROXY_LIMITS_MEMORY=128MB|K8S_RUN_PROXY_LIMITS_MEMORY|a Kubernetes memory quantity'
+    'yaml-injecting memory|K8S_RUN_PROXY_REQUESTS_MEMORY=32Mi: x|K8S_RUN_PROXY_REQUESTS_MEMORY|a Kubernetes memory quantity'
+    'memory request above its default limit|K8S_RUN_PROXY_REQUESTS_MEMORY=256Mi|K8S_RUN_PROXY_REQUESTS_MEMORY|is above K8S_RUN_PROXY_LIMITS_MEMORY'
+    'cpu request above its limit|K8S_RUN_PROXY_REQUESTS_CPU=2 K8S_RUN_PROXY_LIMITS_CPU=1|K8S_RUN_PROXY_REQUESTS_CPU|is above K8S_RUN_PROXY_LIMITS_CPU'
+    'memory limit above the LimitRange max|K8S_RUN_PROXY_LIMITS_MEMORY=9Gi|K8S_RUN_PROXY_LIMITS_MEMORY|above the namespace LimitRange max'
+    'cpu limit above the LimitRange max|K8S_RUN_PROXY_LIMITS_CPU=4001m|K8S_RUN_PROXY_LIMITS_CPU|above the namespace LimitRange max'
+)
+for run_proxy_bad in "${run_proxy_bad_cases[@]}"; do
+    IFS='|' read -r rp_label rp_kvs rp_key rp_what <<< "$run_proxy_bad"
+    if [[ "$rp_kvs" == *': '* ]]; then rp_arr=("$rp_kvs"); else read -r -a rp_arr <<< "$rp_kvs"; fi
+    rp_dir="$(agent_res_cfg "${rp_arr[@]}")"
+    : > "$quota_kubectl_log"
+    refuses "run proxy: $rp_label is refused by install, naming $rp_key" \
+        "Error: $rp_key in " \
+        env PATH="$quota_stub_bin:$PATH" FORK_SANDBOX_CONFIG_DIR="$rp_dir" "$k8s_sh" install
+    refuses "run proxy: $rp_label: the error says why" \
+        "$rp_what" \
+        env PATH="$quota_stub_bin:$PATH" FORK_SANDBOX_CONFIG_DIR="$rp_dir" "$k8s_sh" install
+    if [[ -s "$quota_kubectl_log" ]]; then
+        no "run proxy: $rp_label never reaches kubectl" "$(cat "$quota_kubectl_log")"
+    else
+        ok "run proxy: $rp_label never reaches kubectl"
+    fi
+    refuses "run proxy: $rp_label is refused by submit --dry-run --harness claude too" \
+        "Error: $rp_key in " \
+        env HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$rp_dir" "$k8s_sh" submit --dry-run \
+        --branch fs-k8s-test-run-proxy --model sonnet --harness claude "$proj_dir" "$handoff_file"
+done
+# Boundaries the checks must accept: request equal to limit, limit at the
+# LimitRange max.
+for rp_ok_kvs in \
+    'K8S_RUN_PROXY_REQUESTS_MEMORY=128Mi' \
+    'K8S_RUN_PROXY_REQUESTS_CPU=500m K8S_RUN_PROXY_LIMITS_CPU=0.5' \
+    'K8S_RUN_PROXY_LIMITS_MEMORY=8Gi K8S_RUN_PROXY_LIMITS_CPU=4'; do
+    read -r -a rp_ok_arr <<< "$rp_ok_kvs"
+    if grep -q 'resources:' <<< "$(run_proxy_claude_render "$(agent_res_cfg "${rp_ok_arr[@]}")" | run_proxy_resources claude)"; then
+        ok "run proxy: accepted: $rp_ok_kvs"
+    else
+        no "run proxy: accepted: $rp_ok_kvs" "no proxy resources rendered"
+    fi
+done
 
 # Every per-run object rendered (the scripts ConfigMap, the Job and its pod
 # template, and all four claude-proxy objects) carries the SAME
@@ -22807,6 +22917,21 @@ if grep -q 'codex-proxy' "$rd_codex_out" \
 else
     no "Codex render has a per-run proxy, URL and proxy-only token Secret"
 fi
+check "codex-proxy: both containers carry the K8S_RUN_PROXY_* defaults with no key set" \
+    "$(run_proxy_stanza 25m 32Mi 500m 128Mi)" "$(run_proxy_resources codex < "$rd_codex_out")"
+rd_codex_rp_out="$(CODEX_HOME="$rd_codex_home" FORK_SANDBOX_CONFIG_DIR="$(agent_res_cfg \
+    K8S_RUN_PROXY_REQUESTS_CPU=10m K8S_RUN_PROXY_REQUESTS_MEMORY=16Mi \
+    K8S_RUN_PROXY_LIMITS_CPU=750m K8S_RUN_PROXY_LIMITS_MEMORY=96Mi)" \
+    "$k8s_sh" submit --dry-run --branch fs-k8s-test-rd-codex \
+    --harness codex --model gpt-5.6-sol --run-dir "$rd_codex_dry" \
+    "$proj_dir" "$handoff_file" 2>/dev/null)"
+check "codex-proxy: both containers carry the configured K8S_RUN_PROXY_* values" \
+    "$(run_proxy_stanza 10m 16Mi 750m 96Mi)" "$(run_proxy_resources codex <<< "$rd_codex_rp_out")"
+if grep -q '__RUN_PROXY_' "$rd_codex_out"; then
+    no "codex render leaves no __RUN_PROXY_* placeholder" "$(grep '__RUN_PROXY_' "$rd_codex_out")"
+else
+    ok "codex render leaves no __RUN_PROXY_* placeholder"
+fi
 if grep -q 'Warning: codex home' "$rd_codex_out"; then
     no "a codex home with no cooldown launches with no cooldown warning" "$(grep 'Warning: codex home' "$rd_codex_out")"
 else
@@ -25798,8 +25923,10 @@ check "composed pod, all four keys: the leg container carries the full stanza" \
     "$(container_named leg <<< "$comp_res_all_out" | sed -n '3,12p')"
 check "composed pod, all four keys: the agent (walker) container has no resources" \
     "0" "$(container_named agent <<< "$comp_res_all_out" | grep -c 'resources:')"
+# Container-level indent only: the fixture's claude seat also renders a
+# per-run claude-proxy Pod, whose two containers carry K8S_RUN_PROXY_* sizes.
 check "composed pod, all four keys: exactly one resources stanza in the Job" \
-    "1" "$(grep -c '^ *resources:' <<< "$comp_res_all_out")"
+    "1" "$(grep -c '^          resources:' <<< "$comp_res_all_out")"
 check "composed pod: the rest of the Job renders identically with the keys set" \
     "$(decoded_manifest <<< "$comp_res_base_out" | grep -v 'This container has a memory limit of')" \
     "$(decoded_manifest <<< "$comp_res_all_out" | grep -v -e '^ *limits:$' -e '^ *\(cpu\|memory\): "' -e 'This container has a memory limit of')"

@@ -921,10 +921,18 @@
 #                         a positive integer, the cpu keys a Kubernetes
 #                         cpu quantity (4, 0.5, 500m), the memory keys a
 #                         number with an optional suffix, required after a
-#                         fraction (512Mi, 1.5Gi, 20G). A claude seat is two pods (the agent and
-#                         its per-run claude-proxy), so raise K8S_QUOTA_PODS
-#                         for concurrent claude runs. A malformed value is
-#                         refused by install before anything is applied.
+#                         fraction (512Mi, 1.5Gi, 20G). A claude or codex
+#                         seat is two pods (the agent and its per-run
+#                         proxy), so raise K8S_QUOTA_PODS for concurrent
+#                         runs. The proxy's share of the cpu and memory
+#                         quota is the K8S_RUN_PROXY_* sizes below (by
+#                         default 25m / 32Mi requested, 500m / 128Mi
+#                         limit), not the LimitRange default, so a seat
+#                         waiting on its agent holds almost nothing: size
+#                         the memory keys for the agents, plus 128Mi (and
+#                         32Mi of requests) per concurrent seat. A
+#                         malformed value is refused by install before
+#                         anything is applied.
 #   K8S_LIMITRANGE_MAX_CPU=, K8S_LIMITRANGE_MAX_MEMORY=
 #                         the per-container max of the namespace's
 #                         LimitRange, rendered by `install` like the quota
@@ -963,8 +971,9 @@
 #                         request, so a lone LIMITS_MEMORY=6Gi reserves a
 #                         6Gi request; set a request alongside each limit.
 #                         The egress-gate init
-#                         container, the claude-proxy pods and the
-#                         postmaster are untouched. The cpu keys take a
+#                         container, the per-run claude-proxy and
+#                         codex-proxy pods (sized by K8S_RUN_PROXY_*
+#                         below) and the postmaster are untouched. The cpu keys take a
 #                         Kubernetes cpu quantity (2, 0.5, 500m), the memory
 #                         and storage keys take a number with an optional
 #                         suffix, required after a fraction (512Mi, 1.5Gi,
@@ -977,6 +986,29 @@
 #                         its limit is unset. The namespace quota must leave room for
 #                         concurrent seats at that size: see
 #                         K8S_QUOTA_LIMITS_MEMORY above.
+#   K8S_RUN_PROXY_REQUESTS_CPU=, K8S_RUN_PROXY_REQUESTS_MEMORY=,
+#   K8S_RUN_PROXY_LIMITS_CPU=, K8S_RUN_PROXY_LIMITS_MEMORY=
+#                         explicit resource requests and limits for both
+#                         containers (nginx and its seed-key init
+#                         container) of every per-run proxy Pod, the
+#                         claude-proxy and the codex-proxy alike, and so
+#                         of every seat the in-cluster postmaster
+#                         launches. Optional; default to 25m, 32Mi, 500m
+#                         and 128Mi. Unlike the K8S_AGENT_* keys, an unset
+#                         key takes that default, never the LimitRange
+#                         default (limit 1 cpu / 2Gi): the proxy is
+#                         created before its agent and holds its quota
+#                         while the agent waits for room, and at 2Gi a
+#                         queue of waiting proxies can fill
+#                         K8S_QUOTA_LIMITS_MEMORY so that no agent fits.
+#                         nginx uses a few tens of Mi at peak. The cpu
+#                         limit is generous on purpose: the proxy streams
+#                         model responses, and throttling it slows the
+#                         seat. Validated exactly as the K8S_AGENT_* keys
+#                         are (shape, request <= limit, limit <= the
+#                         LimitRange max), naming the key, before
+#                         anything is applied. The shared
+#                         fork-sandbox-proxy Deployment is not affected.
 #   K8S_AGENT_PRIORITY_CLASS=
 #                         optional existing PriorityClass for agent Jobs
 #                         and per-run proxy Pods; DNS-1123 subdomain.
@@ -1787,6 +1819,19 @@ if [[ -z "$K8S_AGENT_REQUESTS_EPHEMERAL_STORAGE" &&
       -z "$K8S_AGENT_LIMITS_EPHEMERAL_STORAGE" ]]; then
     K8S_AGENT_REQUESTS_EPHEMERAL_STORAGE=1Gi
 fi
+# The per-run claude-proxy / codex-proxy Pod's two containers (nginx and
+# its seed-key init container). Unlike K8S_AGENT_*, an unset key takes these
+# small defaults, never the LimitRange default: a proxy is created before
+# its agent, and at the LimitRange default every queued seat's proxy held
+# 2Gi of limits.memory quota (see the header entry).
+K8S_RUN_PROXY_REQUESTS_CPU="$(read_env_value "$k8s_env" K8S_RUN_PROXY_REQUESTS_CPU || true)"
+K8S_RUN_PROXY_REQUESTS_CPU="${K8S_RUN_PROXY_REQUESTS_CPU:-25m}"
+K8S_RUN_PROXY_REQUESTS_MEMORY="$(read_env_value "$k8s_env" K8S_RUN_PROXY_REQUESTS_MEMORY || true)"
+K8S_RUN_PROXY_REQUESTS_MEMORY="${K8S_RUN_PROXY_REQUESTS_MEMORY:-32Mi}"
+K8S_RUN_PROXY_LIMITS_CPU="$(read_env_value "$k8s_env" K8S_RUN_PROXY_LIMITS_CPU || true)"
+K8S_RUN_PROXY_LIMITS_CPU="${K8S_RUN_PROXY_LIMITS_CPU:-500m}"
+K8S_RUN_PROXY_LIMITS_MEMORY="$(read_env_value "$k8s_env" K8S_RUN_PROXY_LIMITS_MEMORY || true)"
+K8S_RUN_PROXY_LIMITS_MEMORY="${K8S_RUN_PROXY_LIMITS_MEMORY:-128Mi}"
 K8S_AGENT_PRIORITY_CLASS="$(read_env_value "$k8s_env" K8S_AGENT_PRIORITY_CLASS || true)"
 K8S_AGENT_TOLERATIONS="$(read_env_value "$k8s_env" K8S_AGENT_TOLERATIONS || true)"
 AGENT_TOLERATIONS_YAML=""
@@ -1920,7 +1965,7 @@ k8s_yaml_quantity() {
 # Validates PREFIX_{REQUESTS,LIMITS}_KIND for each KIND given (cpu, memory,
 # ephemeral_storage), shape and ordering checks, before anything is rendered
 # or applied: K8S_AGENT_* for the run pods, K8S_POSTMASTER_* for the
-# postmaster container. Each value lands in a YAML manifest with no quoting
+# postmaster container, K8S_RUN_PROXY_* for the per-run proxy Pod. Each value lands in a YAML manifest with no quoting
 # of its own, so the anchored shape check is also what keeps a value from
 # injecting YAML.
 #   k8s_validate_resources PREFIX KIND...
@@ -2145,6 +2190,7 @@ unset limitrange_kind limitrange_key limitrange_val limitrange_re limitrange_wha
 if [[ "${1-}" != check-grant ]]; then
     k8s_validate_resources K8S_AGENT cpu memory ephemeral_storage
     k8s_validate_resources K8S_POSTMASTER cpu memory
+    k8s_validate_resources K8S_RUN_PROXY cpu memory
     local_priority_class_re='^([a-z0-9]([-a-z0-9]*[a-z0-9])?)(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
     if [[ -n "$K8S_AGENT_PRIORITY_CLASS" ]] && { (( ${#K8S_AGENT_PRIORITY_CLASS} > 253 )) || [[ ! "$K8S_AGENT_PRIORITY_CLASS" =~ $local_priority_class_re ]]; }; then
         echo "Error: K8S_AGENT_PRIORITY_CLASS must be a DNS-1123 subdomain." >&2
@@ -2172,6 +2218,8 @@ if [[ "${1-}" != check-grant ]]; then
         "$K8S_AGENT_LIMITS_CPU" "$K8S_AGENT_LIMITS_MEMORY" \
         "$K8S_AGENT_REQUESTS_EPHEMERAL_STORAGE" "$K8S_AGENT_LIMITS_EPHEMERAL_STORAGE" \
         "$K8S_AGENT_PRIORITY_CLASS" "$K8S_AGENT_TOLERATIONS" "$K8S_AGENT_NODE_SELECTOR" \
+        "$K8S_RUN_PROXY_REQUESTS_CPU" "$K8S_RUN_PROXY_REQUESTS_MEMORY" \
+        "$K8S_RUN_PROXY_LIMITS_CPU" "$K8S_RUN_PROXY_LIMITS_MEMORY" \
         "$K8S_RUN_OWNER" "$K8S_RUN_LABELS" \
         "$K8S_POSTMASTER_IMAGE" "$K8S_POSTMASTER_BASE_IMAGE" "$K8S_POSTMASTER_REPO_URL" \
         "$K8S_POSTMASTER_DEPLOY_REPO" \
@@ -8394,6 +8442,10 @@ cmd_submit() {
             -e "s|__RUN_NAME__|$safe_name|g" \
             -e "s|__RUN_TOKEN__|$run_token|g" \
             -e "s|__CLUSTER_DOMAIN__|$K8S_CLUSTER_DOMAIN|g" \
+            -e "s|__RUN_PROXY_REQUESTS_CPU__|$(k8s_yaml_quantity "$K8S_RUN_PROXY_REQUESTS_CPU")|g" \
+            -e "s|__RUN_PROXY_REQUESTS_MEMORY__|$(k8s_yaml_quantity "$K8S_RUN_PROXY_REQUESTS_MEMORY")|g" \
+            -e "s|__RUN_PROXY_LIMITS_CPU__|$(k8s_yaml_quantity "$K8S_RUN_PROXY_LIMITS_CPU")|g" \
+            -e "s|__RUN_PROXY_LIMITS_MEMORY__|$(k8s_yaml_quantity "$K8S_RUN_PROXY_LIMITS_MEMORY")|g" \
             "$claude_proxy_template")"$'\n'
         # A literal (non-regex) global replace, not another sed -- the
         # replacement can hold embedded newlines (one per extra label),
@@ -8433,6 +8485,10 @@ cmd_submit() {
             -e "s|__RUN_NAME__|$safe_name|g" \
             -e "s|__RUN_TOKEN__|$run_token|g" \
             -e "s|__CLUSTER_DOMAIN__|$K8S_CLUSTER_DOMAIN|g" \
+            -e "s|__RUN_PROXY_REQUESTS_CPU__|$(k8s_yaml_quantity "$K8S_RUN_PROXY_REQUESTS_CPU")|g" \
+            -e "s|__RUN_PROXY_REQUESTS_MEMORY__|$(k8s_yaml_quantity "$K8S_RUN_PROXY_REQUESTS_MEMORY")|g" \
+            -e "s|__RUN_PROXY_LIMITS_CPU__|$(k8s_yaml_quantity "$K8S_RUN_PROXY_LIMITS_CPU")|g" \
+            -e "s|__RUN_PROXY_LIMITS_MEMORY__|$(k8s_yaml_quantity "$K8S_RUN_PROXY_LIMITS_MEMORY")|g" \
             "$codex_proxy_template")"$'\n'
         local codex_label_marker=$'    __EXTRA_LABELS__: "true"\n'
         local codex_label_block
