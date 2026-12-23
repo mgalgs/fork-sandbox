@@ -1319,6 +1319,18 @@
 # Every other install-time dir (prompts, handlers, hooks, presets) still
 # reads only $config_dir; see docs/cluster-postmaster.md.
 #
+# $config_dir/aliases.conf, when present, is shipped by `install
+# --postmaster` (and so by upgrade-postmaster) beside k8s.env in the
+# postmaster's config ConfigMap, lands in the pod's config dir, and is in
+# the checksum/pm-config hash, so editing it rolls the pod. The pod
+# resolves codex/agy tier names (sol, astra, ...) from that file ONLY: it
+# has no codex model cache (its codex home holds just auth.json), so a
+# cluster whose fleet or pipeline specs use codex tier names must pin each
+# one there. Every non-comment line must be `<harness> <tier> <model-id>`
+# with no shell or YAML metacharacters; a malformed line refuses the
+# install, naming the line, before anything is applied. No file: nothing
+# is shipped.
+#
 # FORK_SANDBOX_CODEX_AUTH_FILE=<path>, when set, is a MANAGED codex
 # auth.json: a composed run's codex seats read their access token and
 # account id from it instead of ${CODEX_HOME:-~/.codex}/auth.json, and
@@ -4205,6 +4217,38 @@ strip_pm_optional_block() {
     printf '%s' "$out"
 }
 
+# Validates the aliases.conf `install --postmaster` ships into the
+# postmaster's config ConfigMap: `pm_validate_aliases_conf <file>`. Blank
+# lines and lines whose first non-space character is # are skipped, as
+# fork-sandbox.sh's resolve_model skips them. Every other line must be
+# exactly three whitespace-separated fields, `<harness> <tier> <model-id>`:
+# the harness a lowercase name, the tier a name of letters, digits and
+# . _ -, the model id the characters a model id holds (letters, digits, and . _ - / : @), starting with a letter
+# or digit. Nothing a shell or YAML would read specially (quotes, $, `,
+# spaces inside a field, {, [, &, *, !, |, >, %, trailing # comments) can
+# pass. The first bad line is named and the function returns 1, before
+# any render or apply.
+pm_validate_aliases_conf() {
+    local file="$1" line n=0 harness tier model extra
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$((n + 1))
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        harness="" tier="" model="" extra=""
+        read -r harness tier model extra <<< "$line"
+        if [[ "$line" == *$'\r'* || -n "$extra" || -z "$model" \
+            || ! "$harness" =~ ^[a-z][a-z0-9_-]*$ \
+            || ! "$tier" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ \
+            || ! "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]; then
+            echo "Error: $file line $n is not '<harness> <tier> <model-id>':" >&2
+            printf '  %s\n' "$line" >&2
+            echo "Each field is a plain name (a model id may also hold . _ - / : @)," >&2
+            echo "with no quotes, shell or YAML metacharacters, or trailing comment." >&2
+            echo "Nothing was applied." >&2
+            return 1
+        fi
+    done < "$file"
+}
+
 # Fills the module-global PM_CONFIGMAP_FILE_ARGS (one --from-file=key=path
 # per file, for kubectl create configmap) and PM_CONFIGMAP_FILE_PATHS (the
 # bare paths, for the 900 KiB total-size guard in cmd_install) from every
@@ -4954,6 +4998,16 @@ cmd_install() {
     if $postmaster; then
         pm_config_args=(--from-file="k8s.env=$k8s_env")
         pm_config_paths=("$k8s_env")
+        # aliases.conf rides in the same ConfigMap as k8s.env, so it lands
+        # in the pod's config dir (where its resolve_model reads it -- the
+        # pod has no codex model cache to fall back on) and in the
+        # checksum/pm-config hash, so an edit rolls the pod. Absent: the
+        # ConfigMap is exactly what it was before this file was shipped.
+        if [[ -f "$config_dir/aliases.conf" ]]; then
+            pm_validate_aliases_conf "$config_dir/aliases.conf" || exit 1
+            pm_config_args+=(--from-file="aliases.conf=$config_dir/aliases.conf")
+            pm_config_paths+=("$config_dir/aliases.conf")
+        fi
         if [[ -f "$pm_fleet_file" ]]; then
             pm_config_args+=(--from-file="fleet.yaml=$pm_fleet_file")
             pm_config_paths+=("$pm_fleet_file")

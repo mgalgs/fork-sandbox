@@ -135,6 +135,29 @@ Do these in order.
    `on-<event>.<suffix>`), since a ConfigMap cannot hold subdirectories.
    See "Hooks" below.
 
+   **`aliases.conf`.** If the config dir holds an `aliases.conf`, install
+   ships it in the same ConfigMap as `k8s.env`, so it lands in the pod's
+   config dir and the pod's own `resolve_model` reads it the way a laptop
+   run reads its own. In the pod it is the **only** place tier names
+   (`sol`, `astra`, ... in a seat's `model:` or in a pipeline spec such
+   as `copus1-rastra1`) resolve. The pod has no codex model cache (its
+   codex home holds only `auth.json`), so an unpinned tier goes to codex
+   as written, and codex refuses it. A cluster that uses codex tier names
+   must pin each one there:
+
+   ```
+   # $HOME/.config/fork-sandbox/aliases.conf
+   codex sol   <full codex model slug>
+   codex astra <full codex model slug>
+   ```
+
+   Install checks the file before it applies anything. Every line that is
+   not blank or a `#` comment must be exactly `<harness> <tier> <model-id>`,
+   with no quotes, shell or YAML metacharacters, or trailing comment (a
+   model id may hold letters, digits and `. _ - / : @`). A malformed line
+   refuses the install and names the line. If there is no file, nothing is
+   shipped and the ConfigMap is unchanged.
+
 4. **Install:**
 
    ```
@@ -169,8 +192,8 @@ Do these in order.
 
 ## Updating
 
-- **Config changes** (`k8s.env`, `fleet.yaml`, personas, prompts, handlers,
-  presets) need `install --postmaster` run again. The Deployment's pod
+- **Config changes** (`k8s.env`, `aliases.conf`, `fleet.yaml`, personas,
+  prompts, handlers, presets) need `install --postmaster` run again. The Deployment's pod
   template carries a `checksum/pm-config` annotation computed over the
   rendered ConfigMaps and Secrets; a changed checksum is a changed pod
   template, which rolls the pod.
@@ -576,7 +599,8 @@ agents:
 A wake runs `fork-sandbox.sh --k8s --harness codex --model <slug>`, which
 is a one-step composed run: one codex code step, the same run an inline
 one-step codex `--pipeline` builds. There is no codex model cache in the
-pod, so the slug is sent as written, with a warning. `thinking` and
+pod, so the slug is sent as written, with a warning. A tier name (`sol`,
+`astra`) resolves only through a shipped `aliases.conf` (see Setup). `thinking` and
 `refresh-at` are not forwarded to a codex seat (they are claude-only on
 `--k8s`). A codex seat starts each wake fresh, with no session resume: a
 composed run has no transcript store for a codex seat.

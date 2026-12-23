@@ -21350,6 +21350,76 @@ else
     no "checksum/pm-config ignores a persona-only change" "sum2=$pm_sum2 sum3=$pm_sum3"
 fi
 
+# 11c. aliases.conf in the config dir rides in the postmaster config
+# ConfigMap beside k8s.env -- mounted at the pod's config dir, where its
+# resolve_model reads it (the pod has no codex model cache) -- and is in
+# the checksum, so an edit rolls the pod. Without one, the render is the
+# same as before the file existed.
+pm_al_render() {
+    local dir="$1" log
+    log="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$log")")
+    PATH="$pm_stub_bin:$PATH" K8S_STUB_LOG="$log" FORK_SANDBOX_CONFIG_DIR="$dir" \
+        "$k8s_sh" install --postmaster --dry-run 2>/dev/null
+}
+pm_al_cm_key() {
+    yq -r 'select(.kind == "ConfigMap" and .metadata.name == "fork-sandbox-postmaster-config") | .data."aliases.conf"'
+}
+pm_cfg_al="$(newdir)"; tmpdirs+=("$pm_cfg_al")
+cp -R "$pm_cfg1"/. "$pm_cfg_al"/
+chmod 600 "$pm_cfg_al/deploy-key" "$pm_cfg_al/pi.env"
+pm_al_none="$(pm_al_render "$pm_cfg_al")"
+check "no aliases.conf: nothing named aliases.conf is rendered" "0" \
+    "$(grep -c 'aliases.conf' <<< "$pm_al_none")"
+printf '# tiers the pod resolves\n\ncodex sol   gpt-9.1-sol\n  codex astra gpt-9.1-astra\t\nagy neon vendor/model:free@2026\n' \
+    > "$pm_cfg_al/aliases.conf"
+pm_al_one="$(pm_al_render "$pm_cfg_al")"
+check "aliases.conf ships verbatim in the postmaster config ConfigMap" \
+    "$(cat "$pm_cfg_al/aliases.conf")" "$(pm_al_cm_key <<< "$pm_al_one")"
+if grep -q 'mountPath: /home/fs/.config/fork-sandbox$' <<< "$pm_al_one" && \
+   [[ "$(yq -r 'select(.kind == "Deployment" and .metadata.name == "fork-sandbox-postmaster") | .spec.template.spec.volumes[] | select(.name == "config") | .configMap.name' <<< "$pm_al_one")" == fork-sandbox-postmaster-config ]]; then
+    ok "the ConfigMap carrying aliases.conf is the one mounted at the pod's config dir"
+else
+    no "the ConfigMap carrying aliases.conf is the one mounted at the pod's config dir"
+fi
+pm_al_sum0="$(grep -o 'checksum/pm-config: "[a-f0-9]*"' <<< "$pm_al_none")"
+pm_al_sum1="$(grep -o 'checksum/pm-config: "[a-f0-9]*"' <<< "$pm_al_one")"
+printf 'codex sol gpt-9.2-sol\ncodex astra gpt-9.1-astra\n' > "$pm_cfg_al/aliases.conf"
+pm_al_sum2="$(pm_al_render "$pm_cfg_al" | grep -o 'checksum/pm-config: "[a-f0-9]*"')"
+if [[ -n "$pm_al_sum0" && -n "$pm_al_sum1" && -n "$pm_al_sum2" \
+    && "$pm_al_sum0" != "$pm_al_sum1" && "$pm_al_sum1" != "$pm_al_sum2" ]]; then
+    ok "checksum/pm-config changes when aliases.conf appears or changes"
+else
+    no "checksum/pm-config changes when aliases.conf appears or changes" \
+        "none=$pm_al_sum0 one=$pm_al_sum1 two=$pm_al_sum2"
+fi
+rm -f "$pm_cfg_al/aliases.conf"
+if [[ "$(pm_al_render "$pm_cfg_al")" == "$pm_al_none" ]]; then
+    ok "removing aliases.conf renders byte-identically to never having had one"
+else
+    no "removing aliases.conf renders byte-identically to never having had one"
+fi
+
+# 11d. A malformed aliases.conf line refuses the install, naming the line,
+# before any kubectl call.
+pm_al_bad_n=0
+for pm_al_bad in 'codex sol "gpt-9.1-sol"' 'codex sol gpt-$(id)' 'codex sol gpt-9.1-sol # pinned' \
+    'codex sol' 'codex sol gpt-9.1-sol extra' 'codex sol {gpt: 1}' 'codex sol gpt;rm' \
+    'codex sol -gpt' 'Codex sol gpt-9.1-sol' $'codex sol gpt-9.1-sol\r'; do
+    pm_al_bad_n=$((pm_al_bad_n + 1))
+    printf '# ok\ncodex astra gpt-9.1-astra\n%s\n' "$pm_al_bad" > "$pm_cfg_al/aliases.conf"
+    pm_al_log="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_al_log")")
+    refuses "malformed aliases.conf line refuses, naming it (case $pm_al_bad_n)" \
+        "aliases.conf line 3 is not" \
+        env PATH="$pm_stub_bin:$PATH" K8S_STUB_LOG="$pm_al_log" FORK_SANDBOX_CONFIG_DIR="$pm_cfg_al" \
+        "$k8s_sh" install --postmaster --dry-run
+    if [[ -s "$pm_al_log" ]]; then
+        no "malformed aliases.conf never invokes kubectl (case $pm_al_bad_n)" "$(cat "$pm_al_log")"
+    else
+        ok "malformed aliases.conf never invokes kubectl (case $pm_al_bad_n)"
+    fi
+done
+rm -f "$pm_cfg_al/aliases.conf"
+
 # 12. The Secret's key file content never appears in stdout or stderr.
 pm_log_secret="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_log_secret")")
 pm_secret_out="$(PATH="$pm_stub_bin:$PATH" K8S_STUB_LOG="$pm_log_secret" FORK_SANDBOX_CONFIG_DIR="$pm_cfg1" \
