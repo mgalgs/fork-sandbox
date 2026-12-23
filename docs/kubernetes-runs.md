@@ -3710,7 +3710,8 @@ run first in line. CPU and memory use the `LimitRange` defaults: limit
 1 cpu / 2Gi, request 250m / 512Mi. A seat running a large test suite can
 outgrow 2Gi and be OOMKilled. Six optional `k8s.env` keys set explicit resources on the container that runs the agent's
 work, and on it only — the egress-gate init container, the per-run
-claude-proxy pods and the postmaster are untouched, and the `LimitRange` and
+claude-proxy and codex-proxy pods (sized by `K8S_RUN_PROXY_*`, below) and the
+postmaster are untouched, and the `LimitRange` and
 quota defaults do not change. Which container that is depends on the pod's
 shape:
 
@@ -3826,7 +3827,8 @@ The namespace quota has to leave room for seats at this size.
 `K8S_QUOTA_LIMITS_MEMORY` (default `40Gi`) counts the limits of every pod in
 the namespace: at `6Gi` per single-leg seat that fits six concurrent seats
 (a composed seat also holds the walker's `2Gi` default, so `8Gi` and five
-seats), less whatever the proxy and postmaster pods hold, and `K8S_QUOTA_REQUESTS_MEMORY`
+seats), less whatever the proxy and postmaster pods hold (each seat's per-run
+proxy: `128Mi` by default, see below), and `K8S_QUOTA_REQUESTS_MEMORY`
 (default `20Gi`) bounds the requests the same way, and the request is what
 a seat reserves: with only a `6Gi` limit set the request is `6Gi` too, so
 three seats fit, not six, and the scheduler needs `6Gi` free on a node for
@@ -3834,6 +3836,31 @@ each. Setting `K8S_AGENT_REQUESTS_MEMORY=1Gi` beside it keeps the request
 small. A seat that does not fit
 waits for room (below); raise the quota keys with `install` when panels
 outgrow it.
+
+### The per-run proxy's resources
+
+A claude or codex seat's per-run proxy Pod (nginx, plus its `seed-key` init
+container) is created before the agent and holds its share of the quota while
+the agent waits for room. At the `LimitRange` default every waiting proxy held
+`2Gi` of `K8S_QUOTA_LIMITS_MEMORY`, so a queue of seats could fill the quota
+with proxies until no agent fit. Both containers therefore carry explicit
+resources from four optional `k8s.env` keys:
+
+| Key                             | Default | Shape                   |
+| ------------------------------- | ------- | ----------------------- |
+| `K8S_RUN_PROXY_REQUESTS_CPU`    | `25m`   | cpu quantity            |
+| `K8S_RUN_PROXY_REQUESTS_MEMORY` | `32Mi`  | number, optional suffix |
+| `K8S_RUN_PROXY_LIMITS_CPU`      | `500m`  | cpu quantity            |
+| `K8S_RUN_PROXY_LIMITS_MEMORY`   | `128Mi` | number, optional suffix |
+
+Unlike the `K8S_AGENT_*` keys, an unset key takes the default above, never the
+`LimitRange` default. The cpu limit is generous on purpose: the proxy streams
+model responses, and throttling it slows the seat. The keys are checked like
+the `K8S_AGENT_*` keys, before anything is applied and naming the key: a
+malformed or zero quantity, a request above its limit (an unset limit counts
+as its default), or a limit above the `LimitRange` max. They reach
+postmaster-launched seats through the same `k8s.env`. The shared
+`fork-sandbox-proxy` Deployment is not affected.
 
 ### A full quota is waited on
 
