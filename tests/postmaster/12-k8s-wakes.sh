@@ -1148,6 +1148,54 @@ check "k8s adopt (local backend): the cluster is not probed" 0 "$ADOPT_PROBES"
 check "k8s adopt (local backend): nothing adopted" 0 "$ADOPT_RESUMES"
 check "k8s adopt (local backend): no cluster teardown" 0 "$ADOPT_RMS"
 
+# A restart: the drain of the previous process left a live k8s wake
+# handed-off, and a new message waits to be routed. The new deliver loop's
+# first pass adopts the wake (harvest-first) before its route stage wakes
+# anyone, and only that first pass names harvest-first.
+hf_case() {
+    local mid tid env rid wake_dir mid2 log="$work/harvest-first.log" pid i
+    new_scratch_root FORK_SANDBOX_MAIL_ROOT
+    export FORK_SANDBOX_MAIL_ROOT
+    PM_STATE_DIR="$FORK_SANDBOX_MAIL_ROOT/.postmaster"
+    mid="$(send_msg '@carol' '@karen' 'adopt topic: harvest first' 'first' 8)"
+    tid="$(thread_of "$mid")"
+    STUB_K8S_NO_REPLY=1 once
+    env="$(latest_env_for_agent karen)"
+    rid="$(basename "$env" .env)"
+    wake_dir="$(env_val "$env" RUN_DIR)"
+    rm -f -- "$PM_STATE_DIR/harvested/$rid" "$wake_dir/summary.json" "$wake_dir/exit-code" \
+        "$wake_dir/k8s-run-dir" "$wake_dir/k8s-timeout" "$wake_dir/pid-identity"
+    dead_pid_of > "$wake_dir/pid"
+    : > "$wake_dir/handed-off"
+    printf '1\n' > "$K8S_WAKE_BIN/probe-rc"
+    mid2="$(send_msg '@carol' '@bob' 'harvest first: backlog' 'waiting to be routed' 8)"
+    HF_TID2="$(thread_of "$mid2")"
+    STUB_K8S_NO_REPLY=1 FORK_SANDBOX_POSTMASTER_WAKE_DEAD_GRACE=0 FORK_SANDBOX_POSTMASTER_INTERVAL=1 \
+        "$postmaster" deliver --project "$PROJECT_DIR" > "$log" 2>&1 &
+    pid=$!
+    for (( i = 0; i < 300; i++ )); do
+        (( $(grep -c '^pm pass ' "$log") >= 2 )) && break
+        sleep 0.1
+    done
+    kill -TERM "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    HF_LOG="$log" HF_TID="$tid" HF_RID="$rid"
+}
+hf_case
+hf_adopt_line="$(grep -n -m1 "^pm adopt thread=${HF_TID:0:8} agent=karen run=$HF_RID attempt=.* handed-off$" "$HF_LOG" | cut -d: -f1)"
+hf_spawn_line="$(grep -n -m1 "^pm spawn thread=${HF_TID2:0:8} agent=bob" "$HF_LOG" | cut -d: -f1)"
+hf_pass1_line="$(grep -n -m1 '^pm pass ' "$HF_LOG" | cut -d: -f1)"
+check "harvest-first: the handed-off wake is adopted on the first pass" yes \
+    "$( [[ -n "$hf_adopt_line" && -n "$hf_pass1_line" ]] && (( hf_adopt_line < hf_pass1_line )) && echo yes || echo "no: $(cat "$HF_LOG")")"
+check "harvest-first: ...before that pass's route stage wakes the waiting message's seat" yes \
+    "$( [[ -n "$hf_adopt_line" && -n "$hf_spawn_line" ]] && (( hf_adopt_line < hf_spawn_line && hf_spawn_line < hf_pass1_line )) && echo yes || echo "no: $(cat "$HF_LOG")")"
+check "harvest-first: the first pass event names harvest-first ahead of route" 1 \
+    "$(grep -m1 '^pm pass ' "$HF_LOG" | grep -cE ' hook-reap=[0-9.]+ harvest-first=[0-9.]+ route=')"
+check "harvest-first: the second pass event carries no harvest-first key" 0 \
+    "$(grep '^pm pass ' "$HF_LOG" | sed -n 2p | grep -c 'harvest-first=')"
+check "harvest-first: there was a second pass" 2 \
+    "$(grep '^pm pass ' "$HF_LOG" | head -n2 | wc -l)"
+
 # A failed adoption launch is a dead seat, and the flag says why.
 adopt_launch_fail_case() {
     local mid tid env rid wake_dir save_detach="$FORK_SANDBOX_POSTMASTER_K8S_DETACH"

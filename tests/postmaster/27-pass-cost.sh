@@ -262,8 +262,12 @@ check "marker removed between passes: marker written back" yes \
 printf '\n== pass event: one per pass, every stage, seconds ==\n'
 # ============================================================
 
-pc_pass_re='^pm pass index=[0-9]+\.[0-9]{3} hook-reap=[0-9]+\.[0-9]{3} route=[0-9]+\.[0-9]{3} held=[0-9]+\.[0-9]{3} finalize-held=[0-9]+\.[0-9]{3} fetch-wait=[0-9]+\.[0-9]{3} retry=[0-9]+\.[0-9]{3} harvest=[0-9]+\.[0-9]{3} regate-timer=[0-9]+\.[0-9]{3} k8s-dead-reap=[0-9]+\.[0-9]{3} k8s-retention=[0-9]+\.[0-9]{3} deferral=[0-9]+\.[0-9]{3} hook=[0-9]+\.[0-9]{3} total=[0-9]+\.[0-9]{3}$'
+# The first pass of a long-lived loop adds harvest-first ahead of route;
+# --once never does.
+pc_hf=' harvest-first=[0-9]+\.[0-9]{3}'
+pc_pass_re='^pm pass index=[0-9]+\.[0-9]{3} hook-reap=[0-9]+\.[0-9]{3}('"$pc_hf"')? route=[0-9]+\.[0-9]{3} held=[0-9]+\.[0-9]{3} finalize-held=[0-9]+\.[0-9]{3} fetch-wait=[0-9]+\.[0-9]{3} retry=[0-9]+\.[0-9]{3} harvest=[0-9]+\.[0-9]{3} regate-timer=[0-9]+\.[0-9]{3} k8s-dead-reap=[0-9]+\.[0-9]{3} k8s-retention=[0-9]+\.[0-9]{3} deferral=[0-9]+\.[0-9]{3} hook=[0-9]+\.[0-9]{3} total=[0-9]+\.[0-9]{3}$'
 check "deliver --once: exactly one pass event" 1 "$(grep -c '^pm pass ' "$work/once.out")"
+check "deliver --once: no harvest-first stage" 0 "$(grep -c 'harvest-first=' "$work/once.out")"
 check "deliver --once: the pass event names every stage, in order, then the total" 1 \
     "$(grep -cE "$pc_pass_re" "$work/once.out")"
 check "deliver --once: the pass event is the last line" pass \
@@ -343,6 +347,10 @@ kill "$pc_pid" 2>/dev/null || true
 wait "$pc_pid" 2>/dev/null || true
 check "long-lived loop: every pass event names every stage" "$(grep -c '^pm pass ' "$pc_log")" \
     "$(grep -cE "$pc_pass_re" "$pc_log")"
+check "long-lived loop: the first pass event names harvest-first, ahead of route" 1 \
+    "$(grep -m1 '^pm pass ' "$pc_log" | grep -cE "^pm pass index=[^ ]+ hook-reap=[^ ]+$pc_hf route=")"
+check "long-lived loop: no later pass event names harvest-first" 0 \
+    "$(grep '^pm pass ' "$pc_log" | tail -n +2 | grep -c 'harvest-first=')"
 
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 (( fail == 0 ))

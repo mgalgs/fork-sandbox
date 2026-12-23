@@ -300,14 +300,20 @@
 #                137, `lost` is a record whose process vanished without
 #                writing a status, `launch` is a launch that failed (emitted
 #                at fire time; every other exit is emitted by the next pass).
-#   pass         index=<s> hook-reap=<s> route=<s> held=<s>
-#                finalize-held=<s> fetch-wait=<s> retry=<s> harvest=<s>
-#                regate-timer=<s> k8s-dead-reap=<s> k8s-retention=<s>
-#                deferral=<s> hook=<s> total=<s> -- one line at the end of
-#                every pass (`--once` included): the wall-clock seconds,
-#                to the millisecond, each stage took and the whole pass
-#                took, in stage order. No thread or agent field. A pass a
-#                TERM/INT cut short names only the stages that ran.
+#   pass         index=<s> hook-reap=<s> [harvest-first=<s>] route=<s>
+#                held=<s> finalize-held=<s> fetch-wait=<s> retry=<s>
+#                harvest=<s> regate-timer=<s> k8s-dead-reap=<s>
+#                k8s-retention=<s> deferral=<s> hook=<s> total=<s> -- one
+#                line at the end of every pass (`--once` included): the
+#                wall-clock seconds, to the millisecond, each stage took
+#                and the whole pass took, in stage order. No thread or
+#                agent field. `harvest-first` appears on the first pass of
+#                a long-lived `deliver` loop only (never `--once`): that
+#                pass runs the harvest stage once more ahead of route, so
+#                wakes the previous process handed off are adopted, and
+#                finished ones harvested, before the restart backlog is
+#                routed. A pass a TERM/INT cut short names only the stages
+#                that ran.
 #
 # UPSTREAM HEAD
 #
@@ -9385,12 +9391,23 @@ pm_pass_stage() {
 # TERM/INT (cmd_deliver's trap sets PM_STOP_REQUESTED) ends the pass at the
 # next stage boundary: each stage is whole on its own and the next process
 # runs them all again. Such a pass's event names only the stages that ran.
+#
+# $2 = 1 (cmd_deliver's loop, its first pass only) adds `harvest-first`:
+# the harvest stage once more, ahead of route. A restart's first pass has
+# the backlog to route and is the slow one, and adoption of the wakes the
+# drain handed off happens inside harvest; without this, seats that
+# finished during the restart wait out the whole route. Harvest run twice
+# is safe: the second call finds only what finished in between. After the
+# index (fs_pm_live_runs reads it).
 pm_deliver_pass() {
-    local project="$1" t0 t1 total
+    local project="$1" harvest_first="${2:-0}" t0 t1 total
     pm_clock_var t0
     PM_PASS_TIMES=""
     pm_pass_stage index fs_pm_index_ensure
     pm_pass_stage hook-reap pm_hook_reap
+    if (( harvest_first )); then
+        (( PM_STOP_REQUESTED )) || pm_pass_stage harvest-first pm_harvest_pass "$project"
+    fi
     pm_pass_stage route pm_route_pass "$project"
     (( PM_STOP_REQUESTED )) || pm_pass_stage held pm_held_pass "$project"
     (( PM_STOP_REQUESTED )) || pm_pass_stage finalize-held pm_finalize_held_pass "$project"
@@ -9458,7 +9475,7 @@ cmd_deliver() {
     # The sleep between passes runs in the background under `wait`, which a
     # trapped signal interrupts at once; a foreground sleep would hold the
     # trap (and that time) until it ended, up to a whole interval late.
-    local stop=0 sleep_pid
+    local stop=0 sleep_pid first=1
     PM_TERM_AT=""
     pm_drain_record_report
     trap 'stop=1; PM_STOP_REQUESTED=1; [[ -n "$PM_TERM_AT" ]] || PM_TERM_AT="$(date +%s)"' TERM INT
@@ -9466,7 +9483,8 @@ cmd_deliver() {
     # each stage is whole on its own and the next process runs them all
     # again, while the drain's marks must land inside the grace period.
     while (( ! stop )); do
-        pm_deliver_pass "$project"
+        pm_deliver_pass "$project" "$first"
+        first=0
         (( stop )) && break
         sleep "${FORK_SANDBOX_POSTMASTER_INTERVAL:-15}" &
         sleep_pid=$!
