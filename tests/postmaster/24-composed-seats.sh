@@ -30,8 +30,15 @@ export FORK_SANDBOX_CONFIG_DIR="$K8S_TEST_CONFIG_DIR"
 k8s_wake_fixture
 export FORK_SANDBOX_POSTMASTER_K8S="$K8S_WAKE_BIN/fork-sandbox-k8s.sh"
 
-for cs_seat in pat pam pak pag; do
+for cs_seat in pam pag; do
     printf 'Composed fixture seat.\n' > "$FORK_SANDBOX_PERSONAS_DIR/$cs_seat.md"
+done
+# pat (local) and pak (k8s) wear a shared persona's defaults: a composed
+# seat ignores them, so check passes and no wake carries them (the "no
+# --harness/--model/--effort/--preset" checks below).
+for cs_seat in pat pak; do
+    printf -- '---\nharness: claude\nmodel: opus\nthinking: high\npreset: x\n---\nComposed fixture seat.\n' \
+        > "$FORK_SANDBOX_PERSONAS_DIR/$cs_seat.md"
 done
 # Not .md: a .md here would also be a bare-persona agent.
 printf 'Read the bridge twice.\n' > "$FORK_SANDBOX_PERSONAS_DIR/pat-brief.txt"

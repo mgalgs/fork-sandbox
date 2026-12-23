@@ -810,9 +810,13 @@ of one session. Keys are size tokens (`^[a-z][a-z0-9-]{0,15}$`), values
 inline specs; `default` is required. `fleet check` compiles every spec with
 the same compiler `--pipeline` uses, and refuses one that does not hold at
 least one `c` and one `r` segment: a composed seat never runs code
-unreviewed. The seat may not resolve `preset`, `harness`, `model` or
-`thinking` (fleet.yaml or frontmatter): the spec names every step's
-harness, model and effort. Both backends accept it. Which row a wake runs
+unreviewed. The seat may not set `preset`, `harness`, `model` or
+`thinking` in fleet.yaml: the spec names every step's harness, model and
+effort. The persona frontmatter's values for those four are **ignored**
+for a composed seat (by `fleet check`, `fleet resolve` and the
+postmaster's wakes alike), not refused, so a shared persona carrying
+`harness: claude` / `model: opus` defaults still works as a composed seat;
+every other frontmatter field resolves as usual. Both backends accept it. Which row a wake runs
 is the wake-when gate's choice (rule 5's `FS_HOOK_PIPELINE_SIZE_FILE`),
 `default` otherwise. Two companion keys, fleet.yaml only and valid only
 alongside `pipelines:`, each name a file directly under the personas

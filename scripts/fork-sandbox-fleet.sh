@@ -94,8 +94,10 @@
 # must compile (`check` runs fork-sandbox-pipeline-spec.py on it) and hold
 # at least one `c` and one `r` segment. The seat's wake-when gate picks the
 # row per wake (see fork-sandbox-postmaster.sh's THE WAKE). A `pipelines`
-# seat may not resolve `preset`, `harness`, `model` or `thinking`, from
-# either document. Both backends accept it. `review-brief: <file>` and
+# seat may not set `preset`, `harness`, `model` or `thinking` in
+# fleet.yaml; its persona frontmatter's values for those four are ignored
+# (by `check` and `resolve` alike, so a wake never sees them), not refused.
+# Every other frontmatter field resolves as usual. Both backends accept it. `review-brief: <file>` and
 # `finalize: <file>` (fleet.yaml only, each a bare file name under the
 # personas directory that `check` requires to exist) are valid only
 # alongside it; the postmaster passes them as `--review-brief` and
@@ -185,7 +187,9 @@
 #                  joined in file order (`default=copus1-ropus1
 #                  xs=csonnet1-ropus1`); review-brief and finalize (22nd,
 #                  23rd) are full paths under the personas directory. All
-#                  three are fleet.yaml-only, empty when unset.
+#                  three are fleet.yaml-only, empty when unset. A seat
+#                  with pipelines prints empty harness/model/thinking/
+#                  preset lines: its frontmatter's values are ignored.
 #   resolve-on-failure <name>
 #                  Print one line for one agent: its fleet.yaml
 #                  `on-failure` value, `flag` or `note`, `flag` when unset
@@ -705,6 +709,12 @@ resolve_with_dump() {
         echo "Error: resolve: unknown agent '$name' (no fleet.yaml entry" >&2
         echo "and no persona file '$persona_path')." >&2
         return 1
+    fi
+    # A composed seat ignores its persona's harness/model/thinking/preset:
+    # the `pipelines:` table says the spec decides (see the header), and a
+    # wake must never be handed a frontmatter default for any of them.
+    if [[ -n "$fleet_pipelines" ]]; then
+        fm_harness="" fm_model="" fm_thinking="" fm_preset=""
     fi
 
     printf '%s\n' "${fleet_harness:-$fm_harness}"

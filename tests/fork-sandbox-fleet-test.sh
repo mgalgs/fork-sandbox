@@ -2287,9 +2287,14 @@ pl_personas="$FORK_SANDBOX_PERSONAS_DIR"
 printf 'Strums.\n' > "$pl_personas/strummer.md"
 printf 'Look hard at the bridge.\n' > "$pl_personas/strummer-brief.txt"
 printf '#!/bin/sh\nexit 0\n' > "$pl_personas/strummer-finalize.sh"
-printf -- '---\nharness: claude\n---\nStrums.\n' > "$pl_personas/strum-h.md"
-printf -- '---\nmodel: opus\n---\nStrums.\n' > "$pl_personas/strum-m.md"
-printf -- '---\nthinking: high\n---\nStrums.\n' > "$pl_personas/strum-t.md"
+printf -- '---\nharness: claude\nmodel: opus\nthinking: high\npreset: x\nnetwork: pinned\ndescription: Strums for all.\n---\nStrums.\n' \
+    > "$pl_personas/strum-all.md"
+# strum-all.md is also a bare-persona agent of its own, whose preset
+# `check` requires to exist.
+pl_saved_presets="${FORK_SANDBOX_PRESETS_DIR-}"
+export FORK_SANDBOX_PRESETS_DIR="$work/pl-presets"
+mkdir -p "$FORK_SANDBOX_PRESETS_DIR"
+: > "$FORK_SANDBOX_PRESETS_DIR/x.yaml"
 pl_fleet="$FORK_SANDBOX_FLEET_FILE_DIR/pipelines.yaml"
 pl_saved_fleet="$FORK_SANDBOX_FLEET_FILE"
 export FORK_SANDBOX_FLEET_FILE="$pl_fleet"
@@ -2324,6 +2329,38 @@ agents:
 EOF
 check "pipelines: a valid k8s seat passes check" "0" \
     "$("$fleet" check >/dev/null 2>&1; echo $?)"
+
+# A shared persona's harness/model/thinking/preset defaults are ignored,
+# not refused, for a composed seat -- on both backends (a k8s seat would
+# otherwise also trip the preset refusal) -- while its other frontmatter
+# fields still resolve. Without `pipelines:` the same persona still
+# supplies all four.
+for pl_backend in local k8s; do
+    cat > "$pl_fleet" <<EOF
+agents:
+  strummer:
+    persona: strum-all.md
+    backend: $pl_backend
+    pipelines: {default: copus1-ropus1}
+EOF
+    pl_err="$("$fleet" check 2>&1)"; pl_rc=$?
+    check "pipelines ($pl_backend): frontmatter harness/model/thinking/preset pass check" \
+        "0" "$pl_rc"
+    [[ "$pl_rc" == 0 ]] || printf '        %s\n' "$pl_err"
+    resolve_lines strummer
+    check "pipelines ($pl_backend): resolve drops the frontmatter's four" "||||" \
+        "$r_harness|$r_model|$r_thinking|$r_preset|"
+    check "pipelines ($pl_backend): other frontmatter fields still resolve" \
+        "pinned|Strums for all." "$r_network|$r_description"
+done
+cat > "$pl_fleet" <<'EOF'
+agents:
+  strummer:
+    persona: strum-all.md
+EOF
+resolve_lines strummer
+check "pipelines: without pipelines the frontmatter's four still resolve" \
+    "claude|opus|high|x" "$r_harness|$r_model|$r_thinking|$r_preset"
 export FORK_SANDBOX_FLEET_FILE="$pl_saved_fleet"
 
 bad "pipelines: no default row is refused" "agents.strummer.pipelines.default: required" <<'EOF'
@@ -2374,15 +2411,16 @@ agents:
     $pl_co
 EOF
 done
-for pl_fm in h:harness m:model t:thinking; do
-    bad "pipelines: refused beside a frontmatter-only ${pl_fm#*:}" \
-        "agents.strummer.${pl_fm#*:}: not allowed alongside 'pipelines'" <<EOF
+# fleet.yaml beside pipelines is still refused even when the persona
+# sets the same key too: the frontmatter is ignored, fleet.yaml is not.
+bad "pipelines: fleet.yaml harness refused even beside frontmatter's" \
+    "agents.strummer.harness: not allowed alongside 'pipelines'" <<'EOF'
 agents:
   strummer:
-    persona: strum-${pl_fm%%:*}.md
+    persona: strum-all.md
+    harness: claude
     pipelines: {default: copus1-ropus1}
 EOF
-done
 for pl_field in review-brief finalize; do
     bad "pipelines: $pl_field without pipelines is refused" \
         "agents.strummer.$pl_field: only valid alongside 'pipelines'" <<EOF
@@ -2427,7 +2465,13 @@ agents:
     persona: strum-p.md
 EOF
 rm -f -- "$pl_personas"/strummer.md "$pl_personas"/strummer-brief.txt \
-    "$pl_personas"/strummer-finalize.sh "$pl_personas"/strum-[hmtp].md
+    "$pl_personas"/strummer-finalize.sh "$pl_personas"/strum-[hmtp].md \
+    "$pl_personas"/strum-all.md
+if [[ -n "$pl_saved_presets" ]]; then
+    export FORK_SANDBOX_PRESETS_DIR="$pl_saved_presets"
+else
+    unset FORK_SANDBOX_PRESETS_DIR
+fi
 
 printf '\n== dispatcher wiring ==\n'
 

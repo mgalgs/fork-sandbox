@@ -67,8 +67,12 @@ runs a composed pipeline through `pipelines` instead).
 required. Every spec must hold at least one `c` and one `r` segment (a
 composed seat never runs code unreviewed); whether it compiles is checked
 bash-side with the spec compiler itself. A seat with `pipelines` may not
-resolve `preset`, `harness`, `model` or `thinking` (fleet.yaml or
-frontmatter): the spec names every step's harness, model and effort. Both
+set `preset`, `harness`, `model` or `thinking` in fleet.yaml: the spec
+names every step's harness, model and effort. The persona frontmatter's
+values for those four are ignored for such a seat (by `check` here and by
+fleet.sh's `resolve`), not refused: shared personas carry defaults a fleet
+entry cannot unset, and the `pipelines:` table is the more specific
+source. Every other frontmatter field resolves as usual. Both
 backends accept it. `review-brief` and `finalize` are fleet.yaml-only,
 valid only alongside `pipelines`, and name files directly under the
 personas directory (the persona override's bare-name rule; existence is
@@ -261,7 +265,8 @@ LLM_ONLY_FIELDS = ("harness", "model", "network", "thinking", "triage",
                     "on-silence", "protocol", "pipelines", "review-brief",
                     "finalize")
 # A `pipelines:` seat runs whatever its chosen spec names, so these may not
-# sit beside it: the spec already names every step's harness, model and
+# sit beside it in fleet.yaml, and a persona frontmatter's values for them
+# are ignored: the spec already names every step's harness, model and
 # effort, and a preset is a second pipeline.
 PIPELINES_EXCLUSIVE = ("preset", "harness", "model", "thinking")
 # Size keys of a `pipelines:` table: the token a wake-when gate writes.
@@ -1089,6 +1094,16 @@ def cmd_check(fleet_file, label, personas_dir):
                                f"'{persona_path}' does not exist")
                 continue
             fm = parse_frontmatter(persona_path, persona_path, errors)
+            if agent["pipelines"]:
+                # A composed seat: the fleet entry's `pipelines:` table is
+                # the more specific source and says "the spec decides", so
+                # the persona's own harness/model/thinking/preset (shared
+                # personas carry defaults a fleet entry cannot unset) are
+                # ignored, not refused. fleet.yaml setting them beside
+                # `pipelines:` is still refused below.
+                fm = dict(fm)
+                for field in PIPELINES_EXCLUSIVE:
+                    fm[field] = ""
             check_network_harness_pair(
                 agent["harness"] or fm["harness"],
                 agent["network"] or fm["network"],
@@ -1101,10 +1116,11 @@ def cmd_check(fleet_file, label, personas_dir):
                 agent["thinking"] or fm["thinking"],
                 resolved_presets[name], f"agents.{name}", errors)
             if agent["pipelines"]:
-                # Resolved, not just fleet.yaml: a persona's frontmatter
-                # can set harness/model/thinking/preset on its own.
+                # fleet.yaml only: the frontmatter's values were dropped
+                # above. Setting one here beside `pipelines:` is the
+                # operator contradicting themselves.
                 for field in PIPELINES_EXCLUSIVE:
-                    if agent[field] or fm.get(field):
+                    if agent[field]:
                         errors.append(
                             f"agents.{name}.{field}: not allowed alongside "
                             f"'pipelines' -- the spec names every seat's "
