@@ -314,6 +314,28 @@
 #                finished ones harvested, before the restart backlog is
 #                routed. A pass a TERM/INT cut short names only the stages
 #                that ran.
+#   route-msg    thread, msg=<mid8>, secs=<s>, outcome=<word>[,<word>...],
+#                seats=<n>, <step>=<s> ..., other=<s> -- where one message's
+#                route time went: one line per message the route stage
+#                handles past the routed-marker fast path (an already-routed
+#                message emits nothing), when it took at least
+#                $FORK_SANDBOX_POSTMASTER_ROUTE_TIMING_MIN seconds (default
+#                1, decimals allowed, 0 = every one). `outcome`: what this
+#                pass did with its seats, each word once, in the order it
+#                happened -- spawned, pended (onto a live run), deferred,
+#                held (grant/finalize hold), skipped, refused, handled
+#                (handler seat), flagged, paused, debounced (thread not yet
+#                quiet) -- or `routed` when none of them. The steps, in the
+#                order first reached: headers, debounce, sender (From:
+#                lookup, rule 1), upstream, expand, closed, budget, cc,
+#                triage, plan, flag; then per seat seat-plan, reserve,
+#                live-check, pend, resolve, gate-context, gate-hook,
+#                gate-verdict, handler, admission, snapshot, seq, via,
+#                transcript, handoff, launch-prep, launch, record,
+#                on-spawn; `resume` for a route-resume's own bookkeeping.
+#                A step several seats went through is one field, summed;
+#                `other` is time no step claimed. Lap-timed off
+#                $EPOCHREALTIME, no fork (see pm_rt_begin).
 #
 # UPSTREAM HEAD
 #
@@ -2858,6 +2880,7 @@ PM_CLUSTER=0
 # scopes the ignored disposition to this one printf, not to any child
 # process the rest of the script forks).
 pm_event() {
+    [[ -z "$PM_RT_LAST" ]] || pm_rt_event_outcome "$*"
     (( PM_EVENTS_ENABLED )) || return 0
     ( trap '' PIPE; printf 'pm %s\n' "$*" 2>/dev/null ) || true
 }
@@ -5600,6 +5623,7 @@ pm_wake_gate() {
     local gate="$HOOKS_DIR/wake-when.$suffix" msg_file ctx log rc=0
     msg_file="$(pm_find_by_id "$mid" || true)"
     if [[ -n "$msg_file" ]] && pm_message_is_operator "$msg_file"; then
+        pm_rt_lap gate-context
         return 0
     fi
     if [[ ! -f "$gate" || ! -x "$gate" ]]; then
@@ -5613,6 +5637,7 @@ pm_wake_gate() {
         || ! cmd_status_json "$tid" > "$ctx/status.json" 2>/dev/null; then
         [[ -z "$ctx" ]] || rm -rf -- "$ctx"
         pm_event "wake-gate-error thread=${tid:0:8} agent=$agent reason=context"
+        pm_rt_lap gate-context
         return 0
     fi
     # Any gate may choose the wake's start sha, and a composed seat's gate
@@ -5627,11 +5652,13 @@ pm_wake_gate() {
         "FS_HOOK_STATUS_FILE=$ctx/status.json" "${gate_extra[@]}"
     mkdir -p -- "$STATE/hooks/logs"
     log="$STATE/hooks/logs/$(date +%s)-wake-when-${tid:0:8}-$agent-$RANDOM.log"
+    pm_rt_lap gate-context
     (
         [[ -z "${pm_lock_fd:-}" ]] || exec {pm_lock_fd}>&-
         exec env "${PM_HOOK_ENV[@]}" "$FS_TIMEOUT" --kill-after 10 \
             "${FORK_SANDBOX_WAKE_GATE_TIMEOUT:-30}" "$gate" < /dev/null > "$log" 2>&1
     ) || rc=$?
+    pm_rt_lap gate-hook
     if (( rc == 0 )); then
         [[ -z "$has_pipelines" ]] || PM_GATE_SIZE_TOKEN="$(pm_gate_token "$ctx/pipeline-size")"
         PM_GATE_CHECKOUT_TOKEN="$(pm_gate_token "$ctx/checkout")"
@@ -5639,18 +5666,21 @@ pm_wake_gate() {
     fi
     rm -rf -- "$ctx"
     case "$rc" in
-        0) return 0 ;;
+        0) pm_rt_lap gate-verdict; return 0 ;;
         1)
             pm_deferral_set "$tid" "$agent" "$mid" "${PM_REGATE_ATTEMPT:-0}"
             pm_event "defer thread=${tid:0:8} agent=$agent reason=wake-when"
+            pm_rt_lap gate-verdict
             return 1 ;;
         3)
             pm_seat_record_drop "$WAKE_DEFERRED" "$tid" "$agent"
             pm_event "skip thread=${tid:0:8} agent=$agent reason=wake-when"
+            pm_rt_lap gate-verdict
             return 2 ;;
         124|137) pm_event "wake-gate-error thread=${tid:0:8} agent=$agent reason=timeout" ;;
         *) pm_event "wake-gate-error thread=${tid:0:8} agent=$agent reason=exit-$rc" ;;
     esac
+    pm_rt_lap gate-verdict
     return 0
 }
 
@@ -5761,11 +5791,14 @@ pm_spawn_wake() {
            read -r review_brief; read -r finalize; \
          } < <("$FLEET" resolve "$agent" 2>/dev/null); then
         pm_flag "$tid" "seat resolution failed for $agent: $mid"
+        pm_rt_lap resolve
         return 0
     fi
     if [[ "$backend" == k8s ]] && pm_k8s_streak_exhausted "$tid" "$agent" "$mid"; then
+        pm_rt_lap resolve
         return 0
     fi
+    pm_rt_lap resolve
     # The one choke point for the wake gate: every spawn path passes here.
     # A retry and a held seat's release were already admitted, so neither
     # is asked again (PM_WAKE_ADMITTED is set by pm_held_pass). A defer and
@@ -5792,6 +5825,7 @@ pm_spawn_wake() {
         # seat, and neither of those two callers needs its own copy of
         # this check.
         pm_exec_wake "$agent" "$tid" "$mid" "$command"
+        pm_rt_lap handler
         return 0
     fi
     harness="${harness:-claude}"
@@ -5900,7 +5934,7 @@ pm_spawn_wake() {
             if [[ -n "$rt_sha" ]]; then
                 local orphan_rc=0
                 pm_review_target_orphan "$project" "$tid" "$agent" "$rt_branch" "$rt_sha" || orphan_rc=$?
-                (( orphan_rc != 2 )) || return 0
+                (( orphan_rc != 2 )) || { pm_rt_lap admission; return 0; }
                 if (( orphan_rc == 0 )); then
                     rt_branch="$(fs_pm_env_get "$rt_file" BRANCH)"
                     rt_sha="$(fs_pm_env_get "$rt_file" SHA)"
@@ -5909,6 +5943,7 @@ pm_spawn_wake() {
             if [[ -n "$rt_sha" ]] \
                 && ! pm_fetch_wait_gate "$project" "$tid" "$agent" "$mid" "$is_retry" review-target "$rt_branch" "$rt_sha" \
                     "$pm_wake_size" "$pm_wake_floor" "${pm_wake_checkout:-$pm_wake_checkout_wait}"; then
+                pm_rt_lap admission
                 return 0
             fi
         fi
@@ -5930,6 +5965,7 @@ pm_spawn_wake() {
                 uh_sha="$(fs_pm_env_get "$uh_file" SHA)"
                 if ! pm_fetch_wait_gate "$project" "$tid" "$agent" "$mid" "$is_retry" upstream-head "$uh_branch" "$uh_sha" \
                     "$pm_wake_size" "$pm_wake_floor" "${pm_wake_checkout:-$pm_wake_checkout_wait}"; then
+                    pm_rt_lap admission
                     return 0
                 fi
             else
@@ -5991,9 +6027,11 @@ pm_spawn_wake() {
                     pm_seat_flag "$tid" "$agent" "no grant for k8s seat $agent: $mid"
                 fi
             fi
+            pm_rt_lap admission
             return 0
         fi
     fi
+    pm_rt_lap admission
 
     local run_id
     run_id="$(pm_new_uuid)"
@@ -6053,6 +6091,7 @@ pm_spawn_wake() {
             pm_seat_flag "$tid" "$agent" "wake thread snapshot failed for $agent: $mid (move)"
         fi
     fi
+    pm_rt_lap snapshot
     # A hook may inspect the root message's headers, but the postmaster
     # never interprets them as account policy. Keep the file with this wake.
     mkdir -p -- "$HANDOFFS"
@@ -6067,9 +6106,11 @@ pm_spawn_wake() {
     local seq
     seq="$(pm_next_seq "$tid")"
     local branch="sbx-mail-${tid:0:8}-${agent}-${seq}"
+    pm_rt_lap seq
 
     local via
     via="$(pm_wake_via "$mid" "$agent")"
+    pm_rt_lap via
 
     # A `follow` seat woken on a new version of the series under review
     # starts a fresh session (pm_seat_fresh_from, applied to the spawn args
@@ -6094,14 +6135,17 @@ pm_spawn_wake() {
             prev_sha=""
         fi
     fi
+    pm_rt_lap transcript
 
     local handoff_file="$HANDOFFS/$run_id.md"
     if ! pm_write_handoff "$handoff_file" "$agent" "$persona_path" "$tid" "$mid" "$via" "$trigger_only" "$is_retry" "$protocol" \
         "$prev_sha" "$rt_sha"; then
         pm_seat_flag "$tid" "$agent" "handoff render failed for $agent: $mid"
+        pm_rt_lap handoff
         return 0
     fi
     rm -f -- "$DISCARDS/$tid/$agent"
+    pm_rt_lap handoff
 
     # The run record's HARNESS/MODEL: a composed seat's step-1 seat (what
     # live delivery, session harvest and the reply stamp key on).
@@ -6337,11 +6381,14 @@ pm_spawn_wake() {
         done < <(compgen -e | grep '^FORK_SANDBOX_' || true)
 
         local launch_failed=0
+        pm_rt_lap launch-prep
         pm_k8s_wake_launch "$wake_dir" 0 || launch_failed=1
+        pm_rt_lap launch
         if (( launch_failed )); then
             echo "Error: postmaster: launching $agent for thread $tid (k8s) failed" >&2
             pm_seat_flag "$tid" "$agent" "spawn failed for $agent: $mid"
             rm -rf -- "$wake_dir"
+            pm_rt_lap launch
             return 0
         fi
 
@@ -6381,7 +6428,9 @@ pm_spawn_wake() {
         pm_seat_records_clear "$tid" "$agent"
         printf '%s\n' "$run_id" >> "$SEQ/$tid"
         pm_event "spawn thread=${tid:0:8} agent=$agent run=$(basename -- "$wake_dir") via=$via"
+        pm_rt_lap record
         pm_hook_on_spawn "$tid" "$run_id" "$agent" "$mid" "$via" "$retry_of"
+        pm_rt_lap on-spawn
         return 0
     fi
 
@@ -6487,6 +6536,7 @@ pm_spawn_wake() {
     fi
 
     local launch_out rc run_dir
+    pm_rt_lap launch-prep
     set +e
     launch_out="$(env FS_BALANCE_THREAD="$tid" FS_BALANCE_AGENT="$agent" \
         FS_BALANCE_ROOT_HEADERS_FILE="$balance_headers" \
@@ -6498,8 +6548,10 @@ pm_spawn_wake() {
         echo "Error: postmaster: launching $agent for thread $tid failed:" >&2
         printf '%s\n' "$launch_out" >&2
         pm_seat_flag "$tid" "$agent" "spawn failed for $agent: $mid"
+        pm_rt_lap launch
         return 0
     fi
+    pm_rt_lap launch
 
     mkdir -p -- "$RUNS"
     local ig
@@ -6537,13 +6589,16 @@ pm_spawn_wake() {
     pm_seat_records_clear "$tid" "$agent"
     printf '%s\n' "$run_id" >> "$SEQ/$tid"
     pm_event "spawn thread=${tid:0:8} agent=$agent run=$(basename -- "$run_dir") via=$via"
+    pm_rt_lap record
     pm_hook_on_spawn "$tid" "$run_id" "$agent" "$mid" "$via" "$retry_of"
+    pm_rt_lap on-spawn
 }
 
 pm_wake_or_pend() {
     local project="$1" agent="$2" tid="$3" mid="$4"
     local run_id
     if run_id="$(fs_pm_find_live_run "$agent" "$tid")"; then
+        pm_rt_lap live-check
         pm_append_pending "$run_id" "$mid"
         # Live delivery only reaches a running agent on the claude harness --
         # that is the only harness fork-sandbox.sh installs the inbox hook
@@ -6572,7 +6627,10 @@ pm_wake_or_pend() {
               && "$(fs_pm_env_get "$RUNS/$run_id.env" RETRY_KIND)" != cover ]]; then
             pm_deliver_live "$run_id" "$tid" "$mid"
         fi
+        pm_rt_outcome pended
+        pm_rt_lap pend
     else
+        pm_rt_lap live-check
         # A new message routed to this seat with no live run supersedes
         # anything pm_retry_schedule left pending for an older trigger --
         # this wake carries the seat forward instead (see
@@ -6587,21 +6645,154 @@ pm_wake_or_pend() {
         if fs_pm_find_live_run "$agent" "$tid" >/dev/null; then
             pm_retry_clear_schedule "$tid" "$agent"
         fi
+        pm_rt_lap live-check
     fi
+}
+
+# ---- route timing: the `route-msg` event ----
+#
+# Lap timing for one message the route stage handles past the routed-marker
+# fast path (see `route-msg` under EVENT STREAM). pm_rt_begin starts the
+# clock; every pm_rt_lap <step> charges the time since the previous lap (or
+# the start) to <step>, summed when the same step comes round again (each
+# seat of a message, say); pm_rt_end charges whatever no lap claimed to
+# `other` and emits the line. Laps sit at the ends of the route code's real
+# phases, including inside pm_spawn_wake and pm_wake_gate, which other
+# stages also call: there PM_RT_LAST is empty and a lap returns at once.
+# Integer microseconds from $EPOCHREALTIME, no fork anywhere.
+PM_RT_LAST=""
+PM_RT_T0=0
+PM_RT_TID=""
+PM_RT_MID=""
+PM_RT_ORDER=""
+PM_RT_OUTCOMES=""
+PM_RT_SEATS=0
+declare -gA PM_RT_US=()
+
+# The wall clock as integer microseconds into variable $1, without a fork
+# (see pm_clock_var for the bash 4 fallback's whole seconds).
+pm_rt_now() {
+    local _rtn_s
+    pm_clock_var _rtn_s
+    _rtn_s="${_rtn_s//[!0-9]/}"
+    printf -v "$1" '%d' "$(( 10#$_rtn_s ))"
+}
+
+# Microseconds $2 as "S.mmm" into variable $1.
+pm_rt_fmt() {
+    local us="$2"
+    (( us >= 0 )) || us=0
+    printf -v "$1" '%d.%03d' $(( us / 1000000 )) $(( us % 1000000 / 1000 ))
+}
+
+# FORK_SANDBOX_POSTMASTER_ROUTE_TIMING_MIN (seconds, decimals allowed,
+# default 1) as microseconds into variable $1; anything else is the default.
+pm_rt_min_us() {
+    local rt_min="${FORK_SANDBOX_POSTMASTER_ROUTE_TIMING_MIN:-1}" whole=1 frac=000000
+    if [[ "$rt_min" =~ ^([0-9]{1,6})(\.([0-9]{1,6}))?$ ]]; then
+        whole="${BASH_REMATCH[1]}" frac="${BASH_REMATCH[3]}000000"
+    fi
+    printf -v "$1" '%d' "$(( 10#$whole * 1000000 + 10#${frac:0:6} ))"
+}
+
+# Starts timing message $2 of thread $1. Only while events are on (a
+# deliver): nothing else reads the line.
+pm_rt_begin() {
+    (( PM_EVENTS_ENABLED )) || return 0
+    PM_RT_TID="$1" PM_RT_MID="$2" PM_RT_ORDER="" PM_RT_OUTCOMES="" PM_RT_SEATS=0
+    PM_RT_US=()
+    pm_rt_now PM_RT_T0
+    PM_RT_LAST="$PM_RT_T0"
+}
+
+# Charges the time since the last lap to step $1.
+pm_rt_lap() {
+    [[ -n "$PM_RT_LAST" ]] || return 0
+    local now
+    pm_rt_now now
+    [[ -n "${PM_RT_US[$1]+set}" ]] || PM_RT_ORDER+=" $1"
+    PM_RT_US[$1]=$(( ${PM_RT_US[$1]:-0} + now - PM_RT_LAST ))
+    PM_RT_LAST="$now"
+}
+
+# Records outcome word $1 for the message being timed, once each.
+pm_rt_outcome() {
+    [[ -n "$PM_RT_LAST" ]] || return 0
+    [[ ",$PM_RT_OUTCOMES," == *",$1,"* ]] || PM_RT_OUTCOMES+="${PM_RT_OUTCOMES:+,}$1"
+}
+
+# Counts one seat handed to pm_wake_or_pend (or the reserve refusal).
+pm_rt_seat() {
+    [[ -n "$PM_RT_LAST" ]] || return 0
+    PM_RT_SEATS=$(( PM_RT_SEATS + 1 ))
+}
+
+# Called by pm_event while a message is timed: the event lines the route
+# path already writes name its outcomes, so they are read here rather than
+# repeated at every call site. A grant or finalize hold is a `refuse` line
+# whose seat waits: `held`.
+pm_rt_event_outcome() {
+    case "$1" in
+        "spawn "*) pm_rt_outcome spawned ;;
+        "defer "*) pm_rt_outcome deferred ;;
+        "skip "*) pm_rt_outcome skipped ;;
+        "refuse "*" reason=no-grant"*|"refuse "*" reason=grant-pending"*|"refuse "*" reason=finalize-held"*)
+            pm_rt_outcome held ;;
+        "refuse "*) pm_rt_outcome refused ;;
+        "handler "*) pm_rt_outcome handled ;;
+        "flag "*) pm_rt_outcome flagged ;;
+        "route-paused "*) pm_rt_outcome paused ;;
+    esac
+}
+
+# Ends the timing begun by pm_rt_begin and emits `route-msg` when the
+# message took at least FORK_SANDBOX_POSTMASTER_ROUTE_TIMING_MIN.
+pm_rt_end() {
+    [[ -n "$PM_RT_LAST" ]] || return 0
+    local now total sum=0 step s words="" min outcome="${PM_RT_OUTCOMES:-routed}"
+    pm_rt_now now
+    PM_RT_LAST=""
+    total=$(( now - PM_RT_T0 ))
+    pm_rt_min_us min
+    (( total >= min )) || return 0
+    for step in $PM_RT_ORDER; do
+        sum=$(( sum + PM_RT_US[$step] ))
+        pm_rt_fmt s "${PM_RT_US[$step]}"
+        words+=" $step=$s"
+    done
+    pm_rt_fmt s $(( total - sum ))
+    words+=" other=$s"
+    pm_rt_fmt total "$total"
+    pm_event "route-msg thread=${PM_RT_TID:0:8} msg=${PM_RT_MID:0:8} secs=$total outcome=$outcome seats=$PM_RT_SEATS$words"
 }
 
 # ---- route pass ----
 
+# The route pass's per-message entry: the routed-marker fast path, then,
+# for a message not yet routed, pm_route_message under the route-msg
+# timing. Kept this small on purpose: bash copies a function's whole body
+# on every call, and the route pass calls this once per stored message on
+# every pass, so the instrumented body stays out of the fast path.
 pm_process_message() {
-    local project="$1" f="$2"
-    local mid tid from to cc x_hops operator_mail=0
+    local mid
     # Fork-free up to here: nearly every message is already routed, and the
     # route pass meets each one again on every pass. The caller makes
     # $ROUTED. The marker is looked up afresh each time, never cached, so a
     # marker another path made or a hand removed since the last pass counts.
-    pm_header_var mid "$f" Message-ID
+    pm_header_var mid "$2" Message-ID
     [[ -e "$ROUTED/$mid" ]] && return 0
+    local rt_dir="${2%/*}"
+    pm_rt_begin "${rt_dir##*/}" "$mid"
+    pm_route_message "$1" "$2" "$mid"
+    pm_rt_end
+}
+
+# Routes message file $2 (Message-ID $3, not yet routed): rules 0-3.
+pm_route_message() {
+    local project="$1" f="$2" mid="$3"
+    local tid from to cc x_hops operator_mail=0
     tid="$(pm_header "$f" Thread-ID)"
+    pm_rt_lap headers
 
     # Debounce: a v2/v3 cover and its patch replies, or a harvested
     # multi-message reply burst, land as separate non-atomic store writes
@@ -6619,7 +6810,9 @@ pm_process_message() {
             (( pm_mt > pm_newest )) && pm_newest=$pm_mt
         done
         pm_now="$(date +%s)"
+        pm_rt_lap debounce
         if (( pm_now - pm_newest < pm_debounce )); then
+            pm_rt_outcome debounced
             return 0
         fi
     fi
@@ -6632,6 +6825,7 @@ pm_process_message() {
     local uh_value us_value
     uh_value="$(pm_header "$f" X-Upstream-Head)"
     us_value="$(pm_header "$f" X-Upstream-State)"
+    pm_rt_lap headers
 
     if ! "$FLEET" resolve "$from_name" >/dev/null 2>&1; then
         if (( ! PM_CLUSTER )) || pm_is_operator "$from"; then
@@ -6645,6 +6839,7 @@ pm_process_message() {
             pm_event "external-mail thread=${tid:0:8}"
         fi
     fi
+    pm_rt_lap sender
 
     # An upstream-head announcement (see UPSTREAM HEAD in the header) re-arms
     # the thread the way operator mail does, whoever the non-fleet sender is:
@@ -6669,6 +6864,7 @@ pm_process_message() {
     if (( uh_recorded && ! us_applied )); then
         pm_set_upstream_state "$tid" open "$mid" || true
     fi
+    pm_rt_lap upstream
 
     # Expanded regardless of the gate below: a refused message still needs
     # its To-candidates' resolved names for the "refuse" event (agent field
@@ -6708,6 +6904,7 @@ pm_process_message() {
         [[ "$cand" == "$from_name" ]] && continue
         to_candidates+=("$cand")
     done
+    pm_rt_lap expand
 
     # A closed thread wakes no one: no gate, no Cc resolution or triage, no
     # flag (the hops/budget path below names To: candidates the same way).
@@ -6717,8 +6914,10 @@ pm_process_message() {
         for cand in "${to_candidates[@]}"; do
             pm_upstream_refuse "$tid" "$cand"
         done
+        pm_rt_lap closed
         return 0
     fi
+    pm_rt_lap closed
 
     # An @-shaped To: name that never expanded, and never sent mail into
     # this thread (pm_drop_thread_senders, above), is a typo'd seat or a
@@ -6790,6 +6989,7 @@ pm_process_message() {
         pm_event "route-dead thread=${tid:0:8} unresolved=${#fresh_unresolved[@]}"
         to_reason="unresolvable To: $unresolved_joined at $mid"
     fi
+    pm_rt_lap expand
 
     local gate_reason="" in_reserve_band=0 gate_once=0
     if [[ "$x_hops" == "0" ]]; then
@@ -6811,6 +7011,7 @@ pm_process_message() {
             ! pm_in_reserve_band "$count" "$budget" || in_reserve_band=1
         fi
     fi
+    pm_rt_lap budget
 
     local -a candidates=() fresh_unresolved_cc=()
     if [[ -z "$gate_reason" ]]; then
@@ -6876,6 +7077,7 @@ pm_process_message() {
             # enforced inside pm_cc_candidate_resolve before it prints
             # anything), only the classifier step is skipped.
             if (( ! operator_mail )) && [[ -z "$c_handler" ]]; then
+                pm_rt_lap cc
                 if (( ! t_resolved )); then
                     { read -r t_harness; read -r t_model; } \
                         < <("$FLEET" resolve-triage 2>/dev/null)
@@ -6885,17 +7087,21 @@ pm_process_message() {
                         "$c_description" "$c_triage" "$t_harness" "$t_model"; then
                     pm_triage_record "$tid" "$mid" "$cand"
                     pm_event "triage-skip thread=${tid:0:8} agent=$cand"
+                    pm_rt_lap triage
                     continue
                 fi
+                pm_rt_lap triage
             fi
             candidates+=("$cand")
         done
+        pm_rt_lap cc
     fi
 
     if [[ -z "$gate_reason" ]] && (( ${#candidates[@]} )); then
         pm_route_plan_write "$tid" "$mid" "$in_reserve_band" "${candidates[@]}"
     fi
     : > "$ROUTED/$mid"
+    pm_rt_lap plan
 
     # Cc's equivalent of the To: block above -- an @-shaped Cc name that
     # never resolved means an intended OBSERVER, not an addressee, silently
@@ -6958,8 +7164,10 @@ pm_process_message() {
         else
             pm_flag "$tid" "$gate_reason"
         fi
+        pm_rt_lap flag
         return 0
     fi
+    pm_rt_lap flag
 
     [[ ! -d "$ROUTE_PENDING/$mid" ]] || pm_route_seats "$project" "$mid"
 }
@@ -7027,14 +7235,18 @@ pm_route_seats() {
             attempts=$(( in_attempts + 1 ))
         fi
         printf '%s %s\n' "$agent" "$attempts" > "$dir/inflight"
+        pm_rt_lap seat-plan
         if [[ -n "$agent" ]]; then
+            pm_rt_seat
             if (( band )) && ! pm_reserved_seat "$agent"; then
                 pm_refuse_reserved "$tid" "$agent" "$mid"
+                pm_rt_lap reserve
             else
                 pm_wake_or_pend "$project" "$agent" "$tid" "$mid"
             fi
         fi
         pm_route_plan_pop "$dir"
+        pm_rt_lap seat-plan
     done
 }
 
@@ -7053,6 +7265,7 @@ pm_route_resume() {
             continue
         fi
         tid="$(cat -- "$dir/thread")"
+        pm_rt_begin "$tid" "$mid"
         pm_event "route-resume thread=${tid:0:8} msg=${mid:0:8} seats=$(wc -l < "$dir/seats")"
         if [[ -f "$dir/inflight" ]] && read -r agent attempts < "$dir/inflight" \
             && [[ "$agent" == "$(head -n1 -- "$dir/seats")" ]]; then
@@ -7063,7 +7276,9 @@ pm_route_resume() {
                 pm_route_plan_pop "$dir"
             fi
         fi
+        pm_rt_lap resume
         [[ ! -d "$dir" ]] || pm_route_seats "$project" "$mid"
+        pm_rt_end
     done
 }
 

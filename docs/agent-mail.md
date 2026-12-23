@@ -1970,7 +1970,32 @@ SIGTERM/SIGINT cut short names only the stages that ran; `harvest-first`
 appears on the first pass of a long-lived `deliver` loop only, never
 `--once`: that pass runs harvest once more ahead of route, so wakes the
 previous process handed off are adopted, and finished ones harvested,
-before a restart's backlog is routed), and `route-dead`
+before a restart's backlog is routed), `route-msg` (thread,
+msg=<8 hex>, secs=<s>, outcome=<word>[,<word>...], seats=<n>, then
+`<step>=<s>` for each step the message went through and `other=<s>` —
+where one message's route time went: one line per message the route
+stage handles past the routed-marker fast path (an already-routed
+message emits nothing) whose handling took at least
+`FORK_SANDBOX_POSTMASTER_ROUTE_TIMING_MIN` seconds (default 1, decimals
+allowed, 0 for every one). `outcome` lists, once each and in the order
+they happened, what this pass did with the message's seats: `spawned`,
+`pended` (onto a live run), `deferred`, `held` (a grant or finalize
+hold), `skipped`, `refused`, `handled` (a handler seat ran), `flagged`,
+`paused`, or `debounced` (its thread is not quiet yet; it routes on a
+later pass); `routed` when none of these happened. The steps, in the
+order first reached, are `headers`, `debounce`, `sender` (the From:
+lookup and rule 1), `upstream`, `expand` (To: expansion), `closed`,
+`budget`, `cc` and `triage`, `plan` (the route plan and routed marker),
+`flag`, and per seat `seat-plan`, `reserve`, `live-check`, `pend`,
+`resolve` (`fleet resolve`), `gate-context` (the wake gate's thread
+export and status), `gate-hook` (the gate itself), `gate-verdict`,
+`handler`, `admission` (review target, upstream head, fetch-wait and
+grant holds), `snapshot`, `seq`, `via`, `transcript`, `handoff`,
+`launch-prep`, `launch`, `record` and `on-spawn`. A step a message's
+seats each went through is one field, summed; `other` is whatever no
+step claimed. Seconds to the millisecond, as in `pass`; a message a
+`route-resume` finishes is timed the same way, its plan bookkeeping as
+`resume`), and `route-dead`
 (thread, unresolved=<count> — one
 or more `To:` names in rule 0's expansion were @-shaped but did not
 resolve as a fleet agent, so the thread is also separately flag'd with
@@ -3299,6 +3324,7 @@ marker**, so strip leading whitespace first, then test for `> `.
 | `FORK_SANDBOX_PERSONAS_DIR` | `~/.config/fork-sandbox/personas` | registry |
 | `FORK_SANDBOX_THREAD_BUDGET` | `96` | router (rule 3) |
 | `FORK_SANDBOX_POSTMASTER_DEBOUNCE` | `30` (seconds, `0` disables) | router (pre-rule-0 quiescence gate) |
+| `FORK_SANDBOX_POSTMASTER_ROUTE_TIMING_MIN` | `1` (seconds, decimals allowed, `0` every message) | router (the shortest route time a `route-msg` event line reports) |
 | `FORK_SANDBOX_POSTMASTER_INTERVAL` | `15` (seconds) | router loop |
 | `FORK_SANDBOX_POSTMASTER_FETCH_WINDOW` | `300` (seconds, `0` flags at once) | router (how long a wake whose sha is not on `origin` yet is deferred before the thread is flagged — see "Upstream moved") |
 | `FORK_SANDBOX_POSTMASTER_WAKE_DEAD_GRACE` | see `--help` | dead-wake detection |

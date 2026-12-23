@@ -374,6 +374,11 @@ export FORK_SANDBOX_POSTMASTER_LAUNCHER="$STUB_BIN/fork-sandbox.sh"
 # is off; the debounce tests below set a nonzero value on their own
 # invocations and restore this afterward.
 export FORK_SANDBOX_POSTMASTER_DEBOUNCE=0
+# Likewise the route-msg event (FORK_SANDBOX_POSTMASTER_ROUTE_TIMING_MIN):
+# whether a message crosses the 1 s default depends on how loaded the
+# machine is, and many files check a pass's stdout line for line. Off
+# suite-wide; 28-route-timing.sh sets its own.
+export FORK_SANDBOX_POSTMASTER_ROUTE_TIMING_MIN=999999
 
 new_root PROJECT_DIR
 # A real (throwaway) git repo, not just a directory: pm_lineage_checkout
