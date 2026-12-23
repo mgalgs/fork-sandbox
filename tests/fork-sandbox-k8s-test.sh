@@ -5674,9 +5674,10 @@ if grep -q '__RUN_NAME__' "$claude_submit_out" || grep -q '__NAMESPACE__' "$clau
 else
     ok "submit --dry-run --harness claude leaves no unsubstituted placeholder"
 fi
-if grep -q '__RUN_PROXY_' "$claude_submit_out"; then
+# Comment lines excluded: the template's header names the placeholders.
+if grep -q '^[^#]*__RUN_PROXY_' "$claude_submit_out"; then
     no "submit --dry-run --harness claude leaves no __RUN_PROXY_* placeholder" \
-        "$(grep '__RUN_PROXY_' "$claude_submit_out")"
+        "$(grep '^[^#]*__RUN_PROXY_' "$claude_submit_out")"
 else
     ok "submit --dry-run --harness claude leaves no __RUN_PROXY_* placeholder"
 fi
@@ -22927,8 +22928,8 @@ rd_codex_rp_out="$(CODEX_HOME="$rd_codex_home" FORK_SANDBOX_CONFIG_DIR="$(agent_
     "$proj_dir" "$handoff_file" 2>/dev/null)"
 check "codex-proxy: both containers carry the configured K8S_RUN_PROXY_* values" \
     "$(run_proxy_stanza 10m 16Mi 750m 96Mi)" "$(run_proxy_resources codex <<< "$rd_codex_rp_out")"
-if grep -q '__RUN_PROXY_' "$rd_codex_out"; then
-    no "codex render leaves no __RUN_PROXY_* placeholder" "$(grep '__RUN_PROXY_' "$rd_codex_out")"
+if grep -q '^[^#]*__RUN_PROXY_' "$rd_codex_out"; then
+    no "codex render leaves no __RUN_PROXY_* placeholder" "$(grep '^[^#]*__RUN_PROXY_' "$rd_codex_out")"
 else
     ok "codex render leaves no __RUN_PROXY_* placeholder"
 fi
@@ -25929,7 +25930,7 @@ check "composed pod, all four keys: exactly one resources stanza in the Job" \
     "1" "$(grep -c '^          resources:' <<< "$comp_res_all_out")"
 check "composed pod: the rest of the Job renders identically with the keys set" \
     "$(decoded_manifest <<< "$comp_res_base_out" | grep -v 'This container has a memory limit of')" \
-    "$(decoded_manifest <<< "$comp_res_all_out" | grep -v -e '^ *limits:$' -e '^ *\(cpu\|memory\): "' -e 'This container has a memory limit of')"
+    "$(decoded_manifest <<< "$comp_res_all_out" | grep -v -e '^            limits:$' -e '^ *\(cpu\|memory\): "' -e 'This container has a memory limit of')"
 # The render is still valid YAML, and the stanza parses onto the leg container.
 if python3 -c 'import yaml' 2>/dev/null; then
     comp_res_parsed="$(python3 -c '
