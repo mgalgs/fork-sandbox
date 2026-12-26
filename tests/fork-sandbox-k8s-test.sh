@@ -16072,7 +16072,7 @@ printf '\n== entrypoint: claude continuation legs (--refresh-at, pod side) ==\n'
 refresh_ep_fns="$(sed -n '/^claude_hook_leg() {/,/^}/p;/^run_claude_continuations() {/,/^}/p' \
     "$entrypoint_sh")"
 refresh_block_file="$(newdir)/refresh-block.sh"; tmpdirs+=("$(dirname "$refresh_block_file")")
-printf '%s\n' 'set -euo pipefail' ': "${RUN_DIR:=}"' "$refresh_ep_fns" \
+printf '%s\n' 'set -euo pipefail' ': "${RUN_DIR:=}"' 'source "$mounts_dir/lib.sh"' "$refresh_ep_fns" \
     "$(declare -f fs_expand_browser_prompt)" \
     "$claude_pod_credentials_fn" "$claude_block" \
     'printf "CLAUDE_BLOCK_PI_RC=%s\n" "$pi_rc"' > "$refresh_block_file"
@@ -16099,6 +16099,7 @@ refresh_block_run() {
     printf 'ORIGINAL BRIEF\n' > "$mounts/handoff-original.md"
     printf 'CONTINUATION HEADER\n' > "$mounts/continuation-header.md"
     cp "$repo_dir/scripts/fork-sandbox-refresh.sh" "$mounts/refresh.sh"
+    cp "$repo_dir/scripts/fork-sandbox-lib.sh" "$mounts/lib.sh"
     printf '{}' > "$mounts/claude-credentials.json"
     printf '#!/usr/bin/env bash\nexit 0\n' > "$mounts/inbox-hook.sh"
     printf '#!/usr/bin/env bash\nexit 0\n' > "$mounts/stop-guard.sh"
