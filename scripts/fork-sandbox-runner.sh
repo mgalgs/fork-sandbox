@@ -356,10 +356,9 @@ fs_run_leg_split() {
                     "$session_store_dir.new" "$((256 * 1024 * 1024))" \
                     context 2>&1; then
                     rm -rf -- "$session_store_dir"
-                    if mv -- "$session_store_dir.new" "$session_store_dir" \
-                        && [[ -n "${claude_cost_snapshot:-}" ]]; then
-                        printf 'installed\n' > "$claude_cost_snapshot"
-                    fi
+                    mv -- "$session_store_dir.new" "$session_store_dir"
+                    [[ -z "${claude_cost_snapshot:-}" ]] \
+                        || printf 'installed\n' > "$claude_cost_snapshot"
                 else
                     echo "fork-sandbox: the leg's own session-store snapshot was rejected; keeping the store this leg started from" >&2
                     rm -rf -- "$session_store_dir.new"
