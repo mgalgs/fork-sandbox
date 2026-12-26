@@ -7,7 +7,8 @@
 # decision 4's on both backends, a composed `sets` seat always starts from
 # the review target, the gate may pick the start sha, a finalize script's
 # exit 2 gets one cover-only retry and a hold keeps new mail pending until
-# it clears, a dead review leg keeps a composed wake from posting (a
+# it clears, an operator's wake runs a finalize seat's gate advisory for
+# its floor and checkout alone, a dead review leg keeps a composed wake from posting (a
 # preset seat's harvest is unchanged), and seats without the key are
 # untouched -- including
 # the fetch-wait record a re-freeze queues for one beneath a composed wake.
@@ -107,7 +108,10 @@ fi
 if [[ -n "${FS_HOOK_CHECKOUT_FILE:-}" && -f "$CS_OUT/checkout" ]]; then
     cat "$CS_OUT/checkout" > "$FS_HOOK_CHECKOUT_FILE"
 fi
-exit 0
+# $CS_OUT/sleep and $CS_OUT/rc, when present: the advisory-run checks'
+# timeout and verdicts (a gate that ignores FS_HOOK_ADVISORY).
+[[ ! -f "$CS_OUT/sleep" ]] || sleep "$(cat "$CS_OUT/sleep")"
+exit "$(cat "$CS_OUT/rc" 2>/dev/null || echo 0)"
 GATE
 chmod +x "$CS_HOOKS/wake-when.gate"
 
@@ -121,7 +125,8 @@ cs_new_store() {
     export FORK_SANDBOX_MAIL_ROOT
     PM_STATE_DIR="$FORK_SANDBOX_MAIL_ROOT/.postmaster"
     : > "$STUB_ARGV_LOG"
-    rm -f -- "$CS_OUT/calls" "$CS_OUT/size" "$CS_OUT/floor" "$CS_OUT/checkout" "$CS_OUT"/env-*
+    rm -f -- "$CS_OUT/calls" "$CS_OUT/size" "$CS_OUT/floor" "$CS_OUT/checkout" "$CS_OUT"/env-* \
+        "$CS_OUT/rc" "$CS_OUT/sleep"
 }
 # cs_wake <agent> [size-token]: a fresh store, one message to <agent>, one pass.
 cs_wake() {
@@ -168,8 +173,20 @@ printf 'do it\n' > "$work/body.tmp"
 cs_mid="$("$MAIL" send --from '@operator' --to '@pat' --subject 'operator topic' \
     --body "$work/body.tmp" --hops 8 2>/dev/null)"
 once
-check "operator mail: the gate does not run" 0 "$(cs_calls)"
-check "operator mail: the default row runs" "copus1-ropus1" "$(flag_value --pipeline)"
+check "operator mail: a finalize seat's gate runs once, advisory" "1|FS_HOOK_ADVISORY=1" \
+    "$(cs_calls)|$(grep -x 'FS_HOOK_ADVISORY=1' "$CS_OUT/env-pat")"
+check "operator mail: the default row runs, whatever size the gate wrote" "copus1-ropus1" \
+    "$(flag_value --pipeline)"
+contains "operator mail: ... and the event says requested=-" "$(pipeline_events)" \
+    "size=default requested=- spec=copus1-ropus1"
+cs_new_store
+printf 'l' > "$CS_OUT/size"
+"$MAIL" send --from '@operator' --to '@pex' --subject 'operator topic' \
+    --body "$work/body.tmp" --hops 8 >/dev/null 2>&1
+once
+check "operator mail: a seat without finalize runs no gate" 0 "$(cs_calls)"
+check "operator mail: ... and the default row" "copus1-rastra1" "$(flag_value --pipeline)"
+not_contains "operator mail: ... and logs no advisory-gate" "$(cat "$work/once.out")" "advisory-gate"
 
 # ============================================================
 printf '\n== composed seats: spawn args ==\n'
@@ -441,6 +458,133 @@ cs_floor_side="$(git -C "$PROJECT_DIR" -c user.email=test@example.com -c user.na
 cs_start_wake pat "$cs_start" "$cs_floor_side"
 check "start floor: both flags reach the runner as written" "$cs_start $cs_floor_side" \
     "$(flag_value --checkout) $(flag_value --finalize-floor)"
+
+# ============================================================
+printf '\n== composed seats: an operator wake runs the gate advisory ==\n'
+# ============================================================
+
+# An operator's message skips the gate, but a finalize seat's gate runs
+# advisory for its floor and checkout: only those two files count, whatever
+# it exits, and nothing is deferred or skipped off it.
+cs_adv_floor="$(git -C "$PROJECT_DIR" rev-parse HEAD)"
+# cs_op_wake <agent>: a fresh store's operator message to <agent>, one pass;
+# set $CS_OUT's files after cs_new_store (cs_op_wake does not reset them).
+cs_op_wake() {
+    printf 'do it\n' > "$work/body.tmp"
+    cs_mid="$("$MAIL" send --from '@operator' --to "@$1" --subject 'operator topic' \
+        --body "$work/body.tmp" --hops 8 2>/dev/null)"
+    cs_tid="$(thread_of "$cs_mid")"
+    once
+}
+adv_events() { grep -F 'pm advisory-gate ' "$work/once.out" || true; }
+
+cs_new_store
+printf '%s\n' "$cs_adv_floor" > "$CS_OUT/floor"
+printf '%s' "$cs_start" > "$CS_OUT/checkout"
+printf 'l' > "$CS_OUT/size"
+cs_op_wake pat
+check "advisory: the hook ran with FS_HOOK_ADVISORY=1" "FS_HOOK_ADVISORY=1" \
+    "$(grep -x 'FS_HOOK_ADVISORY=1' "$CS_OUT/env-pat")"
+contains "advisory: ... and the same inputs as a gate run" "$(cat "$CS_OUT/env-pat")" \
+    "FS_HOOK_FINALIZE_FLOOR_FILE=$PM_STATE_DIR/wake-gate."
+check "advisory: the floor it wrote is --finalize-floor" "1 $cs_adv_floor" \
+    "$(flag_count --finalize-floor) $(flag_value --finalize-floor)"
+check "advisory: the checkout it wrote is --checkout" "1 $cs_start" \
+    "$(flag_count --checkout) $(flag_value --checkout)"
+check "advisory: its size file is ignored" "copus1-ropus1" "$(flag_value --pipeline)"
+contains "advisory: the pipeline event shows floor and checkout" "$(pipeline_events)" \
+    "size=default requested=- spec=copus1-ropus1 floor=$cs_adv_floor checkout=$cs_start"
+check "advisory: one advisory-gate event" \
+    "pm advisory-gate thread=${cs_tid:0:8} agent=pat rc=0 floor=$cs_adv_floor checkout=$cs_start" \
+    "$(adv_events | sed 's/^.*\(pm advisory-gate \)/\1/')"
+cs_env="$(latest_env_for_agent pat)"
+check "advisory: the run record keeps the floor, checkout and default row" \
+    "$cs_adv_floor $cs_start default" \
+    "$(env_val "$cs_env" FINALIZE_FLOOR) $(env_val "$cs_env" CHECKOUT) $(env_val "$cs_env" PIPELINE_SIZE)"
+export FORK_SANDBOX_POSTMASTER_RETRY_BACKOFF=0,0
+cs_calls_before="$(cs_calls)"
+finish_run pat 1
+once
+: > "$STUB_ARGV_LOG"
+once
+check "advisory: a retry reuses the floor" "$cs_adv_floor" "$(flag_value --finalize-floor)"
+check "advisory: ... and the checkout" "$cs_start" "$(flag_value --checkout)"
+check "advisory: ... without running the hook again" "$cs_calls_before" "$(cs_calls)"
+unset FORK_SANDBOX_POSTMASTER_RETRY_BACKOFF
+
+cs_new_store
+printf '%s\n' "$cs_adv_floor" > "$CS_OUT/floor"
+cs_op_wake pak
+check "advisory (k8s): the floor it wrote is --finalize-floor" "$cs_adv_floor" \
+    "$(flag_value --finalize-floor)"
+check "advisory (k8s): a k8s wake" 1 "$(flag_count --k8s)"
+
+# A gate that ignores FS_HOOK_ADVISORY may defer or skip, or fail: the floor
+# it wrote still counts, and no verdict is acted on.
+for cs_rc in 1 3 7; do
+    cs_new_store
+    printf '%s\n' "$cs_adv_floor" > "$CS_OUT/floor"
+    printf '%s' "$cs_rc" > "$CS_OUT/rc"
+    cs_op_wake pat
+    check "advisory exit $cs_rc: the wake spawns with the floor" "1 $cs_adv_floor" \
+        "$(grep -c -- '----CALL----' "$STUB_ARGV_LOG") $(flag_value --finalize-floor)"
+    contains "advisory exit $cs_rc: the event shows rc and floor" "$(adv_events)" \
+        "agent=pat rc=$cs_rc floor=$cs_adv_floor checkout=-"
+    for cs_ev in "pm defer " "pm skip " "wake-gate-error"; do
+        not_contains "advisory exit $cs_rc: no '$cs_ev' event" "$(cat "$work/once.out")" "$cs_ev"
+    done
+    check "advisory exit $cs_rc: no wake-deferred record" no \
+        "$([[ -e "$PM_STATE_DIR/wake-deferred/$cs_tid" ]] && echo yes || echo no)"
+done
+
+# Nothing written, a failure or a timeout: the wake as without the run.
+cs_new_store
+cs_op_wake pat
+check "advisory, nothing written: no --finalize-floor or --checkout" "0 0" \
+    "$(flag_count --finalize-floor) $(flag_count --checkout)"
+contains "advisory, nothing written: the event says so" "$(adv_events)" \
+    "agent=pat rc=0 floor=- checkout=-"
+check "advisory, nothing written: still the default row" "copus1-ropus1" "$(flag_value --pipeline)"
+cs_new_store
+printf 'abc' > "$CS_OUT/floor"
+printf '9' > "$CS_OUT/rc"
+cs_op_wake pat
+check "advisory, malformed floor and exit 9: no --finalize-floor, a spawn" "0 1" \
+    "$(flag_count --finalize-floor) $(grep -c -- '----CALL----' "$STUB_ARGV_LOG")"
+contains "advisory, malformed floor and exit 9: the event" "$(adv_events)" "rc=9 floor=- checkout=-"
+cs_new_store
+printf '3' > "$CS_OUT/sleep"
+export FORK_SANDBOX_WAKE_GATE_TIMEOUT=1
+cs_op_wake pat
+unset FORK_SANDBOX_WAKE_GATE_TIMEOUT
+check "advisory timeout: the wake spawns, no floor" "1 0" \
+    "$(grep -c -- '----CALL----' "$STUB_ARGV_LOG") $(flag_count --finalize-floor)"
+contains "advisory timeout: the event shows the timeout's status" "$(adv_events)" \
+    "agent=pat rc=124 floor=- checkout=-"
+cs_new_store
+printf '%s\n' "$cs_adv_floor" > "$CS_OUT/floor"
+chmod -x "$CS_HOOKS/wake-when.gate"
+cs_op_wake pat
+chmod +x "$CS_HOOKS/wake-when.gate"
+check "advisory, missing hook: the wake spawns, no floor" "1 0" \
+    "$(grep -c -- '----CALL----' "$STUB_ARGV_LOG") $(flag_count --finalize-floor)"
+contains "advisory, missing hook: the event" "$(adv_events)" "agent=pat rc=missing floor=- checkout=-"
+not_contains "advisory, missing hook: no wake-gate-error" "$(cat "$work/once.out")" "wake-gate-error"
+
+# An admitted wake runs the gate as before: no advisory variable or event.
+cs_new_store
+printf '%s\n' "$cs_adv_floor" > "$CS_OUT/floor"
+cs_mid="$(send_msg '@carol' '@pat' 'admitted topic' 'fold it' 8)"
+once
+not_contains "admitted: the gate gets no FS_HOOK_ADVISORY" "$(cat "$CS_OUT/env-pat")" "FS_HOOK_ADVISORY"
+check "admitted: no advisory-gate event" "" "$(adv_events)"
+check "admitted: the floor as before" "$cs_adv_floor" "$(flag_value --finalize-floor)"
+cs_new_store
+printf '%s\n' "$cs_adv_floor" > "$CS_OUT/floor"
+printf '1' > "$CS_OUT/rc"
+send_msg '@carol' '@pat' 'admitted topic' 'fold it' 8 >/dev/null
+once
+check "admitted: a defer still defers" 0 "$(grep -c -- '----CALL----' "$STUB_ARGV_LOG")"
 
 # ============================================================
 printf '\n== composed seats: seats without pipelines are unchanged ==\n'
