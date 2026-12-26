@@ -552,15 +552,22 @@ cs_op_wake pat
 check "advisory, malformed floor and exit 9: no --finalize-floor, a spawn" "0 1" \
     "$(flag_count --finalize-floor) $(grep -c -- '----CALL----' "$STUB_ARGV_LOG")"
 contains "advisory, malformed floor and exit 9: the event" "$(adv_events)" "rc=9 floor=- checkout=-"
+# The stub writes its files before it sleeps: a timed-out run's floor and
+# checkout are discarded all the same, and nothing is kept for a retry.
 cs_new_store
+printf '%s\n' "$cs_adv_floor" > "$CS_OUT/floor"
+printf '%s' "$cs_start" > "$CS_OUT/checkout"
 printf '3' > "$CS_OUT/sleep"
 export FORK_SANDBOX_WAKE_GATE_TIMEOUT=1
 cs_op_wake pat
 unset FORK_SANDBOX_WAKE_GATE_TIMEOUT
-check "advisory timeout: the wake spawns, no floor" "1 0" \
-    "$(grep -c -- '----CALL----' "$STUB_ARGV_LOG") $(flag_count --finalize-floor)"
+check "advisory timeout: the wake spawns, no floor or checkout" "1 0 0" \
+    "$(grep -c -- '----CALL----' "$STUB_ARGV_LOG") $(flag_count --finalize-floor) $(flag_count --checkout)"
 contains "advisory timeout: the event shows the timeout's status" "$(adv_events)" \
     "agent=pat rc=124 floor=- checkout=-"
+cs_env="$(latest_env_for_agent pat)"
+check "advisory timeout: the run record keeps no floor or checkout" "|" \
+    "$(env_val "$cs_env" FINALIZE_FLOOR)|$(env_val "$cs_env" CHECKOUT)"
 cs_new_store
 printf '%s\n' "$cs_adv_floor" > "$CS_OUT/floor"
 chmod -x "$CS_HOOKS/wake-when.gate"

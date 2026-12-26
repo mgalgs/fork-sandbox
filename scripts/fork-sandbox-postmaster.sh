@@ -5775,7 +5775,7 @@ pm_message_is_operator() {
 # back to the base and refuses a series whose fixups target earlier
 # commits. Only its floor and checkout files are read, whatever it exits;
 # its verdict and size file are ignored and nothing is deferred, skipped or
-# recorded off it. One `advisory-gate` event per run; every failure leaves
+# recorded off it; a timed-out run's files are discarded too. One `advisory-gate` event per run; every failure leaves
 # the wake as it would be without the run (no floor, no checkout).
 pm_wake_gate() {
     local agent="$1" tid="$2" mid="$3" suffix="$4" has_pipelines="${5:-}" has_finalize="${6:-}"
@@ -5833,8 +5833,14 @@ pm_wake_gate() {
     if [[ -n "$advisory" ]]; then
         # Whatever it exited: a gate that ignores FS_HOOK_ADVISORY may still
         # defer or skip, and the floor it wrote on the way is still good.
-        PM_GATE_CHECKOUT_TOKEN="$(pm_gate_token "$ctx/checkout")"
-        PM_GATE_FLOOR_TOKEN="$(pm_gate_token "$ctx/finalize-floor")"
+        # A timeout (124, or 137 once --kill-after fires) is the exception:
+        # the run never finished, so whatever it wrote first is discarded.
+        case "$rc" in
+            124|137) ;;
+            *)
+                PM_GATE_CHECKOUT_TOKEN="$(pm_gate_token "$ctx/checkout")"
+                PM_GATE_FLOOR_TOKEN="$(pm_gate_token "$ctx/finalize-floor")" ;;
+        esac
         rm -rf -- "$ctx"
         pm_advisory_gate_event "$tid" "$agent" "$rc" "$PM_GATE_FLOOR_TOKEN" "$PM_GATE_CHECKOUT_TOKEN"
         pm_rt_lap gate-verdict
