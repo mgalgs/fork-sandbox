@@ -9,6 +9,7 @@
 #        fork-sandbox-fleet.sh resolve-budget-reserve
 #        fork-sandbox-fleet.sh expand <addr>[,<addr>...]
 #        fork-sandbox-fleet.sh roster
+#        fork-sandbox-fleet.sh members
 #        fork-sandbox-fleet.sh teardown <agent> [--thread <id>]
 #        fork-sandbox-fleet.sh teardown --all
 #
@@ -237,6 +238,13 @@
 #                  because it is NOT one of those: a handler seat can set
 #                  it, and it genuinely governs whether that handler wakes
 #                  on a Cc.
+#   members        Every name `resolve <name>` succeeds for, one per line,
+#                  sorted: fleet.yaml agents and bare <name>.md personas,
+#                  each kept only if resolve accepts it. One process and
+#                  one parse, so a caller testing many names (the
+#                  postmaster asking whether a sender is a fleet agent)
+#                  builds a set once instead of running resolve per name.
+#                  A name not printed is one resolve would refuse.
 #   teardown <agent> [--thread <id>]
 #   teardown --all
 #                  Destroy persistent (thread, agent) seat state: the
@@ -798,6 +806,30 @@ cmd_resolve() {
     resolve_with_dump "$dump" "$name"
 }
 
+# The candidates are every name resolve could accept -- one declared as an
+# agent in the dump, or one with a <name>.md persona (the only two ways
+# resolve_with_dump succeeds) -- and each is then put through
+# resolve_with_dump itself, in a subshell, so the set is resolve's answer
+# by construction rather than a re-derivation of its rules.
+cmd_members() {
+    local dump; dump="$(fleet_dump)"
+    local -A cand=()
+    local n f
+    while IFS= read -r n; do
+        [[ -n "$n" ]] && cand["$n"]=1
+    done < <(awk -F'\t' '$1=="agent"{print $2}' <<< "$dump")
+    for f in "$PERSONAS_DIR"/*.md; do
+        [[ -e "$f" ]] || continue
+        n="$(basename "$f" .md)"
+        [[ -n "$n" ]] && cand["$n"]=1
+    done
+    for n in "${!cand[@]}"; do
+        if ( resolve_with_dump "$dump" "$n" ) >/dev/null 2>&1; then
+            printf '%s\n' "$n"
+        fi
+    done | LC_ALL=C sort
+}
+
 # resolve_with_dump does the unknown-agent refusal and leaves the fleet_*
 # globals of this agent behind (fleet_read_agent); only on-failure is kept.
 cmd_resolve_on_failure() {
@@ -1215,6 +1247,7 @@ case "${1-}" in
     resolve-budget-reserve) shift; cmd_resolve_budget_reserve "$@" ;;
     expand) shift; cmd_expand "$@" ;;
     roster) shift; cmd_roster "$@" ;;
+    members) shift; cmd_members "$@" ;;
     teardown) shift; cmd_teardown "$@" ;;
     "")
         usage >&2

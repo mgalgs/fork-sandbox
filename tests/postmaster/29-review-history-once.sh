@@ -10,7 +10,9 @@
 #
 # Most checks source the postmaster and call the function directly, with
 # FLEET pointed at a wrapper around the real fleet script that logs every
-# `resolve`, so "computed once" is counted, not inferred. A frozen copy of
+# `resolve` and `members`, and `git` wrapped to log every branch-name check
+# (one per well-formed non-fleet upstream head, per walk of the thread), so
+# "computed once" is counted, not inferred. A frozen copy of
 # the per-seat implementation this replaced is the reference the new list
 # must equal, ref for ref, on a thread with review-target versions and
 # upstream-head messages from both fleet and non-fleet senders. The last
@@ -165,24 +167,34 @@ old_pm_review_history_add() {
 }
 OLD
 
-# The real fleet script behind a wrapper that logs each resolve's name.
+# The real fleet script behind a wrapper that logs each resolve's name and
+# each members call (as "members").
 RH_RESOLVE_LOG="$work/resolve.log"
+RH_MEMBERS_LOG="$work/members.log"
+RH_WALK_LOG="$work/walk.log"
 cat > "$work/fleet-wrap" <<EOF2
 #!/usr/bin/env bash
 [[ "\${1-}" != resolve ]] || printf '%s\n' "\${2-}" >> "$RH_RESOLVE_LOG"
+[[ "\${1-}" != members ]] || printf 'members\n' >> "$RH_MEMBERS_LOG"
 exec "$FLEET" "\$@"
 EOF2
 chmod +x "$work/fleet-wrap"
 
 # rh_run <mail-root> <script>: runs bash <script> with the postmaster and
-# the reference sourced, FLEET wrapped, events on; prints its stdout.
+# the reference sourced, FLEET wrapped, git's `check-ref-format` (a walk
+# step: once per well-formed non-fleet head per walk) logged, events on;
+# prints its stdout.
 rh_run() {
     local root="$1" script="$2"
     : > "$RH_RESOLVE_LOG"
+    : > "$RH_MEMBERS_LOG"
+    : > "$RH_WALK_LOG"
     FORK_SANDBOX_MAIL_ROOT="$root" bash -c '
         source "$1"; source "$2"
         FLEET="$3"; PM_EVENTS_ENABLED=1
-        eval "$4"' _ "$postmaster" "$work/old-refs.sh" "$work/fleet-wrap" "$script"
+        rh_walk_log="$5"
+        git() { [[ "${1-}" != check-ref-format ]] || printf "%s\n" "${3-}" >> "$rh_walk_log"; command git "$@"; }
+        eval "$4"' _ "$postmaster" "$work/old-refs.sh" "$work/fleet-wrap" "$script" "$RH_WALK_LOG"
 }
 
 rh_tid="eeee0000-0000-4000-8000-000000000001"
@@ -229,8 +241,10 @@ rh_out="$(rh_run "$RH_ROOT" '
         pm_review_history_refs "'"$RH_PROJ8"'" "'"$rh_tid"'" l
         printf "SEAT%s %s\n" "$s" "${l[*]}"
     done')"
-check "once: eight seats resolve each distinct upstream-head sender once" \
-    "ci-demo ci-other ken" "$(sort "$RH_RESOLVE_LOG" | tr '\n' ' ' | sed 's/ $//')"
+check "once: eight seats walk the thread once (one check per well-formed non-fleet head)" \
+    "feature/a feature/b feature/gone feature/late" "$(tr '\n' ' ' < "$RH_WALK_LOG" | sed 's/ $//')"
+check "once: fleet membership comes from one members call" 1 "$(wc -l < "$RH_MEMBERS_LOG")"
+check "once: and no resolve at all" 0 "$(wc -l < "$RH_RESOLVE_LOG")"
 check "once: every seat gets the same list" 1 \
     "$(sed -n 's/^SEAT[0-9] //p' <<< "$rh_out" | sort -u | wc -l)"
 check "once: the same list as the reference" "$(tr '\n' ' ' <<< "$rh_old" | sed 's/ $//')" \
@@ -243,6 +257,7 @@ check "once: as two distinct refs" 2 \
 rh_run "$RH_ROOT" '
     for s in 1 2 3 4 5 6 7 8; do old_pm_review_history_refs "'"$RH_PROJ8"'" "'"$rh_tid"'" l; done' >/dev/null
 check "once: (the per-seat code resolved 6 heads x 8 seats)" 48 "$(wc -l < "$RH_RESOLVE_LOG")"
+check "once: (and walked the thread 8 times, 4 checks each)" 32 "$(wc -l < "$RH_WALK_LOG")"
 
 rh_out="$(rh_run "$RH_ROOT" '
     pm_review_history_refs "'"$RH_PROJ8"'" "'"$rh_tid"'" l
@@ -252,7 +267,8 @@ rh_out="$(rh_run "$RH_ROOT" '
     pm_review_history_refs "'"$RH_PROJ8"'" "'"$rh_tid"'" l')"
 check "once: a new pass reports the missing heads again, once each" 4 \
     "$(grep -c "^pm review-history-missing thread=$rh_short ref=head-" <<< "$rh_out")"
-check "once: and resolves afresh, once per sender" 6 "$(wc -l < "$RH_RESOLVE_LOG")"
+check "once: and walks the thread afresh, once" 8 "$(wc -l < "$RH_WALK_LOG")"
+check "once: and builds the fleet set afresh, once" 2 "$(wc -l < "$RH_MEMBERS_LOG")"
 
 # ============================================================
 printf '\n== review history: what invalidates the cached list ==\n'
@@ -298,6 +314,108 @@ check "invalidate: the final list is the reference's on the same state" \
     "$(sed -n 's/^REF //p' <<< "$rh_out")" "$rh_E"
 
 # ============================================================
+printf '\n== review history: senders, a missing From, a failed pin ==\n'
+# ============================================================
+
+# rh_msg <dir> <n> <from-or-empty> <header-line>...: one message file; an
+# empty <from> writes no From header at all.
+rh_msg() {
+    local dir="$1" n="$2" from="$3"
+    shift 3
+    mkdir -p -- "$dir"
+    local mid
+    mid="$(printf 'abcd%04x-0000-4000-8000-%012x' "$n" "$n")"
+    {
+        printf 'Message-ID: %s\n' "$mid"
+        [[ -z "$from" ]] || printf 'From: %s\n' "$from"
+        printf '%s\n' "$@"
+        printf 'Subject: rh\n\nbody\n'
+    } > "$dir/$(printf '%03d' "$n")-$mid.msg"
+}
+
+# Eight upstream heads from eight distinct non-fleet senders: the fleet is
+# still asked once, so the subprocess count does not follow the senders.
+rh_tid4="eeee0000-0000-4000-8000-000000000004"
+new_scratch_root RH_ROOT4
+for i in 1 2 3 4 5 6 7 8; do
+    rh_msg "$RH_ROOT4/threads/$rh_tid4" "$i" "@ext-$i" "X-Upstream-Head: feature/s$i $sha_ha"
+done
+rh_out="$(rh_run "$RH_ROOT4" '
+    for s in 1 2 3; do pm_review_history_refs "'"$RH_PROJ8"'" "'"$rh_tid4"'" l; done
+    printf "N %s\n" "${#l[@]}"')"
+check "senders: eight distinct senders cost one members call" 1 "$(wc -l < "$RH_MEMBERS_LOG")"
+check "senders: and no resolve" 0 "$(wc -l < "$RH_RESOLVE_LOG")"
+check "senders: all eight heads are handed out" "N 8" "$(grep '^N ' <<< "$rh_out")"
+
+# A stored upstream-head message with no From header: resolve refuses an
+# empty name, so it counted as non-fleet; it must not abort the walk.
+rh_tid5="eeee0000-0000-4000-8000-000000000005"
+new_scratch_root RH_ROOT5
+rh_msg "$RH_ROOT5/threads/$rh_tid5" 1 "@carol" "To: @karen"
+rh_msg "$RH_ROOT5/threads/$rh_tid5" 2 "" "X-Upstream-Head: feature/nofrom $sha_ha"
+rh_msg "$RH_ROOT5/threads/$rh_tid5" 3 "@ken" "X-Upstream-Head: feature/k $sha_hk"
+new_root RH_PROJ5
+git clone -q --mirror "$RH_PROJ" "$RH_PROJ5"
+rh_out="$(rh_run "$RH_ROOT5" '
+    pm_review_history_refs "'"$RH_PROJ5"'" "'"$rh_tid5"'" n
+    printf "NEW %s\n" "${n[*]}"
+    old_pm_review_history_refs "'"$RH_PROJ5"'" "'"$rh_tid5"'" o
+    printf "OLD %s\n" "${o[*]}"
+    echo DONE' 2>&1)"
+contains "no From: the walk completes" "$rh_out" "DONE"
+not_contains "no From: no bad array subscript" "$rh_out" "bad array subscript"
+check "no From: the list is the per-seat code's" \
+    "$(sed -n 's/^OLD //p' <<< "$rh_out")" "$(sed -n 's/^NEW //p' <<< "$rh_out")"
+contains "no From: the sender-less head is handed out, as before" "$rh_out" "=$sha_ha"
+
+# Should `fleet members` fail, membership falls back to resolve, once per
+# distinct name: the same list either way.
+cat > "$work/fleet-nomembers" <<EOF2
+#!/usr/bin/env bash
+[[ "\${1-}" != members ]] || exit 1
+exec "$work/fleet-wrap" "\$@"
+EOF2
+chmod +x "$work/fleet-nomembers"
+rh_out="$(rh_run "$RH_ROOT" '
+    FLEET="'"$work/fleet-nomembers"'"
+    for s in 1 2 3; do pm_review_history_refs "'"$RH_PROJ8"'" "'"$rh_tid"'" l; done
+    printf "L %s\n" "${l[*]}"')"
+check "fallback: without members, the same list" "$(tr '\n' ' ' <<< "$rh_old" | sed 's/ $//')" \
+    "$(sed -n 's/^L //p' <<< "$rh_out")"
+check "fallback: one resolve per distinct sender" \
+    "ci-demo ci-other ken" "$(sort "$RH_RESOLVE_LOG" | tr '\n' ' ' | sed 's/ $//')"
+
+# A pin whose creation fails (a held ref lock) is retried by the next seat
+# even though that seat reuses the cached list: version 1 was re-frozen at
+# B (the state file) after being stamped at A, the first seat's pin of B
+# fails, the lock clears, the second seat must pin B, so that once version
+# 2 arrives review-v1 is B -- what the per-seat code would hand out.
+rh_tid6="eeee0000-0000-4000-8000-000000000006"
+new_scratch_root RH_ROOT6
+rh_msg "$RH_ROOT6/threads/$rh_tid6" 1 "@carol" "X-Review-Target-Set: rh-branch $sha_v1" "X-Version: 1"
+mkdir -p "$RH_ROOT6/.postmaster/review-target"
+rh_rt6="$RH_ROOT6/.postmaster/review-target/$rh_tid6.env"
+printf 'BRANCH=rh-branch\nSHA=%s\nVERSION=1\nSET_BY=@ken\nSET_AT=0\n' "$sha_hb" > "$rh_rt6"
+new_root RH_PROJ6
+git clone -q --mirror "$RH_PROJ" "$RH_PROJ6"
+rh_lock="$RH_PROJ6/refs/fork-sandbox/review/$rh_tid6/review-v1.lock"
+rh_out="$(rh_run "$RH_ROOT6" '
+    p="'"$RH_PROJ6"'" t="'"$rh_tid6"'"
+    mkdir -p -- "'"${rh_lock%/*}"'"; : > "'"$rh_lock"'"
+    pm_review_history_refs "$p" "$t" l
+    git -C "$p" rev-parse --verify --quiet "refs/fork-sandbox/review/$t/review-v1" >/dev/null && echo PINNED-UNDER-LOCK
+    rm -f -- "'"$rh_lock"'"
+    pm_review_history_refs "$p" "$t" l
+    sed -i "s/^VERSION=1$/VERSION=2/; s/^SHA=.*/SHA='"$sha_v2"'/" "'"$rh_rt6"'"
+    pm_review_history_refs "$p" "$t" l
+    printf "L %s\n" "${l[*]}"' 2>&1)"
+not_contains "pin: the lock really blocked the first pin" "$rh_out" "PINNED-UNDER-LOCK"
+check "pin: a cache-hit seat retries the failed pin" "$sha_hb" \
+    "$(git -C "$RH_PROJ6" rev-parse "refs/fork-sandbox/review/$rh_tid6/review-v1" 2>&1)"
+check "pin: and the next version hands out the re-frozen sha, not the stamp" \
+    "L review-v1=$sha_hb" "$(grep '^L ' <<< "$rh_out")"
+
+# ============================================================
 printf '\n== review history: a ~300-message thread, eight seats (timing) ==\n'
 # ============================================================
 
@@ -321,6 +439,15 @@ ok "timing: 305 messages, 8 seats: $(sed -n 's/^TIME //p' <<< "$rh_out")"
 printf '\n== review history: two k8s seats woken by one message, one pass ==\n'
 # ============================================================
 
+# The suite's isolated k8s wake (lib.sh's k8s_wake_fixture: a copied wake
+# script, a stub cluster script, a wake root inside the fixture), run inline
+# so both seats finish inside the pass, with no tmux and nothing written
+# outside the fixture.
+export FORK_SANDBOX_POSTMASTER_K8S_DETACH=inline
+new_root RH_K8S_CONFIG_DIR
+export FORK_SANDBOX_CONFIG_DIR="$RH_K8S_CONFIG_DIR"
+k8s_wake_fixture
+export FORK_SANDBOX_POSTMASTER_K8S="$K8S_WAKE_BIN/fork-sandbox-k8s.sh"
 new_scratch_root FORK_SANDBOX_MAIL_ROOT
 export FORK_SANDBOX_MAIL_ROOT
 rh_head_sha="$(uh_commit feature/rh-int)"

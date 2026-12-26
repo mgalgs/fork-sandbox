@@ -1704,6 +1704,39 @@ contains "roster: lists a persona-only agent with no fleet.yaml entry" "$roster_
 contains "roster: resolves the persona-only agent's harness" "$roster_loner" "harness=codex"
 rm -f "$FORK_SANDBOX_PERSONAS_DIR/drifter.md"
 
+printf '\n== members: exactly the names resolve accepts ==\n'
+
+# members is the postmaster's fleet-membership set: it must agree with
+# resolve name for name, including a persona-only agent, and leave out a
+# list name and an invalid persona file name that resolve would refuse.
+cat > "$FORK_SANDBOX_PERSONAS_DIR/drifter.md" <<'EOF2'
+---
+harness: codex
+---
+EOF2
+: > "$FORK_SANDBOX_PERSONAS_DIR/Not_A_Name.md"
+members_out="$("$fleet" members 2>&1)"; members_rc=$?
+check "members: exits 0 on the fixture" "0" "$members_rc"
+contains "members: lists a fleet.yaml agent" "$members_out" "riffler"
+contains "members: lists a persona-only agent" "$members_out" "drifter"
+members_agree=1
+for m in $members_out; do
+    "$fleet" resolve "$m" >/dev/null 2>&1 || { members_agree=0; printf '  resolve refuses member %s\n' "$m"; }
+done
+check "members: resolve accepts every listed name" "1" "$members_agree"
+members_extra=""
+for m in jam-band Not_A_Name nobody-here; do
+    if "$fleet" resolve "$m" >/dev/null 2>&1; then
+        grep -qx -- "$m" <<< "$members_out" || members_extra+="$m "
+    else
+        ! grep -qx -- "$m" <<< "$members_out" || members_extra+="$m "
+    fi
+done
+check "members: a name resolve refuses is absent, one it accepts is present" "" "$members_extra"
+check "members: one name per line, sorted, no duplicates" \
+    "$(LC_ALL=C sort -u <<< "$members_out")" "$members_out"
+rm -f "$FORK_SANDBOX_PERSONAS_DIR/drifter.md" "$FORK_SANDBOX_PERSONAS_DIR/Not_A_Name.md"
+
 printf '\n== roster shows wake-on-cc on a handler seat ==\n'
 
 # wake-on-cc is NOT in LLM_ONLY_FIELDS -- a handler seat can set it, and it

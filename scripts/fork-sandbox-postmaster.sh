@@ -4362,7 +4362,8 @@ pm_target_sha_present() {
 # added or removed or a version bump recomputes it. A sha that was missing
 # when the list was built is re-checked on every reuse; if the repo holds
 # it now, the list is recomputed, so a seat never gets a stale list. A
-# missing ref is reported once per (thread, ref) per pass. The caches are
+# missing ref is reported once per (thread, ref) per pass, and a pin that
+# failed to be created is retried on every reuse. The caches are
 # dropped at the start of every deliver pass (pm_review_history_reset).
 pm_review_history_refs() {
     local project="$1" tid="$2"
@@ -4388,6 +4389,18 @@ pm_review_history_refs() {
             fi
         done
         if (( fresh )); then
+            # A pin that failed to be created (a ref lock, say) is retried
+            # by every seat, as when each seat walked the thread itself:
+            # a later version must find what this one was reviewed at.
+            if [[ -n "${PM_RH_CACHE_UNPINNED["$tid"]}" ]]; then
+                local rh_unpinned="" u_name u_sha
+                while read -r u_name u_sha; do
+                    [[ -n "$u_name" ]] || continue
+                    pm_review_history_pin "$project" "$tid" "$u_name" "$u_sha" \
+                        || rh_unpinned+="$u_name $u_sha"$'\n'
+                done <<< "${PM_RH_CACHE_UNPINNED["$tid"]}"
+                PM_RH_CACHE_UNPINNED["$tid"]="$rh_unpinned"
+            fi
             [[ -z "${PM_RH_CACHE_VAL["$tid"]}" ]] \
                 || mapfile -t out_ref <<< "${PM_RH_CACHE_VAL["$tid"]%$'\n'}"
             return 0
@@ -4396,11 +4409,15 @@ pm_review_history_refs() {
     # Shas found missing on this computation (pm_review_history_add and the
     # current-target pin append to it), re-checked by the reuse above.
     local rh_missing=""
+    # Pins whose creation failed (pm_review_history_pin returned 1), as
+    # "name sha" lines; a cache hit retries them.
+    local rh_unpinned=""
     # The current target is pinned too (so a later version finds it) but
     # not handed out. From the state file, not its message: a version
     # re-frozen after a force-push (ORPHANED TARGET) has no message.
     if [[ -n "$current" && -n "$project" ]]; then
-        pm_review_history_pin "$project" "$tid" "review-v$current" "$rt_sha"
+        pm_review_history_pin "$project" "$tid" "review-v$current" "$rt_sha" \
+            || rh_unpinned+="review-v$current $rt_sha"$'\n'
         [[ ! "$rt_sha" =~ ^[0-9a-f]{40}$ ]] \
             || git -C "$project" cat-file -e "$rt_sha^{commit}" 2>/dev/null \
             || rh_missing+="$rt_sha "
@@ -4456,6 +4473,7 @@ pm_review_history_refs() {
     done
     PM_RH_CACHE_KEY["$tid"]="$key"
     PM_RH_CACHE_MISS["$tid"]="$rh_missing"
+    PM_RH_CACHE_UNPINNED["$tid"]="$rh_unpinned"
     local joined=""
     (( ${#out_ref[@]} == 0 )) || printf -v joined '%s\n' "${out_ref[@]}"
     PM_RH_CACHE_VAL["$tid"]="$joined"
@@ -4464,21 +4482,41 @@ pm_review_history_refs() {
 # Per-pass state of pm_review_history_refs: the cached list per thread with
 # its key and the shas it found missing, the (thread, ref) pairs already
 # reported missing, and pm_fleet_member's answers.
-declare -gA PM_RH_CACHE_KEY=() PM_RH_CACHE_VAL=() PM_RH_CACHE_MISS=() PM_RH_MISSING_SENT=() PM_FLEET_MEMBER=()
+declare -gA PM_RH_CACHE_KEY=() PM_RH_CACHE_VAL=() PM_RH_CACHE_MISS=() PM_RH_CACHE_UNPINNED=() PM_RH_MISSING_SENT=() PM_FLEET_MEMBER=()
+declare -g PM_FLEET_SET=
 
 # Drops that state; called at the start of every deliver pass, so a pass
 # never reuses an answer (or suppresses an event) from the one before.
 pm_review_history_reset() {
-    PM_RH_CACHE_KEY=() PM_RH_CACHE_VAL=() PM_RH_CACHE_MISS=() PM_RH_MISSING_SENT=() PM_FLEET_MEMBER=()
+    PM_RH_CACHE_KEY=() PM_RH_CACHE_VAL=() PM_RH_CACHE_MISS=() PM_RH_CACHE_UNPINNED=() PM_RH_MISSING_SENT=() PM_FLEET_MEMBER=()
+    PM_FLEET_SET=""
 }
 
 # Succeeds when <name> is a fleet agent, i.e. exactly when `fleet resolve
-# <name>` succeeds -- that is the call it makes, once per distinct name per
-# pass, remembering the answer. A thread's upstream-head messages come from
-# a handful of senders, so a pass spends a few resolves, not one per
-# message per seat.
+# <name>` would succeed. The first call in a pass runs `fleet members` once
+# (every name resolve accepts) and every later answer is a lookup in that
+# set, so the subprocess count does not grow with the number of senders.
+# Should `members` fail, it falls back to one resolve per distinct name per
+# pass, remembering each answer. An empty name is never a member (resolve
+# refuses it) and is not looked up: an empty assoc subscript is an error.
 pm_fleet_member() {
     local name="$1"
+    [[ -n "$name" ]] || return 1
+    if [[ -z "$PM_FLEET_SET" ]]; then
+        local members m
+        if members="$("$FLEET" members 2>/dev/null)"; then
+            PM_FLEET_SET="set"
+            while IFS= read -r m; do
+                [[ -z "$m" ]] || PM_FLEET_MEMBER["$m"]=1
+            done <<< "$members"
+        else
+            PM_FLEET_SET="fallback"
+        fi
+    fi
+    if [[ "$PM_FLEET_SET" == set ]]; then
+        [[ -n "${PM_FLEET_MEMBER["$name"]+set}" ]]
+        return
+    fi
     if [[ -z "${PM_FLEET_MEMBER["$name"]+set}" ]]; then
         if "$FLEET" resolve "$name" >/dev/null 2>&1; then
             PM_FLEET_MEMBER["$name"]=1
@@ -4508,12 +4546,15 @@ pm_review_history_add() {
         fi
         return 0
     fi
-    pm_review_history_pin "$project" "$tid" "$name" "$sha"
+    pm_review_history_pin "$project" "$tid" "$name" "$sha" \
+        || rh_unpinned+="$name $sha"$'\n'
     list_ref+=("$name=$sha")
 }
 
 # Pins <sha> under refs/fork-sandbox/review/<tid>/<name> when the project
-# repo holds it and no pin exists yet; never moves an existing pin.
+# repo holds it and no pin exists yet; never moves an existing pin. Fails
+# only when the pin should exist and creating it failed (a ref lock, say),
+# so pm_review_history_refs can retry it on a cached reuse.
 pm_review_history_pin() {
     local project="$1" tid="$2" name="$3" sha="$4"
     local pin="refs/fork-sandbox/review/$tid/$name"
@@ -4521,7 +4562,7 @@ pm_review_history_pin() {
     [[ -n "$project" ]] || return 0
     git -C "$project" cat-file -e "$sha^{commit}" 2>/dev/null || return 0
     git -C "$project" rev-parse --verify --quiet "$pin" >/dev/null 2>&1 \
-        || git -C "$project" update-ref "$pin" "$sha" "" 2>/dev/null || true
+        || git -C "$project" update-ref "$pin" "$sha" "" 2>/dev/null
 }
 
 # Atomic tmp+mv write of one pending fetch-miss record (see FETCH MISS in the
@@ -7736,7 +7777,7 @@ pm_harvest_one_file() {
         # Pin the announced version now, not at some later wake: if the
         # reply wakes no k8s seat the branch could be replaced and gc'd
         # before any wake pinned it.
-        pm_review_history_pin "$project" "$tid" "review-v$rt_write_version" "$rt_write_sha"
+        pm_review_history_pin "$project" "$tid" "review-v$rt_write_version" "$rt_write_sha" || true
         if ! pm_write_review_target "$tid" "$rt_write_branch" "$rt_write_sha" "$rt_write_version" "@$agent"; then
             pm_flag "$tid" "review target not recorded after posting"
         fi
