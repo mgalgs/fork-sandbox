@@ -376,6 +376,10 @@
 # possible for a thread older than this feature) is skipped with a
 # `review-history-missing` event; the wake goes ahead without it. A thread
 # with no review target and no upstream-head messages gets nothing new.
+# The list is computed once per thread per deliver pass and shared by every
+# seat the pass wakes there (recomputed if a message is added or removed,
+# the review target's VERSION or SHA changes, or a missing sha turns up),
+# so a missing ref is reported once per pass, not once per seat.
 #
 # A `sets` seat's `Version:` reply whose wake branch did not come back is
 # normally flagged; but when the thread's upstream-head file records exactly
@@ -4348,26 +4352,81 @@ pm_target_sha_present() {
 # it. A sha the repo does not hold is skipped with a review-history-missing
 # event: no fetch is attempted here (pm_fetch_wait_gate already fetched
 # every sha that was ever current), and the wake never fails over it.
+#
+# Computed once per thread per pass, not once per seat: every seat a pass
+# wakes on the thread gets the same answer, and on a long thread the walk
+# (and, before, a `fleet resolve` per upstream-head message) was most of
+# the route stage. The cached list is reused only while its key still
+# matches: the project, the review-target file's VERSION and SHA, and the
+# thread's exact set of message files (one glob, no fork), so a message
+# added or removed or a version bump recomputes it. A sha that was missing
+# when the list was built is re-checked on every reuse; if the repo holds
+# it now, the list is recomputed, so a seat never gets a stale list. A
+# missing ref is reported once per (thread, ref) per pass. The caches are
+# dropped at the start of every deliver pass (pm_review_history_reset).
 pm_review_history_refs() {
     local project="$1" tid="$2"
     local -n out_ref="$3"
-    # shellcheck disable=SC2034  # filled through the nameref by pm_review_history_add
     out_ref=()
-    local rt_file="$MAIL_ROOT/.postmaster/review-target/$tid.env" current=""
-    [[ -f "$rt_file" ]] && current="$(fs_pm_env_get "$rt_file" VERSION)"
+    local rt_file="$MAIL_ROOT/.postmaster/review-target/$tid.env" current="" rt_sha=""
+    if [[ -f "$rt_file" ]]; then
+        fs_pm_env_read current "$rt_file" VERSION
+        fs_pm_env_read rt_sha "$rt_file" SHA
+    fi
     [[ "$current" =~ ^[0-9]+$ ]] || current=""
+    local -a files=("$MAIL_ROOT/threads/$tid"/*.msg)
+    [[ -e "${files[0]}" ]] || files=()
+    local key f miss
+    printf -v key '%s\n%s\n%s\n' "$project" "$current" "$rt_sha"
+    for f in "${files[@]}"; do key+="${f##*/}/"; done
+    if [[ -n "${PM_RH_CACHE_KEY["$tid"]+set}" && "${PM_RH_CACHE_KEY["$tid"]}" == "$key" ]]; then
+        local fresh=1
+        for miss in ${PM_RH_CACHE_MISS["$tid"]}; do
+            if git -C "$project" cat-file -e "$miss^{commit}" 2>/dev/null; then
+                fresh=0
+                break
+            fi
+        done
+        if (( fresh )); then
+            [[ -z "${PM_RH_CACHE_VAL["$tid"]}" ]] \
+                || mapfile -t out_ref <<< "${PM_RH_CACHE_VAL["$tid"]%$'\n'}"
+            return 0
+        fi
+    fi
+    # Shas found missing on this computation (pm_review_history_add and the
+    # current-target pin append to it), re-checked by the reuse above.
+    local rh_missing=""
     # The current target is pinned too (so a later version finds it) but
     # not handed out. From the state file, not its message: a version
     # re-frozen after a force-push (ORPHANED TARGET) has no message.
-    [[ -z "$current" ]] \
-        || pm_review_history_pin "$project" "$tid" "review-v$current" "$(fs_pm_env_get "$rt_file" SHA)"
+    if [[ -n "$current" && -n "$project" ]]; then
+        pm_review_history_pin "$project" "$tid" "review-v$current" "$rt_sha"
+        [[ ! "$rt_sha" =~ ^[0-9a-f]{40}$ ]] \
+            || git -C "$project" cat-file -e "$rt_sha^{commit}" 2>/dev/null \
+            || rh_missing+="$rt_sha "
+    fi
     local -A seen=()
-    local f set_value version value from sha name branch pinned
-    for f in "$MAIL_ROOT/threads/$tid"/*.msg; do
-        [[ -e "$f" ]] || continue
+    local -a heads=()
+    local line h_set h_version h_head h_from h_mid g_set g_version g_head g_from g_mid set_value version value from sha name branch pinned
+    # One read of each message's header block (the first occurrence of a
+    # header wins, as in pm_header), no fork. Review versions are added in
+    # this walk; heads are collected and added after it, so every
+    # review-v<N> precedes every head-<id>.
+    for f in "${files[@]}"; do
+        h_set="" h_version="" h_head="" h_from="" h_mid=""
+        g_set=0 g_version=0 g_head=0 g_from=0 g_mid=0
+        while IFS= read -r line; do
+            [[ -z "$line" ]] && break
+            case "$line" in
+                X-Review-Target-Set:*) (( g_set )) || { g_set=1; h_set="${line#X-Review-Target-Set: }"; } ;;
+                X-Version:*) (( g_version )) || { g_version=1; h_version="${line#X-Version: }"; } ;;
+                X-Upstream-Head:*) (( g_head )) || { g_head=1; h_head="${line#X-Upstream-Head: }"; } ;;
+                From:*) (( g_from )) || { g_from=1; h_from="${line#From: }"; } ;;
+                Message-ID:*) (( g_mid )) || { g_mid=1; h_mid="${line#Message-ID: }"; } ;;
+            esac
+        done < "$f" || true
         if [[ -n "$current" ]]; then
-            set_value="$(pm_header "$f" X-Review-Target-Set)"
-            version="$(pm_header "$f" X-Version)"
+            set_value="$h_set" version="$h_version"
             sha="${set_value#* }"
             if [[ -n "$set_value" && "$version" =~ ^[1-9][0-9]*$ ]] \
                 && [[ "$sha" =~ ^[0-9a-f]{40}$ && "$set_value" == "${set_value%% *} $sha" ]] \
@@ -4380,26 +4439,60 @@ pm_review_history_refs() {
                 pm_review_history_add "$project" "$tid" "$name" "${pinned:-$sha}" seen "$3"
             fi
         fi
-    done
-    for f in "$MAIL_ROOT/threads/$tid"/*.msg; do
-        [[ -e "$f" ]] || continue
-        value="$(pm_header "$f" X-Upstream-Head)"
+        value="$h_head"
         [[ -n "$value" ]] || continue
-        from="$(pm_header "$f" From)"
-        "$FLEET" resolve "${from#@}" >/dev/null 2>&1 && continue
+        from="$h_from"
+        pm_fleet_member "${from#@}" && continue
         branch="${value%% *}"
         sha="${value#* }"
         [[ "$value" == "$branch $sha" && -n "$branch" && "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
         git check-ref-format --branch "$branch" >/dev/null 2>&1 || continue
-        name="$(pm_header "$f" Message-ID)"
-        name="head-$(printf '%s' "${name//-/}" | cut -c1-12)"
-        pm_review_history_add "$project" "$tid" "$name" "$sha" seen "$3"
+        name="${h_mid//-/}"
+        heads+=("head-${name:0:12}" "$sha")
     done
+    local i
+    for (( i = 0; i < ${#heads[@]}; i += 2 )); do
+        pm_review_history_add "$project" "$tid" "${heads[i]}" "${heads[i+1]}" seen "$3"
+    done
+    PM_RH_CACHE_KEY["$tid"]="$key"
+    PM_RH_CACHE_MISS["$tid"]="$rh_missing"
+    local joined=""
+    (( ${#out_ref[@]} == 0 )) || printf -v joined '%s\n' "${out_ref[@]}"
+    PM_RH_CACHE_VAL["$tid"]="$joined"
+}
+
+# Per-pass state of pm_review_history_refs: the cached list per thread with
+# its key and the shas it found missing, the (thread, ref) pairs already
+# reported missing, and pm_fleet_member's answers.
+declare -gA PM_RH_CACHE_KEY=() PM_RH_CACHE_VAL=() PM_RH_CACHE_MISS=() PM_RH_MISSING_SENT=() PM_FLEET_MEMBER=()
+
+# Drops that state; called at the start of every deliver pass, so a pass
+# never reuses an answer (or suppresses an event) from the one before.
+pm_review_history_reset() {
+    PM_RH_CACHE_KEY=() PM_RH_CACHE_VAL=() PM_RH_CACHE_MISS=() PM_RH_MISSING_SENT=() PM_FLEET_MEMBER=()
+}
+
+# Succeeds when <name> is a fleet agent, i.e. exactly when `fleet resolve
+# <name>` succeeds -- that is the call it makes, once per distinct name per
+# pass, remembering the answer. A thread's upstream-head messages come from
+# a handful of senders, so a pass spends a few resolves, not one per
+# message per seat.
+pm_fleet_member() {
+    local name="$1"
+    if [[ -z "${PM_FLEET_MEMBER["$name"]+set}" ]]; then
+        if "$FLEET" resolve "$name" >/dev/null 2>&1; then
+            PM_FLEET_MEMBER["$name"]=1
+        else
+            PM_FLEET_MEMBER["$name"]=0
+        fi
+    fi
+    [[ "${PM_FLEET_MEMBER["$name"]}" == 1 ]]
 }
 
 # One entry of pm_review_history_refs: appends NAME=SHA to the array named
 # $6 unless the name is already in the assoc array named $5, pinning the sha
-# first and skipping (with an event) one the project repo does not hold.
+# first and skipping one the project repo does not hold: it goes on the
+# caller's rh_missing list and is reported, once per (thread, ref) per pass.
 pm_review_history_add() {
     local project="$1" tid="$2" name="$3" sha="$4"
     local -n seen_ref="$5"
@@ -4408,7 +4501,11 @@ pm_review_history_add() {
     [[ -z "${seen_ref["$name"]:-}" ]] || return 0
     seen_ref["$name"]=1
     if ! git -C "$project" cat-file -e "$sha^{commit}" 2>/dev/null; then
-        pm_event "review-history-missing thread=${tid:0:8} ref=$name"
+        rh_missing+="$sha "
+        if [[ -z "${PM_RH_MISSING_SENT["$tid/$name"]:-}" ]]; then
+            PM_RH_MISSING_SENT["$tid/$name"]=1
+            pm_event "review-history-missing thread=${tid:0:8} ref=$name"
+        fi
         return 0
     fi
     pm_review_history_pin "$project" "$tid" "$name" "$sha"
@@ -9628,6 +9725,7 @@ pm_deliver_pass() {
     local project="$1" harvest_first="${2:-0}" t0 t1 total
     pm_clock_var t0
     PM_PASS_TIMES=""
+    pm_review_history_reset
     pm_pass_stage index fs_pm_index_ensure
     pm_pass_stage hook-reap pm_hook_reap
     if (( harvest_first )); then
