@@ -2073,7 +2073,8 @@ fs_claude_read_cost_baseline() {
     [[ -f "$file" && ! -L "$file" ]] || return 0
     value="$(head -c 128 -- "$file" 2>/dev/null)" || return 0
     if [[ "$value" =~ ^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]]; then
-        jq -nr --argjson value "$value" '$value | select(. > 0 and . <= 1e15)' 2>/dev/null || true
+        jq -nr --argjson value "$value" \
+            '$value | select(. > 0 and . <= 1e15)' 2>/dev/null || true
     fi
 }
 

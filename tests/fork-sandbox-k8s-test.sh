@@ -15685,8 +15685,9 @@ if [[ -n "$claude_block" ]]; then
     # functions a real pod gets, not a second copy. claude_block_run below
     # stages a real copy of fork-sandbox-lib.sh at $mounts/lib.sh.
     printf '%s\n' 'set -euo pipefail' \
-        ': "${RUN_DIR:=}"' \
+        ': "${RUN_DIR:=}" "${CLAUDE_EFFORT:=}"' \
         'source "$mounts_dir/lib.sh"' \
+        "$(declare -f fs_expand_browser_prompt)" \
         "$claude_pod_credentials_fn" \
         "$claude_block" \
         'printf "CLAUDE_BLOCK_PI_RC=%s\n" "$pi_rc"' > "$claude_block_file"
@@ -16072,7 +16073,8 @@ printf '\n== entrypoint: claude continuation legs (--refresh-at, pod side) ==\n'
 refresh_ep_fns="$(sed -n '/^claude_hook_leg() {/,/^}/p;/^run_claude_continuations() {/,/^}/p' \
     "$entrypoint_sh")"
 refresh_block_file="$(newdir)/refresh-block.sh"; tmpdirs+=("$(dirname "$refresh_block_file")")
-printf '%s\n' 'set -euo pipefail' ': "${RUN_DIR:=}"' 'source "$mounts_dir/lib.sh"' "$refresh_ep_fns" \
+printf '%s\n' 'set -euo pipefail' ': "${RUN_DIR:=}" "${CLAUDE_EFFORT:=}"' \
+    'source "$mounts_dir/lib.sh"' "$refresh_ep_fns" \
     "$(declare -f fs_expand_browser_prompt)" \
     "$claude_pod_credentials_fn" "$claude_block" \
     'printf "CLAUDE_BLOCK_PI_RC=%s\n" "$pi_rc"' > "$refresh_block_file"
@@ -16182,7 +16184,8 @@ fi
 refresh_cfg_probe() {
     local ep_copy
     ep_copy="$(newdir)/probe.sh"; tmpdirs+=("$(dirname "$ep_copy")")
-    printf '%s\n' 'set -euo pipefail' ': "${RUN_DIR:=}"' "$refresh_ep_fns" \
+    printf '%s\n' 'set -euo pipefail' ': "${RUN_DIR:=}" "${CLAUDE_EFFORT:=}"' "$refresh_ep_fns" \
+        "$(declare -f fs_expand_browser_prompt)" \
         "$claude_pod_credentials_fn" "$claude_block" > "$ep_copy"
     printf '%s' "$ep_copy"
 }
@@ -23686,6 +23689,10 @@ while read -r legacy_case legacy_mode legacy_id legacy_prior legacy_gross legacy
     CLAUDE_STUB_COST="$legacy_gross" CLAUDE_STUB_ID="$legacy_id" \
         claude_block_run "$legacy_mode" "${legacy_prior#none}" \
         'cp -a "$legacy_resume_store/." "$CLAUDE_BLOCK_STORE/"'
+    if [[ "$CLAUDE_BLOCK_PI_RC" != 0 ]]; then
+        no "legacy Claude cost ($legacy_case): the pod finishes" "$CLAUDE_BLOCK_OUT"
+        break
+    fi
     legacy_resume_work="$(dirname "$CLAUDE_BLOCK_CLONE")"
     printf '%s\n' '{"type":"result","total_cost_usd":0.025}' \
         > "$legacy_resume_work/events-review-1.jsonl"
@@ -23693,7 +23700,8 @@ while read -r legacy_case legacy_mode legacy_id legacy_prior legacy_gross legacy
     tmpdirs+=("$legacy_resume_rd")
     printf 'version=1\nharness=claude\nmodel=sonnet\nPROJECT=%s\nsession_state=%s\nresume_session=%s\n' \
         "$proj_dir" "$legacy_resume_store" "${legacy_prior#none}" > "$legacy_resume_rd/run.env"
-    if K8S_STUB_RUN_COMPLETE=0 K8S_STUB_WORK_DIR="$legacy_resume_work" \
+    printf 'test\n' > "$legacy_resume_rd/run-source"
+    if PATH="$repo_dir/scripts:$PATH" K8S_STUB_RUN_COMPLETE=0 K8S_STUB_WORK_DIR="$legacy_resume_work" \
         K8S_STUB_SESSION_DIR="$CLAUDE_BLOCK_STORE" K8S_STUB_SESSION_RC=0 \
         collectstub_collect "$legacy_cost_log" "$legacy_cost_out" \
         --branch "fs-k8s-test-legacy-cost-$legacy_case" --run-dir "$legacy_resume_rd" "$proj_dir"; then

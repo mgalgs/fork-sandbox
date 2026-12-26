@@ -1696,7 +1696,8 @@ else
         echo "fork-sandbox-k8s-entrypoint: claude exited $pi_rc" >&2
     fi
     if [[ "$SESSION_HARNESS_STORE" == 1 ]]; then
-        fs_claude_cost_record "$HOME/.claude/projects" "$work_dir/events.jsonl" "$claude_cost_resume_id"
+        fs_claude_cost_record "$HOME/.claude/projects" "$work_dir/events.jsonl" \
+            "$claude_cost_resume_id"
         # Collect needs the starting baseline even after it pulls the store
         # with the ending cost. This evidence belongs to the first attempt,
         # which may subsequently be archived as events-attempt-1.jsonl.
