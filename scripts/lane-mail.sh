@@ -10,6 +10,9 @@
 #        lane-mail.sh send --to @lane:host ...     (another host, over ssh)
 #        lane-mail.sh send --to @all ...           (every lane on this host)
 #        lane-mail.sh lanes [--world <w>]           (the lanes there are)
+#        lane-mail.sh wrap <lane> --into <major>
+#        lane-mail.sh unwrap <lane>
+#        lane-mail.sh lineage [--json]
 #        lane-mail.sh kv get|set|del|list ...      (shared key/value store)
 #
 # `lanes` prints one `<source><TAB><lane><TAB><description><TAB><last seen><TAB><world>`
@@ -21,8 +24,8 @@
 # `peer`. The fourth is when a session of a `live` or `stale` lane was last
 # seen (local `YYYY-MM-DD HH:MM`, the latest of its registrations), empty for
 # the other sources. The fifth is the world (below), empty when unset and
-# always empty for `remote` and `peer`. Read the first fields and ignore the rest if you do not
-# want them. `list` lists messages, not lanes.
+# always empty for `remote` and `peer`. Read the first fields and ignore the
+# rest if you do not want them. `list` lists messages, not lanes.
 #
 # `send` and `reply` never refuse or hold mail over liveness, but for each
 # local recipient lane (`@lane`, or `@lane:<this host>`) that is registered
@@ -73,6 +76,24 @@
 # with neither source, registration leaves it alone silently. Changing a
 # recorded world prints the old and new values on stderr. `lanes --world
 # <w>` lists only lanes with that exact world. Worlds are per-host.
+#
+# `wrap <lane> --into <major>` records that an existing local lane was
+# folded into another. Both names accept a leading @ and must name a
+# registered lane or mailbox; @all and @noreply are reserved. Chains are
+# allowed; a cycle, a self-wrap, or a link between two different recorded
+# worlds is refused. The record is <root>/agents/<lane>/wrapped, with the
+# major and the wrap time (epoch seconds) separated by a tab. Repeating the
+# same link keeps its time; changing the major records a fresh time and
+# prints a note on stderr. `unwrap <lane>` removes the link if present.
+#
+# `lineage` lists wrapped lanes in name order, one line each:
+# <lane><TAB><into><TAB><local YYYY-MM-DD HH:MM><TAB><resolved>. Resolved is
+# the lane at the end of the chain. `lineage --json` prints one array of
+# objects with lane, into, resolved, wrapped_at (ISO 8601 UTC), and world
+# (the wrapped lane's world or null). With no links the array is [].
+# Wrapped lanes still appear in `lanes`. Mail still goes to the addressed
+# lane. After delivery `send` and `reply` say on stderr for each wrapped
+# local recipient: lane-mail: @x was wrapped into @y (<local time>); delivered to @x
 #
 # Key/value store. Sessions on this host sometimes need shared state that
 # is not a message ("which lane owns this pull request"). `kv` keeps it,
@@ -312,6 +333,120 @@ list_worlds() {
     done
 }
 
+valid_wrap_lane() {
+    [[ "$1" =~ $LANE_MAIL_LANE_RE && "$1" != all && "$1" != noreply ]]
+}
+
+lane_exists() {
+    local lane="$1" f
+    [[ -d "$LANE_MAIL_ROOT/agents/$lane" ]] && return 0
+    for f in "$LANES_DIR"/*; do
+        # shellcheck disable=SC2154  # set by lane_mail_reg_read
+        if [[ -f "$f" ]] && lane_mail_reg_read "$f" && [[ "$lm_reg_lane" == "$lane" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Sets wrap_into and wrap_time on success. A reader may race with unwrap.
+read_wrap() {
+    local file="$LANE_MAIL_ROOT/agents/$1/wrapped"
+    [[ -f "$file" ]] && IFS=$'\t' read -r wrap_into wrap_time 2>/dev/null < "$file" &&
+        valid_wrap_lane "$wrap_into" && [[ "$wrap_time" =~ ^(0|[1-9][0-9]*)$ ]]
+}
+
+load_wraps() {
+    local LC_ALL=C dir lane wrap_into wrap_time
+    for dir in "$LANE_MAIL_ROOT"/agents/*; do
+        lane="${dir##*/}"
+        valid_wrap_lane "$lane" || continue
+        read_wrap "$lane" || continue
+        wrapped_lanes+=("$lane")
+        link_into[$lane]="$wrap_into"
+        link_time[$lane]="$wrap_time"
+    done
+}
+
+# Sets resolved and caches the chain's endpoint for subsequent rows.
+resolve_wrap() {
+    local lane="$1" next
+    local -A visited=()
+    while [[ -n "${link_into[$lane]:-}" && -z "${link_end[$lane]:-}" ]]; do
+        [[ -z "${visited[$lane]:-}" ]] || return 1
+        visited[$lane]=1
+        lane="${link_into[$lane]}"
+    done
+    resolved="${link_end[$lane]:-$lane}"
+    for next in "${!visited[@]}"; do
+        link_end[$next]="$resolved"
+    done
+}
+
+wrap_lane() (
+    local lane="$1" into="$2" dir="$LANE_MAIL_ROOT/agents/$1" old_world old_into resolved tmp
+    local -a wrapped_lanes=()
+    local -A link_into=() link_time=() link_end=()
+    lock_lane_metadata || return
+    lane_exists "$lane" || die "@$lane is not a lane on this host"
+    lane_exists "$into" || die "@$into is not a lane on this host"
+    read_world "$lane"
+    old_world="$lane_world"
+    read_world "$into"
+    if [[ -n "$old_world" && -n "$lane_world" && "$old_world" != "$lane_world" ]]; then
+        die "cannot wrap @$lane ($old_world) into @$into ($lane_world): different worlds"
+    fi
+    load_wraps
+    old_into="${link_into[$lane]:-}"
+    if [[ "$old_into" == "$into" ]]; then return 0; fi
+    link_into[$lane]="$into"
+    resolve_wrap "$lane" || die "wrapping @$lane into @$into would create a cycle"
+    mkdir -p -- "$dir"
+    tmp="$(mktemp "$dir/.wrapped.XXXXXX")"
+    trap 'rm -f -- "$tmp"' EXIT
+    printf '%s\t%(%s)T\n' "$into" -1 > "$tmp"
+    mv -f -- "$tmp" "$dir/wrapped"
+    if [[ -n "$old_into" ]]; then
+        printf 'lane-mail: @%s wrap changed: @%s -> @%s\n' "$lane" "$old_into" "$into" >&2
+    fi
+)
+
+unwrap_lane() (
+    [[ -d "$LANE_MAIL_ROOT" ]] || return 0
+    lock_lane_metadata || return
+    rm -f -- "$LANE_MAIL_ROOT/agents/$1/wrapped"
+)
+
+show_lineage() (
+    local json="$1" lane resolved when world separator=""
+    local -a wrapped_lanes=()
+    local -A link_into=() link_time=() link_end=()
+    # A shared lock keeps a poll from mixing links from successive edits.
+    if [[ -f "$LANE_MAIL_ROOT/.lane-metadata.lock" ]]; then
+        exec {fd}<"$LANE_MAIL_ROOT/.lane-metadata.lock"
+        flock -s "$fd"
+    fi
+    load_wraps
+    if (( json )); then printf '['; fi
+    for lane in "${wrapped_lanes[@]}"; do
+        resolve_wrap "$lane" || die "wrapped records contain a cycle at @$lane"
+        if (( json )); then
+            TZ=UTC printf -v when '%(%Y-%m-%dT%H:%M:%SZ)T' "${link_time[$lane]}"
+            read_world "$lane"
+            world=null
+            # All interpolated names use the lane or world alphabet.
+            if validate_world "$lane_world" 2>/dev/null; then world="\"$lane_world\""; fi
+            printf '%s{"lane":"%s","into":"%s","resolved":"%s","wrapped_at":"%s","world":%s}' \
+                "$separator" "$lane" "${link_into[$lane]}" "$resolved" "$when" "$world"
+            separator=,
+        else
+            printf '%s\t%s\t%(%Y-%m-%d %H:%M)T\t%s\n' \
+                "$lane" "${link_into[$lane]}" "${link_time[$lane]}" "$resolved"
+        fi
+    done
+    if (( json )); then printf ']\n'; fi
+)
+
 # Sets the array `remote_hosts` to the distinct hosts, other than this one,
 # named by the recipients of a `send`/`reply` invocation (args: verb, then the
 # store's arguments). A reply with no --to inherits the parent's From/To/Cc.
@@ -319,12 +454,14 @@ list_worlds() {
 # --from value), `recip_self` (this host's peer name, or empty),
 # `recip_all` (1 when --to or --cc names @all) and `recip_all_host` (an
 # `@all:<host>` given in --to or --cc, or empty). An @all inherited by
-# reply-all is dropped, as the store drops it.
+# reply-all is dropped, as the store drops it. wrap_addrs excludes the
+# sender when inherited by reply-all. recip_emit marks a dry run.
 find_remote_hosts() {
     local verb="$1"; shift
     local -a recips=() parts=()
-    local reply_to="" have_to=0 line name self="" addr host seen h p
+    local reply_to="" have_to=0 line name self="" addr host seen h p i explicit_count from
     remote_hosts=() recip_addrs=() recip_from="" recip_all=0 recip_all_host=""
+    wrap_addrs=() recip_emit=0
     while (( $# )); do
         case "$1" in
             --to|--cc)
@@ -340,6 +477,7 @@ find_remote_hosts() {
                 ;;
             --reply-to) reply_to="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
             --from) recip_from="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
+            --emit) recip_emit=1; shift ;;
             --subject|--body|--attach|--hops|--header|--allow-namespace|--reach-probe|--host-alias|--seat-resources|\
             --context-ro|--context-secret|--review-target|--upstream-head|--upstream-state|--services-env)
                 shift $(( $# >= 2 ? 2 : 1 ))
@@ -347,6 +485,7 @@ find_remote_hosts() {
             *) shift ;;
         esac
     done
+    explicit_count="${#recips[@]}"
     if [[ "$verb" == reply && "$have_to" == 0 && -n "$reply_to" ]]; then
         while IFS= read -r line; do
             [[ -z "$line" ]] && break
@@ -364,16 +503,42 @@ find_remote_hosts() {
     fi
     self="$(lane_mail_self_name || true)"
     recip_self="$self"
-    for addr in "${recips[@]:-}"; do
+    from="$recip_from"
+    if [[ -n "$self" && "$from" == *:"$self" ]]; then from="${from%%:*}"; fi
+    for i in "${!recips[@]}"; do
+        addr="${recips[i]}"
         addr="${addr#"${addr%%[![:space:]]*}"}"
         addr="${addr%"${addr##*[![:space:]]}"}"
-        [[ -n "$addr" ]] && recip_addrs+=("$addr")
+        [[ -n "$addr" ]] || continue
+        recip_addrs+=("$addr")
+        if (( i < explicit_count )) || [[ "$addr" != "$from" ]]; then wrap_addrs+=("$addr"); fi
         [[ "$addr" == @*:* && "$addr" != "$BROADCAST":* ]] || continue
         host="${addr#*:}"
         [[ "$host" == "$self" ]] && continue
         seen=0
         for h in "${remote_hosts[@]:-}"; do [[ "$h" == "$host" ]] && seen=1; done
         (( seen )) || remote_hosts+=("$host")
+    done
+}
+
+warn_wrapped_recipients() {
+    local broadcast="$1" addr lane wrap_into wrap_time
+    local -a expanded=()
+    local -A checked=()
+    IFS=',' read -ra expanded <<< "$broadcast"
+    for addr in "${wrap_addrs[@]}" "${expanded[@]}"; do
+        addr="${addr# }"
+        [[ "$addr" == @* ]] || continue
+        lane="${addr#@}"
+        if [[ "$lane" == *:* ]]; then
+            [[ -n "$recip_self" && "${lane#*:}" == "$recip_self" ]] || continue
+            lane="${lane%%:*}"
+        fi
+        valid_wrap_lane "$lane" && [[ -z "${checked[$lane]:-}" ]] || continue
+        checked[$lane]=1
+        read_wrap "$lane" || continue
+        printf 'lane-mail: @%s was wrapped into @%s (%(%Y-%m-%d %H:%M)T); delivered to @%s\n' \
+            "$lane" "$wrap_into" "$wrap_time" "$lane" >&2 || true
     done
 }
 
@@ -804,6 +969,29 @@ case "$cmd" in
             exit 1
         fi
         ;;
+    wrap)
+        [[ $# == 4 && "$3" == --into ]] || die 'usage: wrap <lane> --into <major>'
+        lane="${2#@}" into="${4#@}"
+        valid_wrap_lane "$lane" || die "invalid local lane for wrap: '$2'"
+        valid_wrap_lane "$into" || die "invalid local destination for wrap: '$4'"
+        [[ "$lane" != "$into" ]] || die "cannot wrap @$lane into itself"
+        wrap_lane "$lane" "$into"
+        ;;
+    unwrap)
+        (( $# == 2 )) || die 'usage: unwrap <lane>'
+        lane="${2#@}"
+        valid_wrap_lane "$lane" || die "invalid local lane for unwrap: '$2'"
+        unwrap_lane "$lane"
+        ;;
+    lineage)
+        if (( $# == 1 )); then
+            show_lineage 0
+        elif [[ $# == 2 && "$2" == --json ]]; then
+            show_lineage 1
+        else
+            die 'usage: lineage [--json]'
+        fi
+        ;;
     send|reply)
         export FORK_SANDBOX_MAIL_ROOT="$LANE_MAIL_ROOT"
         remote_hosts=()
@@ -833,6 +1021,7 @@ case "$cmd" in
                 echo "lane-mail: @all reached ${broadcast:-no other local lane}" >&2
             fi
             for w in "${stale_warnings[@]:-}"; do [[ -z "$w" ]] || echo "$w" >&2; done
+            if (( ! recip_emit )); then warn_wrapped_recipients "$broadcast"; fi
         fi
         exit "$rc"
         ;;
