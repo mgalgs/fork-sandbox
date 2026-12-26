@@ -193,7 +193,7 @@ case "$harness" in
         if (( rc == 0 )) || ! grep -qiE "$resume_fail_re" "$resume_err"; then
             exit "$rc"
         fi
-        echo "fork-sandbox-k8s-leg: resume failed, retrying fresh" >&2
+        printf '\nfork-sandbox-k8s-leg: resume failed, retrying fresh\n' >&2
         exec "${claude_env[@]}" "${claude_argv[@]}" "${fresh_args[@]}" \
             < "$prompt_file"
         ;;

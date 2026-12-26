@@ -12035,17 +12035,19 @@ cmd_collect() {
     # An earlier collect's refresh.json must not stand in for this pod's:
     # summary.json reads it below, and a pod with no record (or a failed
     # capture) has to leave the refresh keys absent, not inherit old ones.
-    local refresh_cleanup_ok=true
+    local refresh_cleanup_ok=true events_capture_ok=true
     if ! rm -f -- "$evidence_dir/refresh.json"; then
         echo "fork-sandbox-k8s: warning: could not remove the previous refresh.json from $evidence_dir; evidence not captured in full." >&2
         evidence_ok=false
+        events_capture_ok=false
         refresh_cleanup_ok=false
     fi
     if ! rm -f -- "$evidence_dir/claude-resume-cost.json"; then
         echo "fork-sandbox-k8s: warning: could not remove the previous claude-resume-cost.json from $evidence_dir; evidence not captured in full." >&2
         evidence_ok=false
+        events_capture_ok=false
     fi
-    local events_tar events_err events_rc=0 events_capture_ok=true
+    local events_tar events_err events_rc=0
     events_tar="$(mktemp)"
     events_err="$(mktemp)"
     kubectl exec --request-timeout=60s -c agent "$pod_name" -- \
@@ -12072,7 +12074,7 @@ cmd_collect() {
     # stream that produced NO bytes at all -- the pod held none of the
     # named files -- not a truncated archive, so there is nothing to
     # extract and nothing that failed.
-    if [[ "$evidence_ok" == true ]] \
+    if [[ "$events_capture_ok" == true ]] \
         && (( $("$FS_STAT" -c '%s' -- "$events_tar") > 0 )) \
         && ! "$script_dir/fork-sandbox-k8s-outbox-extract.sh" "$events_tar" "$evidence_dir" "$FS_RUN_EVIDENCE_MAX_BYTES"; then
         echo "fork-sandbox-k8s: warning: could not extract the transcript tarball; no transcript pulled back to $evidence_dir" >&2
@@ -12718,7 +12720,7 @@ cmd_collect() {
             if [[ -n "$run_log_cost" ]]; then
                 run_log_cost="$(jq -n --argjson v "$run_log_cost" '$v | select((isnan or isinfinite or . > 1e15) | not)' 2>/dev/null || true)"
             fi
-            if [[ "$evidence_ok" == true ]] && [[ -n "$(read_env_value "$run_dir/run.env" resume_session || true)" ]]; then
+            if [[ -n "$(read_env_value "$run_dir/run.env" resume_session || true)" ]]; then
                 run_log_cost_baseline="$(fs_claude_read_cost_baseline "$evidence_dir/claude-resume-cost.json")"
             fi
             if [[ -n "$run_log_cost_baseline" && ! -f "$evidence_dir/events-attempt-1.jsonl" ]]; then

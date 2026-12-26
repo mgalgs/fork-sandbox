@@ -356,7 +356,10 @@ fs_run_leg_split() {
                     "$session_store_dir.new" "$((256 * 1024 * 1024))" \
                     context 2>&1; then
                     rm -rf -- "$session_store_dir"
-                    mv -- "$session_store_dir.new" "$session_store_dir"
+                    if mv -- "$session_store_dir.new" "$session_store_dir" \
+                        && [[ -n "${claude_cost_snapshot:-}" ]]; then
+                        printf 'installed\n' > "$claude_cost_snapshot"
+                    fi
                 else
                     echo "fork-sandbox: the leg's own session-store snapshot was rejected; keeping the store this leg started from" >&2
                     rm -rf -- "$session_store_dir.new"
@@ -591,7 +594,7 @@ fs_run_claude_leg_with_retry() {
     local harness="$1" events_file="$2" sandbox_log="$3" desc="$4" \
         attempt_fn="$5" fmt="$6" store="${7:-}" resume_id="${8:-}"
     local rc err attempt=0 delay num_delays="${#FS_LEG_RETRY_DELAYS_ARR[@]}"
-    local leg_started baseline=""
+    local leg_started baseline="" claude_cost_snapshot=""
     leg_started="$(date +%s)"
     fs_retry_records='[]'
     fs_retry_count=0
@@ -608,6 +611,11 @@ fs_run_claude_leg_with_retry() {
     rm -f -- "$events_file".attempt* 2>/dev/null
     if [[ "$harness" == claude && -n "$store" ]]; then
         baseline="$(fs_claude_cost_baseline "$store" "$resume_id")"
+        # A split leg runs in a pipeline subshell. Only an installed
+        # snapshot earns a baseline update, even when its events priced.
+        if [[ -n "${FORK_SANDBOX_LEG_HANDOFF_DIR:-}" ]]; then
+            claude_cost_snapshot="$(mktemp "$run_dir/.claude-cost-snapshot.XXXXXX")"
+        fi
     fi
     "$attempt_fn"
     rc="$_fs_leg_attempt_rc"
@@ -619,7 +627,9 @@ fs_run_claude_leg_with_retry() {
             baseline=""
             resume_id=""
         fi
-        fs_claude_cost_record "$store" "$events_file" "$resume_id"
+        if [[ -z "${FORK_SANDBOX_LEG_HANDOFF_DIR:-}" || -s "$claude_cost_snapshot" ]]; then
+            fs_claude_cost_record "$store" "$events_file" "$resume_id"
+        fi
         fs_retry_cost_baseline="$baseline"
     fi
     err=""
@@ -643,9 +653,12 @@ fs_run_claude_leg_with_retry() {
                 --argjson attempt "$attempt" --arg error "$err" --argjson delay "$delay" \
                 '$old + [{attempt: $attempt, error: $error, delay_s: $delay}]' 2>/dev/null)"
             [[ -n "$fs_retry_records" ]] || fs_retry_records='[]'
+            [[ -z "$claude_cost_snapshot" ]] || : > "$claude_cost_snapshot"
             "$attempt_fn"
             rc="$_fs_leg_attempt_rc"
-            fs_claude_cost_record "$store" "$events_file"
+            if [[ -z "${FORK_SANDBOX_LEG_HANDOFF_DIR:-}" || -s "$claude_cost_snapshot" ]]; then
+                fs_claude_cost_record "$store" "$events_file"
+            fi
             fs_retry_cost_baseline=""
             err=""
             [[ "$rc" != 0 ]] && err="$(fs_harness_error "$harness" "$events_file")"
@@ -662,6 +675,7 @@ fs_run_claude_leg_with_retry() {
             printf 'fork-sandbox: %s failed after %s retries\n' "$desc" "$num_delays" >> "$sandbox_log"
         fi
     fi
+    [[ -z "$claude_cost_snapshot" ]] || rm -f -- "$claude_cost_snapshot"
     [[ "$rc" != 0 ]] && fs_note_claude_leg_error "$harness" "$err"
     [[ "$rc" != 0 ]] && fs_note_codex_leg_error "$harness" "$err" "$events_file" "$leg_started"
     if (( fs_retry_count > 0 )) && [[ -n "$fmt" ]]; then

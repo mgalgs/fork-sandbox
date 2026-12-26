@@ -1081,7 +1081,7 @@ RC=$?
 # the caller the wake. Retry ONCE, fresh; a second failure is the run's own.
 if (( RC != 0 )) && [[ -n "$ERR_CAPTURE" ]] \
     && grep -qiE "$RESUME_FAIL_RE" "$ERR_CAPTURE"; then
-    echo "claude-sandboxed: resume failed, retrying fresh (session $RESUME_SESSION)" >&2
+    printf '\nclaude-sandboxed: resume failed, retrying fresh (session %s)\n' "$RESUME_SESSION" >&2
     TARGET_CMD=("${TARGET_CMD_FRESH[@]}")
     : > "$ERR_CAPTURE"
     run_attempt
