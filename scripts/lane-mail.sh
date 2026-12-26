@@ -69,9 +69,10 @@
 # A local lane's world is one line at <root>/agents/<lane>/world, so it
 # survives a session handoff. Worlds match ^[a-z][a-z0-9-]{0,31}$.
 # Register with --world <w> to set it; a bad explicit value refuses the
-# registration. Without the flag, LANE_MAIL_WORLD_CMD may name a command
-# to run with no arguments, stdin from /dev/null, and a five-second timeout.
-# Its first stdout line supplies the world. Invalid or empty output, a
+# registration. Without the flag, LANE_MAIL_WORLD_CMD may hold a command
+# and its arguments, split on whitespace (no shell quoting or expansion),
+# run with stdin from /dev/null and a five-second timeout. Its first
+# stdout line supplies the world. Invalid or empty output, a
 # failure, or a timeout leaves the world alone and prints one stderr line;
 # with neither source, registration leaves it alone silently. Changing a
 # recorded world prints the old and new values on stderr. `lanes --world
@@ -297,12 +298,16 @@ set_world() (
 
 world_from_command() {
     local reason status
+    local -a argv=()
+    # Whitespace split only: the value is never handed to a shell.
+    read -r -a argv <<< "$LANE_MAIL_WORLD_CMD"
     # Time the whole pipeline: a child might keep stdout open after the
     # command has exited. Reject NUL before Bash can silently drop it.
     # shellcheck disable=SC2016  # the inner Bash expands its own arguments
-    if world="$(timeout -k 1s -- 5s bash -o pipefail -c '
-        "$1" | LC_ALL=C awk "$2"
-    ' bash "$LANE_MAIL_WORLD_CMD" 'NR == 1 { print (index($0, sprintf("%c", 0)) ? "!" : $0) }' </dev/null 2>/dev/null)"; then
+    if (( ${#argv[@]} )) && world="$(timeout -k 1s -- 5s bash -o pipefail -c '
+        prog="$1"; shift
+        "$@" | LC_ALL=C awk "$prog"
+    ' bash 'NR == 1 { print (index($0, sprintf("%c", 0)) ? "!" : $0) }' "${argv[@]}" </dev/null 2>/dev/null)"; then
         if validate_world "$world" 2>/dev/null; then return 0; fi
         reason="returned an invalid or empty world"
     else

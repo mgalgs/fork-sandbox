@@ -267,10 +267,10 @@ printf '== worlds ==\n'
 world_file="$scratch/root/agents/alpha/world"
 world_sid="$sid-world"; dir_sids+=("$world_sid")
 world_register() { CLAUDE_CODE_SESSION_ID="$world_sid" "$sc" register "$@" >"$scratch/world.out" 2>"$scratch/world.err"; }
-world_cmd="$scratch/world command"
+world_cmd="$scratch/world-command"
 cat > "$world_cmd" <<'SH'
 #!/usr/bin/env bash
-(( $# == 0 )) || exit 2
+[[ $# == 2 && "$1" == which && "$2" == '$HOME' ]] || exit 2
 if IFS= read -r ignored; then exit 3; fi
 printf 'north-2\nignored second line\n'
 SH
@@ -288,14 +288,16 @@ if CLAUDE_CODE_SESSION_ID="$world_sid" "$sc" unregister >/dev/null &&
 else
     no "world survives unregister and registration without a source"
 fi
-if LANE_MAIL_WORLD_CMD="$world_cmd" world_register alpha <<<"unexpected input" &&
+# shellcheck disable=SC2016  # $HOME must reach the command unexpanded
+world_cmd_line="$world_cmd  which"$'\t''$HOME'
+if LANE_MAIL_WORLD_CMD="$world_cmd_line" world_register alpha <<<"unexpected input" &&
     [[ "$(<"$world_file")" == north-2 && "$(<"$scratch/world.err")" == *"north -> north-2"* ]] &&
     [[ $(wc -l < "$scratch/world.err") == 1 ]]; then
-    ok "discovery reads the first line with no arguments or stdin and reports changes"
+    ok "discovery splits its arguments on whitespace without expansion, ignores stdin, reads the first line and reports changes"
 else
-    no "discovery reads the first line with no arguments or stdin and reports changes" "$(<"$scratch/world.err")"
+    no "discovery splits its arguments on whitespace without expansion, ignores stdin, reads the first line and reports changes" "$(<"$scratch/world.err")"
 fi
-if LANE_MAIL_WORLD_CMD="$world_cmd" world_register alpha && [[ ! -s "$scratch/world.err" ]]; then
+if LANE_MAIL_WORLD_CMD="$world_cmd_line" world_register alpha && [[ ! -s "$scratch/world.err" ]]; then
     ok "registering the same world is silent on stderr"
 else
     no "registering the same world is silent on stderr"
