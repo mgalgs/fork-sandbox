@@ -2006,7 +2006,9 @@ lookup and rule 1), `upstream`, `expand` (To: expansion), `closed`,
 export and status), `gate-hook` (the gate itself), `gate-verdict`,
 `handler`, `admission` (review target, upstream head, fetch-wait and
 grant holds), `snapshot`, `seq`, `via`, `transcript`, `handoff`,
-`launch-prep`, `launch`, `record` and `on-spawn`. A step a message's
+`prep-session`, `prep-checkout` and `prep-history` (a k8s seat's
+session arguments, checkout, and prior review heads), `launch-prep`,
+`launch`, `record` and `on-spawn`. A step a message's
 seats each went through is one field, summed; `other` is whatever no
 step claimed. Seconds to the millisecond, as in `pass`; a message a
 `route-resume` finishes is timed the same way, its plan bookkeeping as

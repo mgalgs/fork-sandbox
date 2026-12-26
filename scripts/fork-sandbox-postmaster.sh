@@ -331,7 +331,9 @@
 #                triage, plan, flag; then per seat seat-plan, reserve,
 #                live-check, pend, resolve, gate-context, gate-hook,
 #                gate-verdict, handler, admission, snapshot, seq, via,
-#                transcript, handoff, launch-prep, launch, record,
+#                transcript, handoff, prep-session, prep-checkout,
+#                prep-history (a k8s seat's session args, checkout and
+#                prior review heads), launch-prep, launch, record,
 #                on-spawn; `resume` for a route-resume's own bookkeeping.
 #                A step several seats went through is one field, summed;
 #                `other` is time no step claimed. Lap-timed off
@@ -6435,6 +6437,7 @@ pm_spawn_wake() {
             spawn_args+=("${session_lines[@]:0:session_last}")
             [[ -n "$resumed" ]] || prior_session="$(pm_session_prior "$session_harness" "$tid" "$agent")"
         fi
+        pm_rt_lap prep-session
 
         # Lineage: pick up where the same agent's own most recent run on
         # this thread left off (either backend) instead of always starting
@@ -6478,6 +6481,7 @@ pm_spawn_wake() {
             checkout_trust_ref="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
             [[ -n "$checkout_trust_ref" && "${seat_services:-${seat_services_default:-true}}" == true ]] && spawn_args+=(--services-trust-ref "$checkout_trust_ref")
         fi
+        pm_rt_lap prep-checkout
         # An ADDITIONAL ref, not a checkout: the pod gets the announced
         # upstream commit as a local branch named `upstream`.
         [[ -n "$uh_sha" ]] && spawn_args+=(--extra-ref "upstream=$uh_sha")
@@ -6489,6 +6493,7 @@ pm_spawn_wake() {
         for history_ref in "${history_refs[@]}"; do
             spawn_args+=(--extra-ref "$history_ref")
         done
+        pm_rt_lap prep-history
 
         local wake_root="${FORK_SANDBOX_POSTMASTER_K8S_WAKE_ROOT:-/var/tmp/claude-scratch/forks}"
         mkdir -p -- "$wake_root"
