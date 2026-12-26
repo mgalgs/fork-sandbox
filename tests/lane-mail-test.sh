@@ -53,6 +53,7 @@ cleanup() {
     done
 }
 trap cleanup EXIT
+unset LANE_MAIL_WORLD_CMD
 
 printf '== register ==\n'
 
@@ -144,9 +145,9 @@ printf '== descriptions ==\n'
 
 # Descriptions live under the fixed lane-mail root, so these run against a
 # scratch copy of the scripts with the root line pointed at a temp dir.
-cp -r "$repo_dir/scripts" "$scratch/scripts"
+cp -R "$repo_dir/scripts" "$scratch/scripts"
 mkdir -p "$scratch/mods/lane-complete" "$scratch/root"
-cp -r "$repo_dir/mods/lane-complete/bin" "$scratch/mods/lane-complete/bin"
+cp -R "$repo_dir/mods/lane-complete/bin" "$scratch/mods/lane-complete/bin"
 sed -i "s|^LANE_MAIL_ROOT=.*|LANE_MAIL_ROOT=$scratch/root|" "$scratch/scripts/lane-mail-lib.sh"
 sc="$scratch/scripts/lane-mail.sh"
 about_file="$scratch/root/agents/alpha/about"
@@ -259,6 +260,111 @@ if [[ ! -e "/tmp/claude-$(id -u)/lane-mail-lanes/$nr_sid" && ! -e "$nr_home/.loc
     ok "the refused register noreply wrote nothing"
 else
     no "the refused register noreply wrote nothing"
+fi
+
+printf '== worlds ==\n'
+
+world_file="$scratch/root/agents/alpha/world"
+world_sid="$sid-world"; dir_sids+=("$world_sid")
+world_register() { CLAUDE_CODE_SESSION_ID="$world_sid" "$sc" register "$@" >"$scratch/world.out" 2>"$scratch/world.err"; }
+world_cmd="$scratch/world command"
+cat > "$world_cmd" <<'SH'
+#!/usr/bin/env bash
+(( $# == 0 )) || exit 2
+if IFS= read -r ignored; then exit 3; fi
+printf 'north-2\nignored second line\n'
+SH
+chmod +x "$world_cmd"
+
+if LANE_MAIL_WORLD_CMD="$scratch/missing" world_register alpha --world north &&
+    [[ "$(<"$world_file")" == north && ! -s "$scratch/world.err" ]]; then
+    ok "explicit world takes precedence over discovery"
+else
+    no "explicit world takes precedence over discovery"
+fi
+if CLAUDE_CODE_SESSION_ID="$world_sid" "$sc" unregister >/dev/null &&
+    world_register alpha && [[ "$(<"$world_file")" == north && ! -s "$scratch/world.err" ]]; then
+    ok "world survives unregister and registration without a source"
+else
+    no "world survives unregister and registration without a source"
+fi
+if LANE_MAIL_WORLD_CMD="$world_cmd" world_register alpha <<<"unexpected input" &&
+    [[ "$(<"$world_file")" == north-2 && "$(<"$scratch/world.err")" == *"north -> north-2"* ]] &&
+    [[ $(wc -l < "$scratch/world.err") == 1 ]]; then
+    ok "discovery reads the first line with no arguments or stdin and reports changes"
+else
+    no "discovery reads the first line with no arguments or stdin and reports changes" "$(<"$scratch/world.err")"
+fi
+if LANE_MAIL_WORLD_CMD="$world_cmd" world_register alpha && [[ ! -s "$scratch/world.err" ]]; then
+    ok "registering the same world is silent on stderr"
+else
+    no "registering the same world is silent on stderr"
+fi
+
+for invalid in "" North 2north "north east" "$(printf 'a%.0s' {1..33})"; do
+    if world_register refused --world "$invalid" ||
+        [[ "$(CLAUDE_CODE_SESSION_ID="$world_sid" "$sc" registration)" != alpha ]] ||
+        [[ -e "$scratch/root/agents/refused" ]] ||
+        "$sc" lanes --world "$invalid" >/dev/null 2>&1; then
+        no "register and lanes refuse invalid world '$invalid' without writing"
+    else
+        ok "register and lanes refuse invalid world '$invalid' without writing"
+    fi
+done
+if world_register alpha:host --world north; then
+    no "register --world refuses a remote lane"
+else
+    ok "register --world refuses a remote lane"
+fi
+
+for failure in invalid empty nul nonzero timeout; do
+    case "$failure" in
+        invalid) body="printf 'Bad world\\n'"; reason="invalid or empty world" ;;
+        empty) body="printf '\\nvalid\\n'"; reason="invalid or empty world" ;;
+        nul) body="printf 'nor\\0th\\n'"; reason="invalid or empty world" ;;
+        nonzero) body="printf 'valid\\n'; echo noise >&2; exit 9"; reason="failed (exit 9)" ;;
+        timeout) body="printf 'valid\\n'; sleep 30"; reason="timed out" ;;
+    esac
+    printf '#!/usr/bin/env bash\n%s\n' "$body" > "$world_cmd"
+    if LANE_MAIL_WORLD_CMD="$world_cmd" world_register alpha &&
+        [[ "$(<"$world_file")" == north-2 && "$(<"$scratch/world.err")" == *"$reason"* ]] &&
+        [[ $(wc -l < "$scratch/world.err") == 1 ]]; then
+        ok "$failure discovery leaves an existing world alone and warns once"
+    else
+        no "$failure discovery leaves an existing world alone and warns once" "$(<"$scratch/world.err")"
+    fi
+done
+
+printf '#!/usr/bin/env bash\nprintf "Invalid\\n"\n' > "$world_cmd"
+if LANE_MAIL_WORLD_CMD="$world_cmd" world_register worldless &&
+    [[ ! -e "$scratch/root/agents/worldless/world" ]]; then
+    ok "failed discovery on a new lane leaves it worldless"
+else
+    no "failed discovery on a new lane leaves it worldless"
+fi
+
+mkdir -p "$scratch/world-config" "$scratch/root/threads/world-fixture"
+printf 'farhost far-dest\n' > "$scratch/world-config/lane-mail-peers"
+printf 'From: @alpha:farhost\n\n' > "$scratch/root/threads/world-fixture/fixture.msg"
+world_lanes() { FORK_SANDBOX_CONFIG_DIR="$scratch/world-config" "$sc" lanes "$@"; }
+lanes="$(world_lanes)"
+if awk -F '\t' '
+    NF != 5 { bad = 1 }
+    $2 == "alpha" && $5 == "north-2" { a = 1 }
+    $2 == "worldless" && $5 == "" { w = 1 }
+    $1 == "remote" && $2 == "alpha:farhost" && $5 == "" { r = 1 }
+    $1 == "peer" && $2 == "farhost" && $5 == "" { p = 1 }
+    END { exit !(a && w && r && p && !bad) }
+' <<<"$lanes"; then
+    ok "lanes emits five columns including empty worlds"
+else
+    no "lanes emits five columns including empty worlds" "$lanes"
+fi
+if [[ "$(world_lanes --world north-2)" == "$(awk -F '\t' '$2 == "alpha"' <<<"$lanes")" &&
+    -z "$(world_lanes --world north)" ]]; then
+    ok "lanes --world retains only rows with the exact recorded world"
+else
+    no "lanes --world retains only rows with the exact recorded world"
 fi
 
 printf '== lanes.json: register --dir (write path) ==\n'
