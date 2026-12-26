@@ -173,5 +173,24 @@ else
 fi
 check "removing all links restores the empty JSON array" '[]' "$(lm lineage --json)"
 
+printf '== worlds along a chain ==\n'
+mkdir -p "$root/agents/"{x,m,y,p,q,r,s,t}
+printf 'north\n' > "$root/agents/x/world"
+printf 'south\n' > "$root/agents/y/world"
+if lm wrap x --into m; then ok "a lane may wrap into a lane with no world"; else no "a lane may wrap into a lane with no world"; fi
+refuses "extending a chain into another world is refused" "the chain from @x" wrap m --into y
+lm unwrap x
+if lm wrap m --into y; then ok "a worldless lane may wrap into a world"; else no "a worldless lane may wrap into a world"; fi
+refuses "joining a chain that ends in another world is refused" "different worlds" wrap x --into m
+printf 'north\n' > "$root/agents/p/world"
+printf 'south\n' > "$root/agents/r/world"
+printf 'q\t1\n' > "$root/agents/p/wrapped"
+printf 'r\t1\n' > "$root/agents/q/wrapped"
+if lm wrap s --into t; then
+    ok "a mixed chain recorded earlier does not block an unrelated wrap"
+else
+    no "a mixed chain recorded earlier does not block an unrelated wrap"
+fi
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

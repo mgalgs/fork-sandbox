@@ -81,8 +81,11 @@
 # `wrap <lane> --into <major>` records that an existing local lane was
 # folded into another. Both names accept a leading @ and must name a
 # registered lane or mailbox; @all and @noreply are reserved. Chains are
-# allowed; a cycle, a self-wrap, or a link between two different recorded
-# worlds is refused. The record is <root>/agents/<lane>/wrapped, with the
+# allowed; a cycle, a self-wrap, or a wrap that would put two different
+# recorded worlds on one chain is refused -- every chain through <lane>,
+# from its first lane to its end, is checked, not just the new pair. The
+# check runs at wrap time only: re-registering a chained lane into
+# another world later is not refused. The record is <root>/agents/<lane>/wrapped, with the
 # major and the wrap time (epoch seconds) separated by a tab. Repeating the
 # same link keeps its time; changing the major records a fresh time and
 # prints a note on stderr. `unwrap <lane>` removes the link if present.
@@ -404,6 +407,31 @@ resolve_wrap() {
     done
 }
 
+# Dies unless every chain through $1 (first lane to end, using link_into)
+# holds at most one recorded world: a lane with no world between two
+# worlds must not bridge them.
+check_chain_worlds() {
+    local lane="$1" start node through first_lane first_world clash lane_world
+    local -A seen=()
+    for start in "${wrapped_lanes[@]}" "$lane"; do
+        seen=() node="$start" through=0 first_lane="" first_world="" clash=""
+        while [[ -n "$node" && -z "${seen[$node]:-}" ]]; do
+            seen[$node]=1
+            [[ "$node" != "$lane" ]] || through=1
+            read_world "$node"
+            if [[ -n "$lane_world" && -z "$first_world" ]]; then
+                first_lane="$node" first_world="$lane_world"
+            elif [[ -n "$lane_world" && "$lane_world" != "$first_world" && -z "$clash" ]]; then
+                clash="@$first_lane ($first_world) and @$node ($lane_world)"
+            fi
+            node="${link_into[$node]:-}"
+        done
+        if (( through )) && [[ -n "$clash" ]]; then
+            die "cannot wrap @$lane into @${link_into[$lane]}: the chain from @$start would join $clash, different worlds"
+        fi
+    done
+}
+
 wrap_lane() (
     local lane="$1" into="$2" dir="$LANE_MAIL_ROOT/agents/$1" old_world old_into resolved tmp
     local -a wrapped_lanes=()
@@ -422,6 +450,7 @@ wrap_lane() (
     if [[ "$old_into" == "$into" ]]; then return 0; fi
     link_into[$lane]="$into"
     resolve_wrap "$lane" || die "wrapping @$lane into @$into would create a cycle"
+    check_chain_worlds "$lane"
     mkdir -p -- "$dir"
     tmp="$(mktemp "$dir/.wrapped.XXXXXX")"
     trap 'rm -f -- "$tmp"' EXIT
