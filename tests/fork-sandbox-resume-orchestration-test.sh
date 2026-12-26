@@ -114,9 +114,11 @@ script_file="$(mktmp_dir /var/tmp/claude-scratch/fs-resumeorch-script.XXXXXX)/ac
 cat > "$real_stub/claude-sandboxed" <<'STUB'
 #!/usr/bin/env bash
 set -uo pipefail
-clone_dir="" prev=""
+clone_dir="" prev="" store="" resume_id=""
 for a in "$@"; do
     [[ "$a" == "--dangerously-skip-permissions" ]] && clone_dir="$prev"
+    [[ "$prev" == "--session-state" ]] && store="$a"
+    [[ "$prev" == "--resume-session" ]] && resume_id="$a"
     prev="$a"
 done
 prompt="$(cat)"
@@ -136,10 +138,22 @@ case "$action" in
     hang*)
         sleep "${action#hang }"
         ;;
+    price\ *|fallback\ *)
+        read -r kind cost expected_resume session_id <<< "$action"
+        if [[ "${resume_id:-none}" != "$expected_resume" ]]; then
+            printf 'unexpected resume session: %s\n' "$resume_id" >&2
+            exit 1
+        fi
+        if [[ "$kind" == fallback ]]; then
+            printf 'claude-sandboxed: resume failed, retrying fresh (session %s)\n' "$resume_id" >&2
+        fi
+        printf '{"session_id":"%s"}\n' "$session_id" >> "$store/$session_id.jsonl"
+        ;;
 esac
 git -c user.email=t@fork-sandbox.invalid -c user.name=Tester \
     -C "$clone_dir" commit --allow-empty -q -m "resumeorch commit $n"
-printf '{"type":"result","subtype":"success","total_cost_usd":0.01,"usage":{"input_tokens":5,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}\n'
+printf '{"type":"result","subtype":"success","total_cost_usd":%s,"session_id":"%s","usage":{"input_tokens":5,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}\n' \
+    "${cost:-0.01}" "${session_id:-}"
 exit 0
 STUB
 cat > "$real_stub/tmux" <<STUB
@@ -408,6 +422,53 @@ else
     [[ -s "$rd5/pid" ]] && kill -9 "$(cat "$rd5/pid")" 2>/dev/null
 fi
 [[ -n "$rd5" && -d "$rd5" ]] && tmpdirs+=("$rd5")
+
+printf '\n== --resume: Claude charges each run against its starting baseline ==\n'
+cost_proj="$(new_project)"
+cost_state="$(mktmp_dir /var/tmp/claude-scratch/fs-resumeorch-cost.XXXXXX)"
+cost_book="$cost_state/.fork-sandbox"
+cost_store="$cost_book/session-store"
+cost_id=aaaaaaaa-1111-1111-1111-111111111111
+fresh_id=bbbbbbbb-2222-2222-2222-222222222222
+printf '0\n' > "$count_file"
+{
+    printf 'price 131.125 none %s\n' "$cost_id"
+    printf 'price 146.375 %s %s\n' "$cost_id" "$cost_id"
+    printf 'price 149.5 %s %s\n' "$cost_id" "$cost_id"
+    printf 'price 2 %s %s\n' "$cost_id" "$cost_id"
+    printf 'price 2.5 %s %s\n' "$cost_id" "$cost_id"
+    printf 'fallback 3 %s %s\n' "$cost_id" "$fresh_id"
+} > "$script_file"
+cost_case=0
+while read -r label cumulative expected id; do
+    cost_case=$(( cost_case + 1 ))
+    cost_note="$cost_state/note-$cost_case.md"
+    printf 'do the next thing\n' > "$cost_note"
+    if [[ "$label" == old-store ]]; then
+        unlink "$cost_store/.fork-sandbox-cost-$id"
+    fi
+    cost_rd="$(run_fs --resume "$cost_state" --harness claude "$cost_proj" "$cost_note")"
+    if [[ -z "$cost_rd" ]] || ! wait_for_exit_code "$cost_rd" \
+        || ! flock -w 15 "$cost_book/lock" -c true; then
+        no "Claude cost ($label): run finished" "$cost_rd"
+        break
+    fi
+    tmpdirs+=("$cost_rd")
+    check "Claude cost ($label): summary charges this run and preserves usage" "$expected|$expected|5" \
+        "$(jq -r '[.cost_usd, .total_cost_usd, .usage.input_tokens] | join("|")' "$cost_rd/summary.json" 2>/dev/null)"
+    check "Claude cost ($label): the run log carries the same spend" "$expected|$expected" \
+        "$(jq -r --arg id "${cost_rd##*/}" 'select(.run_id == $id)
+            | [.cost_usd, .total_cost_usd] | join("|")' "$launcher_home/.claude/sandbox-runs.jsonl" 2>/dev/null)"
+    check "Claude cost ($label): the store holds the ending cumulative cost" "$cumulative" \
+        "$(cat "$cost_store/.fork-sandbox-cost-$id" 2>/dev/null)"
+done <<EOF
+fresh 131.125 131.125 $cost_id
+resume 146.375 15.25 $cost_id
+resume-again 149.5 3.125 $cost_id
+reset 2 2 $cost_id
+old-store 2.5 2.5 $cost_id
+fallback 3 3 $fresh_id
+EOF
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

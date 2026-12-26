@@ -11433,7 +11433,7 @@ case " $* " in
         if [[ -n "${K8S_STUB_WORK_DIR:-}" ]]; then
             ( cd "$K8S_STUB_WORK_DIR" && find . -maxdepth 1 \
                 \( -name "events*.jsonl" -o -name "pi-stderr.log" -o -name "claude-stderr.log" \
-                   -o -name "claude-stderr-*.log" -o -name "handoff-*.md" -o -name "refresh.json" \
+                   -o -name "claude-stderr-*.log" -o -name "claude-resume-cost.json" -o -name "handoff-*.md" -o -name "refresh.json" \
                    -o -name "continuation-prompt-*.md" -o -name "refresh.log" \) \
                 | tar cf - --files-from=- ) || true
         fi
@@ -15730,12 +15730,18 @@ claude_block_run() {
         '  printf "%s %s\n" "$s" "$g" >> "$CLAUDE_STUB_RECORD.guard"' \
         '  printf 3 > "$g"' \
         'fi' \
+        'priced_result() {' \
+        '  printf "{}\n" >> "$HOME/.claude/projects/$CLAUDE_STUB_ID.jsonl"' \
+        '  printf '"'"'{"type":"result","total_cost_usd":%s,"session_id":"%s","usage":{"input_tokens":7}}\n'"'"' "$CLAUDE_STUB_COST" "$CLAUDE_STUB_ID"' \
+        '}' \
         'case "$CLAUDE_STUB_MODE" in' \
+        '  cost) priced_result; exit 0 ;;' \
         '  resume-fail)' \
         '    if printf "%s" "$*" | grep -q -- "--resume"; then' \
         '      echo "No conversation found with session ID: abc" >&2' \
         '      exit 1' \
         '    fi' \
+        '    [[ -z "${CLAUDE_STUB_COST:-}" ]] || priced_result' \
         '    exit 0 ;;' \
         '  other-fail)' \
         '    echo "some other unrelated error" >&2' \
@@ -23660,6 +23666,48 @@ else
         "$(cat "$legacy_cost_rd/summary.json" 2>/dev/null)"
 fi
 
+# Run the legacy pod's actual Claude block, then collect its event and store
+# tars. Each wake seeds its pod from the host store collected by the last.
+legacy_resume_id=aaaaaaaa-1111-1111-1111-111111111111
+legacy_fresh_id=bbbbbbbb-2222-2222-2222-222222222222
+legacy_resume_store="$(newdir)"; tmpdirs+=("$legacy_resume_store")
+while read -r legacy_case legacy_mode legacy_id legacy_prior legacy_gross legacy_net legacy_total; do
+    if [[ "$legacy_case" == old-store ]]; then
+        unlink "$legacy_resume_store/.fork-sandbox-cost-$legacy_id"
+    fi
+    CLAUDE_STUB_COST="$legacy_gross" CLAUDE_STUB_ID="$legacy_id" \
+        claude_block_run "$legacy_mode" "${legacy_prior#none}" \
+        'cp -a "$legacy_resume_store/." "$CLAUDE_BLOCK_STORE/"'
+    legacy_resume_work="$(dirname "$CLAUDE_BLOCK_CLONE")"
+    printf '%s\n' '{"type":"result","total_cost_usd":0.025}' \
+        > "$legacy_resume_work/events-review-1.jsonl"
+    legacy_resume_rd="$(mktemp -d /var/tmp/claude-scratch/forks/claude-fork-sandbox.fs-k8s-test-cost.XXXXXX)"
+    tmpdirs+=("$legacy_resume_rd")
+    printf 'version=1\nharness=claude\nmodel=sonnet\nPROJECT=%s\nsession_state=%s\nresume_session=%s\n' \
+        "$proj_dir" "$legacy_resume_store" "${legacy_prior#none}" > "$legacy_resume_rd/run.env"
+    if K8S_STUB_RUN_COMPLETE=0 K8S_STUB_WORK_DIR="$legacy_resume_work" \
+        K8S_STUB_SESSION_DIR="$CLAUDE_BLOCK_STORE" K8S_STUB_SESSION_RC=0 \
+        collectstub_collect "$legacy_cost_log" "$legacy_cost_out" \
+        --branch "fs-k8s-test-legacy-cost-$legacy_case" --run-dir "$legacy_resume_rd" "$proj_dir"; then
+        check "legacy Claude cost ($legacy_case): summary charges this run and adds review cost" \
+            "$legacy_net|$legacy_total|7" "$(jq -r '[.cost_usd, .total_cost_usd, .usage.input_tokens] | join("|")' "$legacy_resume_rd/summary.json" 2>/dev/null)"
+        check "legacy Claude cost ($legacy_case): run log carries the same spend" "$legacy_net|$legacy_total" \
+            "$(jq -r --arg id "${legacy_resume_rd##*/}" 'select(.run_id == $id)
+                | [.cost_usd, .total_cost_usd] | join("|")' "$k8s_test_runlog" 2>/dev/null)"
+        check "legacy Claude cost ($legacy_case): collected store carries the ending cumulative cost" \
+            "$legacy_gross" "$(cat "$legacy_resume_store/.fork-sandbox-cost-$legacy_id" 2>/dev/null)"
+    else
+        no "legacy Claude cost ($legacy_case): collect succeeds" "$(cat "$legacy_cost_out")"
+    fi
+done <<EOF
+fresh cost $legacy_resume_id none 131.125 131.125 131.15
+resume cost $legacy_resume_id $legacy_resume_id 146.375 15.25 15.275
+resume-again cost $legacy_resume_id $legacy_resume_id 149.5 3.125 3.15
+reset cost $legacy_resume_id $legacy_resume_id 2 2 2.025
+old-store cost $legacy_resume_id $legacy_resume_id 2.5 2.5 2.525
+fallback resume-fail $legacy_fresh_id $legacy_resume_id 3 3 3.025
+EOF
+
 legacy_usage_rd="$(mktemp -d /var/tmp/claude-scratch/forks/claude-fork-sandbox.fs-k8s-test-usage.XXXXXX)"
 tmpdirs+=("$legacy_usage_rd")
 printf 'version=1\nharness=claude\nmodel=sonnet\nPROJECT=%s\n' "$proj_dir" > "$legacy_usage_rd/run.env"
@@ -26486,6 +26534,12 @@ if [[ -n "${RUN_DIR:-}" && -f "$RUN_DIR/.leg-req/$n/session.tar" ]]; then
     mkdir -p "$HOME/.claude/projects/$wsess_slug"
     printf '{"leg-wrote":"call %s"}\n' "$n" > "$HOME/.claude/projects/$wsess_slug/leg-written-$n.jsonl"
 fi
+cost=0.01
+session_id=""
+if [[ " $* " == *" --resume "* ]]; then
+    cost=10.01
+    session_id="deadbeef-0000-0000-0000-000000000000"
+fi
 action="$(sed -n "${n}p" "$FAKE_SCRIPT" 2>/dev/null)"
 verdict_name="$(printf '%s\n' "$prompt" | sed -nE 's#.*\.git/(s[0-9]+-verdict\.md|maintainer-verdict\.md).*#\1#p' | head -1)"
 [[ -n "$verdict_name" ]] || verdict_name=review-verdict.md
@@ -26505,7 +26559,8 @@ fail)
     exit 1
     ;;
 esac
-printf '{"type":"result","subtype":"success","total_cost_usd":0.01,"usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}\n'
+printf '{"type":"result","subtype":"success","total_cost_usd":%s,"session_id":"%s","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}\n' \
+    "$cost" "$session_id"
 exit 0
 STUB
 cp "$wsess_stub_bin/claude" "$wsess_stub_bin/pi"
@@ -26555,6 +26610,7 @@ git -C "$wsess_pod_work/clone" checkout -q -b "$wsess_branch" "$walk_base_sha"
 # there is something real for leg 1 to be seeded from and snapshot back.
 mkdir -p "$wsess_pod_work/session-store"
 printf '{"seed":true,"id":"%s"}\n' "$wsess_resume_id" > "$wsess_pod_work/session-store/$wsess_resume_id.jsonl"
+printf '10\n' > "$wsess_pod_work/session-store/.fork-sandbox-cost-$wsess_resume_id"
 
 wsess_count="$(mktemp)"; tmpdirs+=("$wsess_count")
 wsess_argv_log="$(mktemp)"; tmpdirs+=("$wsess_argv_log")
@@ -26618,6 +26674,10 @@ check "the --session-state walk makes exactly 5 leg calls, same as the plain leg
     "5" "$(cat "$wsess_count" 2>/dev/null)"
 check "the --session-state walk's progress.json shows every step done" \
     "done,done,done,done" "$(jq -r '[.steps[].state] | join(",")' "$wsess_run_dir/progress.json" 2>/dev/null)"
+check "the composed pod charges its resumed implement leg's delta" "0.01" \
+    "$(jq -r '.cost_usd' "$wsess_run_dir/summary.json" 2>/dev/null)"
+check "the composed pod saves the implement leg's cumulative cost in its session store" "10.01" \
+    "$(cat "$wsess_pod_work/session-store/.fork-sandbox-cost-$wsess_resume_id" 2>/dev/null)"
 
 # The positive case: request 1 is the pipeline's own first code step's
 # pass 1 -- the one leg _fs_impl_attempt sets fs_leg_wants_session for --
