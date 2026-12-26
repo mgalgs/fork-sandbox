@@ -1209,6 +1209,9 @@ run_claude_continuations() {
             rc=0
             run_claude_attempt "$prompt" "$last_events" \
                 "$work_dir/claude-stderr-continuation-$n.log" || rc=$?
+            if [[ "$SESSION_HARNESS_STORE" == 1 ]]; then
+                fs_claude_cost_record "$HOME/.claude/projects" "$last_events"
+            fi
             pi_rc=$rc
             echo "fork-sandbox-k8s-entrypoint: claude exited $rc" >&2
             fs_refresh_window_mismatch "$last_events" \
@@ -1624,8 +1627,11 @@ else
     # what the retry below falls back to. Built the same way
     # claude-sandboxed builds its own TARGET_CMD/TARGET_CMD_FRESH pair.
     claude_argv_fresh=("${claude_argv[@]}")
+    claude_cost_resume_id="$RESUME_SESSION"
+    claude_cost_baseline=""
     if [[ -n "$RESUME_SESSION" ]]; then
         claude_argv=("${claude_argv[0]}" --resume "$RESUME_SESSION" "${claude_argv[@]:1}")
+        claude_cost_baseline="$(fs_claude_cost_baseline "$session_store_dir" "$RESUME_SESSION")"
     fi
 
     # $1 stdin, $2 events, $3 stderr: leg 1's own files unless a
@@ -1682,10 +1688,21 @@ else
         && grep -qiE "$RESUME_FAIL_RE" "$work_dir/claude-stderr.log"; then
         echo "fork-sandbox-k8s-entrypoint: resume failed, retrying fresh" \
             "(session $RESUME_SESSION)" >&2
+        claude_cost_resume_id=""
+        claude_cost_baseline=""
         claude_argv=("${claude_argv_fresh[@]}")
         pi_rc=0
         run_claude_attempt || pi_rc=$?
         echo "fork-sandbox-k8s-entrypoint: claude exited $pi_rc" >&2
+    fi
+    if [[ "$SESSION_HARNESS_STORE" == 1 ]]; then
+        fs_claude_cost_record "$HOME/.claude/projects" "$work_dir/events.jsonl" "$claude_cost_resume_id"
+        # Collect needs the starting baseline even after it pulls the store
+        # with the ending cost. This evidence belongs to the first attempt,
+        # which may subsequently be archived as events-attempt-1.jsonl.
+        if [[ -n "$claude_cost_baseline" ]]; then
+            printf '%s\n' "$claude_cost_baseline" > "$work_dir/claude-resume-cost.json"
+        fi
     fi
 
     # A claude leg that STILL fails, on an auth or transient provider error
@@ -1721,6 +1738,9 @@ else
         claude_argv=("${claude_argv_fresh[@]}")
         pi_rc=0
         run_claude_attempt || pi_rc=$?
+        if [[ "$SESSION_HARNESS_STORE" == 1 ]]; then
+            fs_claude_cost_record "$HOME/.claude/projects" "$work_dir/events.jsonl"
+        fi
         echo "fork-sandbox-k8s-entrypoint: claude exited $pi_rc" >&2
         if (( pi_rc == 0 )); then
             echo "fork-sandbox-k8s-entrypoint: claude succeeded on retry" \

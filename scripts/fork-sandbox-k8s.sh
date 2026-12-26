@@ -12041,11 +12041,15 @@ cmd_collect() {
         evidence_ok=false
         refresh_cleanup_ok=false
     fi
+    if ! rm -f -- "$evidence_dir/claude-resume-cost.json"; then
+        echo "fork-sandbox-k8s: warning: could not remove the previous claude-resume-cost.json from $evidence_dir; evidence not captured in full." >&2
+        evidence_ok=false
+    fi
     local events_tar events_err events_rc=0 events_capture_ok=true
     events_tar="$(mktemp)"
     events_err="$(mktemp)"
     kubectl exec --request-timeout=60s -c agent "$pod_name" -- \
-            sh -c 'cd /work && find . -maxdepth 1 -name "events*.jsonl" -o -name "pi-stderr.log" -o -name "claude-stderr.log" -o -name "claude-stderr-*.log" -o -name "handoff-*.md" -o -name "continuation-prompt-*.md" -o -name "refresh.json" -o -name "refresh.log" | tar cf - --files-from=-' \
+            sh -c 'cd /work && find . -maxdepth 1 -name "events*.jsonl" -o -name "pi-stderr.log" -o -name "claude-stderr.log" -o -name "claude-stderr-*.log" -o -name "claude-resume-cost.json" -o -name "handoff-*.md" -o -name "continuation-prompt-*.md" -o -name "refresh.json" -o -name "refresh.log" | tar cf - --files-from=-' \
             2> "$events_err" \
             | head -c "$((FS_RUN_EVIDENCE_MAX_BYTES + 1))" > "$events_tar" \
             || events_rc=$?
@@ -12705,6 +12709,7 @@ cmd_collect() {
         # the total unknown; token usage can still be reported.
         local run_log_accounting='{}' run_log_cost="" run_log_total="" run_log_usage=""
         local run_log_event run_log_leg_cost run_log_cost_unknown=false
+        local run_log_cost_baseline=""
         if [[ "$runner_mode" != 1 && "$run_log_harness" == claude \
             && "$events_capture_ok" == true && -s "$evidence_dir/events.jsonl" ]]; then
             run_log_cost="$("$script_dir/fork-sandbox-format.sh" --cost "$evidence_dir/events.jsonl" 2>/dev/null || true)"
@@ -12712,6 +12717,12 @@ cmd_collect() {
             [[ "$run_log_cost" =~ ^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]] || run_log_cost=""
             if [[ -n "$run_log_cost" ]]; then
                 run_log_cost="$(jq -n --argjson v "$run_log_cost" '$v | select((isnan or isinfinite or . > 1e15) | not)' 2>/dev/null || true)"
+            fi
+            if [[ "$evidence_ok" == true ]] && [[ -n "$(read_env_value "$run_dir/run.env" resume_session || true)" ]]; then
+                run_log_cost_baseline="$(fs_claude_read_cost_baseline "$evidence_dir/claude-resume-cost.json")"
+            fi
+            if [[ -n "$run_log_cost_baseline" && ! -f "$evidence_dir/events-attempt-1.jsonl" ]]; then
+                run_log_cost="$(fs_claude_run_cost "$run_log_cost" "$run_log_cost_baseline")"
             fi
             if [[ -n "$run_log_cost" ]]; then
                 run_log_total="$run_log_cost"
@@ -12725,6 +12736,9 @@ cmd_collect() {
                     run_log_leg_cost="$(jq -n --argjson v "$run_log_leg_cost" '$v | select((isnan or isinfinite or . > 1e15) | not)' 2>/dev/null || true)"
                 else
                     run_log_leg_cost=""
+                fi
+                if [[ "$run_log_event" == "$evidence_dir/events-attempt-1.jsonl" && -n "$run_log_cost_baseline" ]]; then
+                    run_log_leg_cost="$(fs_claude_run_cost "$run_log_leg_cost" "$run_log_cost_baseline")"
                 fi
                 if [[ -n "$run_log_leg_cost" && "$run_log_cost_unknown" == false ]]; then
                     run_log_cost="$(jq -n --argjson a "$run_log_cost" --argjson b "$run_log_leg_cost" '($a + $b) * 1000000 | round / 1000000')"

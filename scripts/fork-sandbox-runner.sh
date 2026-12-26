@@ -584,17 +584,20 @@ fs_leg_retry_wait() {
 # but a caller MUST treat the combined leg cost as unknown, not as
 # fs_retry_extra_cost alone, whenever fs_retry_cost_unknown is 1 or its own
 # final-attempt cost is itself unpriced: a sum is only honest when every
-# part is a number.
+# part is a number. Optional store and resume id apply to the first coding
+# attempt. Its retries are fresh. fs_retry_cost_baseline belongs to the
+# final attempt, and archived costs are already adjusted here.
 fs_run_claude_leg_with_retry() {
     local harness="$1" events_file="$2" sandbox_log="$3" desc="$4" \
-        attempt_fn="$5" fmt="$6"
+        attempt_fn="$5" fmt="$6" store="${7:-}" resume_id="${8:-}"
     local rc err attempt=0 delay num_delays="${#FS_LEG_RETRY_DELAYS_ARR[@]}"
-    local leg_started
+    local leg_started baseline=""
     leg_started="$(date +%s)"
     fs_retry_records='[]'
     fs_retry_count=0
     fs_retry_extra_cost=""
     fs_retry_cost_unknown=0
+    fs_retry_cost_baseline=""
     # A runner re-run by hand in the same run dir (see the pi-session-copy
     # precedent above, in run_leg) is the case that leaves a stale
     # "<events_file>.attemptN" from an earlier invocation lying around; the
@@ -603,8 +606,22 @@ fs_run_claude_leg_with_retry() {
     # made its first attempt yet, so any archive already at this name belongs
     # to a previous invocation, never this one.
     rm -f -- "$events_file".attempt* 2>/dev/null
+    if [[ "$harness" == claude && -n "$store" ]]; then
+        baseline="$(fs_claude_cost_baseline "$store" "$resume_id")"
+    fi
     "$attempt_fn"
     rc="$_fs_leg_attempt_rc"
+    if [[ "$harness" == claude && -n "$store" ]]; then
+        # The local and split-pod wrappers both log this when they have
+        # switched to a fresh session within the initial coding attempt.
+        if [[ -n "$resume_id" ]] && grep -qE \
+            '^(claude-sandboxed|fork-sandbox-k8s-leg): resume failed, retrying fresh($| \()' "$sandbox_log"; then
+            baseline=""
+            resume_id=""
+        fi
+        fs_claude_cost_record "$store" "$events_file" "$resume_id"
+        fs_retry_cost_baseline="$baseline"
+    fi
     err=""
     [[ "$rc" != 0 ]] && err="$(fs_harness_error "$harness" "$events_file")"
     fs_retry_rc="$rc"
@@ -628,6 +645,8 @@ fs_run_claude_leg_with_retry() {
             [[ -n "$fs_retry_records" ]] || fs_retry_records='[]'
             "$attempt_fn"
             rc="$_fs_leg_attempt_rc"
+            fs_claude_cost_record "$store" "$events_file"
+            fs_retry_cost_baseline=""
             err=""
             [[ "$rc" != 0 ]] && err="$(fs_harness_error "$harness" "$events_file")"
             fs_retry_rc="$rc"
@@ -650,6 +669,9 @@ fs_run_claude_leg_with_retry() {
         for f in "$events_file".attempt*; do
             [[ -f "$f" ]] || continue
             cost_i="$("$fmt" --cost "$f" 2>/dev/null)"
+            if [[ "$f" == "$events_file.attempt1" ]]; then
+                cost_i="$(fs_claude_run_cost "$cost_i" "$baseline")"
+            fi
             if [[ "$cost_i" =~ ^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]]; then
                 if [[ -n "$fs_retry_extra_cost" ]]; then
                     fs_retry_extra_cost="$(jq -n --argjson a "$fs_retry_extra_cost" --argjson b "$cost_i" \
@@ -735,6 +757,13 @@ cont_sandbox_cmd=("${cont_sandbox_cmd[@]-${sandbox_cmd[@]}}")
 
 events="$run_dir/events.jsonl"
 sandbox_log="$run_dir/sandbox.log"
+claude_cost_store=""
+if [[ "$harness" == claude && -n "$session_state" ]]; then
+    claude_cost_store="$session_state"
+    if (( runner_in_sandbox )); then
+        claude_cost_store="${FORK_SANDBOX_K8S_WORK_DIR:-/work}/session-store"
+    fi
+fi
 
 printf '%s\n' "$$" > "$run_dir/pid"
 # Drop the previous run's exit code, so a manual re-run reads as running
@@ -1341,7 +1370,7 @@ _fs_impl_attempt() {
     fs_leg_wants_session=0
 }
 fs_run_claude_leg_with_retry "$harness" "$events" "$sandbox_log" \
-    "the implement leg" _fs_impl_attempt "$formatter"
+    "the implement leg" _fs_impl_attempt "$formatter" "$claude_cost_store" "$resume_session"
 rc="$fs_retry_rc"
 impl_leg_retries_count="$fs_retry_count"
 impl_leg_retries_json="$fs_retry_records"
@@ -1722,6 +1751,9 @@ elif [[ "$usage_source" == "agy" ]]; then
     run_cost="$(fs_agy_cost "$events")"
 elif [[ -n "$formatter" && -s "$events" ]]; then
     run_cost="$("$formatter" --cost "$events" 2>/dev/null)"
+    if [[ -n "${fs_retry_cost_baseline:-}" ]]; then
+        run_cost="$(fs_claude_run_cost "$run_cost" "$fs_retry_cost_baseline")"
+    fi
     run_usage="$("$formatter" --usage "$events" 2>/dev/null)"
 fi
 # A reader should not have to tell "no tokens" from "tokens not reported".
@@ -2000,7 +2032,7 @@ if [[ "$refresh_enabled" == "1" && "$fs_impl_leg_ran_at_step1" == 1 ]]; then
             # retry driver moves aside between attempts and what its cost
             # accounting below reads.
             fs_run_claude_leg_with_retry "$harness" "$cont_events" "$sandbox_log" \
-                "continuation leg $leg_no" _fs_cont_attempt "$formatter"
+                "continuation leg $leg_no" _fs_cont_attempt "$formatter" "$claude_cost_store"
             rc="$fs_retry_rc"
             total_leg_retries=$(( total_leg_retries + fs_retry_count ))
             fs_archive_inbox "$leg_no" "$harness" "$rc"

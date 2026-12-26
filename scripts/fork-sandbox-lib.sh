@@ -2059,6 +2059,62 @@ fs_session_discover_id() {
     esac
 }
 
+# Cost baselines are keyed by transcript id so a fresh continuation or retry
+# can add its own baseline without replacing the previous session's. The
+# files ride with the store but have no .jsonl suffix for session discovery.
+fs_claude_cost_baseline() {
+    local store="$1" id="$2"
+    [[ -n "$store" && "$id" =~ ^[0-9a-f][0-9a-f-]{7,63}$ ]] || return 0
+    fs_claude_read_cost_baseline "$store/.fork-sandbox-cost-$id"
+}
+
+fs_claude_read_cost_baseline() {
+    local file="$1" value
+    [[ -f "$file" && ! -L "$file" ]] || return 0
+    value="$(head -c 128 -- "$file" 2>/dev/null)" || return 0
+    if [[ "$value" =~ ^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]]; then
+        jq -nr --argjson value "$value" '$value | select(. > 0 and . <= 1e15)' 2>/dev/null || true
+    fi
+}
+
+# Record the cumulative result before any per-run subtraction. An attempt
+# with no priced result leaves the last observed cost available for resume.
+fs_claude_cost_record() {
+    local store="$1" events="$2" resume_id="${3:-}" id cost tmp file
+    [[ -d "$store" && -s "$events" ]] || return 0
+    read -r cost id < <(jq -Rn -r '
+        reduce (inputs | fromjson? | objects | select(.type == "result")
+            | select(.total_cost_usd != null)) as $result (null; $result)
+        | select(.total_cost_usd | type == "number" and . >= 0 and . <= 1e15)
+        | [.total_cost_usd, (.session_id | strings
+              | select(test("^[0-9a-f][0-9a-f-]{7,63}$")))]
+        | @tsv' "$events" 2>/dev/null) || return 0
+    if [[ -z "$id" ]]; then
+        id="${resume_id:-$(fs_session_discover_id claude "$store" "")}"
+    fi
+    [[ "$id" =~ ^[0-9a-f][0-9a-f-]{7,63}$ ]] || return 0
+    file="$store/.fork-sandbox-cost-$id"
+    if ! { [[ ! -d "$file" ]] &&
+        tmp="$(mktemp "$store/.fork-sandbox-cost.XXXXXX")" &&
+        printf '%s\n' "$cost" > "$tmp" &&
+        mv -f -- "$tmp" "$file"; }; then
+        [[ -z "${tmp:-}" ]] || rm -f -- "$tmp"
+        printf 'fork-sandbox: could not save the Claude cost baseline for %s\n' "$id" >&2
+    fi
+}
+
+# Preserve the raw cost for fresh runs, old stores, and reset counters.
+fs_claude_run_cost() {
+    local cost="$1" baseline="$2"
+    if [[ -n "$baseline" && "$cost" =~ ^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]]; then
+        jq -nr --argjson cost "$cost" --argjson baseline "$baseline" '
+            if $cost < $baseline then $cost
+            else ($cost - $baseline) * 1000000 | round / 1000000 end' 2>/dev/null
+    else
+        printf '%s' "$cost"
+    fi
+}
+
 # The sandbox backend: the executable that actually isolates a run.
 # FORK_SANDBOX_BACKEND names it and defaults to bwrap, so the resolved name is
 # sandbox-backend-$FORK_SANDBOX_BACKEND. PATH comes first, which is how a
