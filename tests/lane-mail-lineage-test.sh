@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# lane-mail-lineage-test.sh -- Exercise wrap records, lineage and delivery
+# notices with a scratch mail root and session registry.
+
+set -uo pipefail
+
+repo_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+scratch="$(mktemp -d)"
+root="$scratch/root"
+reg_name="lane-mail-lineage-test-$$"
+reg_dir="/tmp/claude-$(id -u)/$reg_name"
+cleanup() { rm -rf -- "$scratch" "$reg_dir"; }
+trap cleanup EXIT
+
+cp -R "$repo_dir/scripts" "$scratch/scripts"
+mkdir -p "$scratch/mods/lane-complete" "$scratch/config" "$reg_dir"
+cp -R "$repo_dir/mods/lane-complete/bin" "$scratch/mods/lane-complete/bin"
+sed -i "s|^LANE_MAIL_ROOT=.*|LANE_MAIL_ROOT=$root|" "$scratch/scripts/lane-mail-lib.sh"
+sed -i "s|^LANES_DIR=.*|LANES_DIR=\"/tmp/claude-\$(id -u)/$reg_name\"|" "$scratch/scripts/lane-mail.sh"
+export FORK_SANDBOX_CONFIG_DIR="$scratch/config" TZ=America/Los_Angeles
+printf 'LANE_MAIL_PEER_NAME=local-host\n' > "$FORK_SANDBOX_CONFIG_DIR/lane-mail.env"
+unset LANE_MAIL_WORLD_CMD
+
+pass=0 fail=0
+ok() { printf '  ok    %s\n' "$1"; pass=$(( pass + 1 )); }
+no() { printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2"; fail=$(( fail + 1 )); }
+check() {
+    if [[ "$2" == "$3" ]]; then ok "$1"; else no "$1" "expected '$2', got '$3'"; fi
+}
+lm() { "$scratch/scripts/lane-mail.sh" "$@"; }
+refuses() {
+    local label="$1" reason="$2" error
+    shift 2
+    if error="$(lm "$@" 2>&1)" || [[ "$error" != *"$reason"* ]]; then
+        no "$label" "$error"
+    else
+        ok "$label"
+    fi
+}
+has_message() { lm inbox "$1" --all | cut -f1 | grep -Fxc -- "$2"; }
+note_count() { grep -Fc "was wrapped into" "$scratch/stderr"; }
+
+printf '== wrap and lineage ==\n'
+check "an empty JSON listing is an array" '[]' "$(lm lineage --json)"
+check "an empty text listing is silent" '' "$(lm lineage)"
+mkdir -p "$root/agents/"{a,a-next,b,c,d,other,all,noreply}
+printf 'north\n' > "$root/agents/a/world"
+printf 'north\n' > "$root/agents/b/world"
+printf 'south\n' > "$root/agents/other/world"
+printf 'registered\n' > "$reg_dir/session"
+if lm wrap @a --into @b && lm wrap b --into c && lm wrap a-next --into registered; then
+    ok "wrap accepts local mailboxes, a registered-only lane, leading @ and chains"
+else
+    no "wrap accepts local mailboxes, a registered-only lane, leading @ and chains"
+fi
+record="$root/agents/a/wrapped"
+if [[ "$(<"$record")" =~ ^b$'\t'[0-9]+$ ]]; then
+    ok "the wrap record holds the immediate major and epoch seconds"
+else
+    no "the wrap record holds the immediate major and epoch seconds"
+fi
+
+refuses "self-wrap is refused" "into itself" wrap a --into a
+refuses "a transitive cycle is refused" "cycle" wrap c --into a
+refuses "a cross-world link is refused" "different worlds" wrap a --into other
+refuses "an unknown source is refused" "not a lane" wrap missing --into a
+refuses "an unknown major is refused" "not a lane" wrap a --into missing
+refuses "a remote source is refused" "invalid local lane" wrap a:local-host --into c
+refuses "a remote major is refused" "invalid local destination" wrap a --into c:far
+refuses "an empty major is refused" "invalid local destination" wrap a --into ""
+refuses "the broadcast address is refused" "invalid local lane" wrap @all --into a
+refuses "the one-way address is refused" "invalid local destination" wrap a --into @noreply
+refuses "unwrap refuses a remote address" "invalid local lane" unwrap a:far
+
+# Pin times so idempotence and the two time formats can be tested without
+# sleeping or depending on the clock tick when the command ran.
+printf 'b\t1\n' > "$record"
+printf 'registered\t2\n' > "$root/agents/a-next/wrapped"
+printf 'c\t3\n' > "$root/agents/b/wrapped"
+if lm wrap a --into b 2>"$scratch/stderr" &&
+    [[ "$(<"$record")" == $'b\t1' && ! -s "$scratch/stderr" ]]; then
+    ok "repeating the same link keeps its original timestamp and stays silent"
+else
+    no "repeating the same link keeps its original timestamp and stays silent"
+fi
+check "text lineage is name-sorted, local time, and resolves the chain" \
+    $'a\tb\t1969-12-31 16:00\tc\na-next\tregistered\t1969-12-31 16:00\tregistered\nb\tc\t1969-12-31 16:00\tc' \
+    "$(lm lineage)"
+if lm lineage --json > "$scratch/lineage.json" &&
+    python3 - "$scratch/lineage.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as result:
+    assert json.load(result) == [
+        {"lane": "a", "into": "b", "resolved": "c", "wrapped_at": "1970-01-01T00:00:01Z", "world": "north"},
+        {"lane": "a-next", "into": "registered", "resolved": "registered", "wrapped_at": "1970-01-01T00:00:02Z", "world": None},
+        {"lane": "b", "into": "c", "resolved": "c", "wrapped_at": "1970-01-01T00:00:03Z", "world": "north"},
+    ]
+PY
+then
+    ok "JSON lineage has sorted rows, UTC timestamps, worlds and resolved endpoints"
+else
+    no "JSON lineage has sorted rows, UTC timestamps, worlds and resolved endpoints"
+fi
+check "wrapped lanes still appear in lanes" $'mailbox\ta\t\t\tnorth' \
+    "$(lm lanes --world north | awk -F '\t' '$2 == "a"')"
+
+if lm wrap a --into d 2>"$scratch/stderr" &&
+    [[ "$(<"$record")" =~ ^d$'\t'[0-9]+$ && "$(<"$record")" != $'d\t1' &&
+       "$(<"$scratch/stderr")" == *"@b -> @d"* && $(wc -l < "$scratch/stderr") == 1 ]]; then
+    ok "repointing a link refreshes its time and warns once"
+else
+    no "repointing a link refreshes its time and warns once"
+fi
+
+printf '== delivery notices ==\n'
+printf 'd\t1\n' > "$record"
+printf 'message body\n' > "$scratch/body"
+if id="$(lm send --from @c --to @a:local-host --cc '@a, @b' --subject lineage --body "$scratch/body" 2>"$scratch/stderr")" &&
+    [[ "$(note_count)" == 2 ]] &&
+    grep -Fxq 'lane-mail: @a was wrapped into @d (1969-12-31 16:00); delivered to @a' "$scratch/stderr" &&
+    grep -Fxq 'lane-mail: @b was wrapped into @c (1969-12-31 16:00); delivered to @b' "$scratch/stderr"; then
+    ok "send reports each wrapped lane once, including a host-qualified local lane"
+else
+    no "send reports each wrapped lane once, including a host-qualified local lane" "$(<"$scratch/stderr")"
+fi
+check "send is delivered to the addressed lane and not its major" '1 0' \
+    "$(has_message a "$id") $(has_message d "$id")"
+
+if reply="$(lm reply --from @a --reply-to "$id" --body "$scratch/body" 2>"$scratch/stderr")" &&
+    [[ "$(note_count)" == 1 ]] &&
+    grep -Fxq 'lane-mail: @b was wrapped into @c (1969-12-31 16:00); delivered to @b' "$scratch/stderr" &&
+    [[ "$(has_message b "$reply")" == 1 ]]; then
+    ok "reply-all warns for the inherited recipient, leaving out the replying lane"
+else
+    no "reply-all warns for the inherited recipient, leaving out the replying lane" "$(<"$scratch/stderr")"
+fi
+
+if lm send --from @c --to @all --subject broadcast --body "$scratch/body" > /dev/null 2>"$scratch/stderr" &&
+    [[ "$(note_count)" == 3 ]]; then
+    ok "broadcast warns for its wrapped recipients"
+else
+    no "broadcast warns for its wrapped recipients" "$(<"$scratch/stderr")"
+fi
+if lm reply --from @c --to @a --reply-to missing --body "$scratch/body" > /dev/null 2>"$scratch/stderr" ||
+    [[ "$(note_count)" != 0 ]]; then
+    no "a failed delivery has no wrapped notice" "$(<"$scratch/stderr")"
+else
+    ok "a failed delivery has no wrapped notice"
+fi
+
+if lm unwrap @a && lm unwrap a > "$scratch/stdout" 2>"$scratch/stderr" &&
+    [[ ! -e "$record" && ! -s "$scratch/stdout" && ! -s "$scratch/stderr" ]] &&
+    lm unwrap b && lm unwrap a-next; then
+    ok "unwrap removes the record and succeeds silently when repeated"
+else
+    no "unwrap removes the record and succeeds silently when repeated"
+fi
+check "removing all links restores the empty JSON array" '[]' "$(lm lineage --json)"
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail"
+(( fail == 0 ))
