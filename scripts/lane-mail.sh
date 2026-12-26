@@ -283,7 +283,6 @@ lock_lane_metadata() {
 
 set_world() (
     local lane="$1" world="$2" dir="$LANE_MAIL_ROOT/agents/$1" tmp
-    lock_lane_metadata || return
     read_world "$lane"
     [[ "$lane_world" != "$world" ]] || return 0
     mkdir -p -- "$dir"
@@ -298,10 +297,12 @@ set_world() (
 
 world_from_command() {
     local reason status
-    # Drain stdout so a command that writes several lines can exit normally.
-    # Reject a NUL in the first line before Bash can silently drop it.
-    if world="$(timeout -k 1s -- 5s "$LANE_MAIL_WORLD_CMD" </dev/null 2>/dev/null |
-        LC_ALL=C awk 'NR == 1 { print (index($0, sprintf("%c", 0)) ? "!" : $0) }')"; then
+    # Time the whole pipeline: a child might keep stdout open after the
+    # command has exited. Reject NUL before Bash can silently drop it.
+    # shellcheck disable=SC2016  # the inner Bash expands its own arguments
+    if world="$(timeout -k 1s -- 5s bash -o pipefail -c '
+        "$1" | LC_ALL=C awk "$2"
+    ' bash "$LANE_MAIL_WORLD_CMD" 'NR == 1 { print (index($0, sprintf("%c", 0)) ? "!" : $0) }' </dev/null 2>/dev/null)"; then
         if validate_world "$world" 2>/dev/null; then return 0; fi
         reason="returned an invalid or empty world"
     else
@@ -316,7 +317,7 @@ world_from_command() {
 }
 
 list_worlds() {
-    local line source lane rest filter="$1"
+    local line source lane rest lane_world filter="$1"
     while IFS= read -r line; do
         source="${line%%$'\t'*}"
         lane_world=""
@@ -332,6 +333,21 @@ list_worlds() {
         fi
     done
 }
+
+list_lanes() (
+    local lister="$1" filter="$2" lock="$LANE_MAIL_ROOT/.lane-metadata.lock" listing fd
+    if [[ ! -f "$lock" ]]; then
+        listing="$("$lister" | list_worlds "$filter")"
+        # A first writer may have created the lock during this read.
+        if [[ ! -f "$lock" ]]; then
+            if [[ -n "$listing" ]]; then printf '%s\n' "$listing"; fi
+            return
+        fi
+    fi
+    exec {fd}<"$lock"
+    flock -s "$fd"
+    "$lister" | list_worlds "$filter"
+)
 
 valid_wrap_lane() {
     [[ "$1" =~ $LANE_MAIL_LANE_RE && "$1" != all && "$1" != noreply ]]
@@ -455,13 +471,14 @@ show_lineage() (
 # `recip_all` (1 when --to or --cc names @all) and `recip_all_host` (an
 # `@all:<host>` given in --to or --cc, or empty). An @all inherited by
 # reply-all is dropped, as the store drops it. wrap_addrs excludes the
-# sender when inherited by reply-all. recip_emit marks a dry run.
+# sender when inherited by reply-all. recip_emit and recip_help mark
+# invocations that can succeed without delivering.
 find_remote_hosts() {
     local verb="$1"; shift
     local -a recips=() parts=()
     local reply_to="" have_to=0 line name self="" addr host seen h p i explicit_count from
     remote_hosts=() recip_addrs=() recip_from="" recip_all=0 recip_all_host=""
-    wrap_addrs=() recip_emit=0
+    wrap_addrs=() recip_emit=0 recip_help=0
     while (( $# )); do
         case "$1" in
             --to|--cc)
@@ -478,7 +495,8 @@ find_remote_hosts() {
             --reply-to) reply_to="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
             --from) recip_from="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
             --emit) recip_emit=1; shift ;;
-            --subject|--body|--attach|--hops|--header|--allow-namespace|--reach-probe|--host-alias|--seat-resources|\
+            -h|--help) recip_help=1; return 0 ;;
+            --subject|--body|--attach|--hops|--header|--budget|--allow-namespace|--reach-probe|--host-alias|--seat-resources|\
             --context-ro|--context-secret|--review-target|--upstream-head|--upstream-state|--services-env)
                 shift $(( $# >= 2 ? 2 : 1 ))
                 ;;
@@ -525,7 +543,10 @@ warn_wrapped_recipients() {
     local broadcast="$1" addr lane wrap_into wrap_time
     local -a expanded=()
     local -A checked=()
-    IFS=',' read -ra expanded <<< "$broadcast"
+    # Like the inbox, only expand a broadcast whose sender is local.
+    if [[ "$recip_from" != *:* || "${recip_from#*:}" == "$recip_self" ]]; then
+        IFS=',' read -ra expanded <<< "$broadcast"
+    fi
     for addr in "${wrap_addrs[@]}" "${expanded[@]}"; do
         addr="${addr# }"
         [[ "$addr" == @* ]] || continue
@@ -768,7 +789,7 @@ normalize_lane_dir() {
 # directory, rename it into place, release. A missing file or parent
 # directory is created. A file that exists but is not a JSON object is left
 # untouched; its path is named on stderr and this returns non-zero.
-lanes_json_set() {
+lanes_json_set() (
     local dir lane lanes_dir lock_fd tmp rc=0
     dir="$(normalize_lane_dir "$1")"
     lane="$2"
@@ -777,7 +798,6 @@ lanes_json_set() {
     exec {lock_fd}>"$LANES_JSON.lock"
     if ! flock -x "$lock_fd"; then
         echo "lane-mail: could not lock $LANES_JSON.lock" >&2
-        exec {lock_fd}>&- 2>/dev/null || true
         return 1
     fi
     tmp="$(mktemp "$lanes_dir/.lanes.json.XXXXXX")"
@@ -809,19 +829,13 @@ with open(tmp, "w") as f:
 PY
     if (( rc != 0 )); then
         rm -f -- "$tmp"
-        flock -u "$lock_fd" 2>/dev/null || true
-        exec {lock_fd}>&- 2>/dev/null || true
         return "$rc"
     fi
     if ! mv -f -- "$tmp" "$LANES_JSON"; then
         rm -f -- "$tmp"
-        flock -u "$lock_fd" 2>/dev/null || true
-        exec {lock_fd}>&- 2>/dev/null || true
         return 1
     fi
-    flock -u "$lock_fd" 2>/dev/null || true
-    exec {lock_fd}>&- 2>/dev/null || true
-}
+)
 
 # Prints the lane recorded for directory $1 and exits 0; exits 1 printing
 # nothing when the file or the key is missing. Takes no lock: the rename in
@@ -880,6 +894,7 @@ case "$cmd" in
                     dir="$2"; have_dir=1; shift 2 ;;
                 --world)
                     (( $# >= 2 )) || { echo "lane-mail: --world needs a value" >&2; exit 2; }
+                    validate_world "$2" || exit $?
                     world="$2"; have_world=1; shift 2 ;;
                 *)
                     [[ -z "$lane" ]] || { echo 'Usage: lane-mail.sh register <lane> [--about "<text>"] [--dir <abs-path>] [--world <w>]' >&2; exit 2; }
@@ -908,7 +923,6 @@ case "$cmd" in
             echo "lane-mail: --dir must be an absolute path (got '$dir')" >&2
             exit 2
         fi
-        if (( have_world )); then validate_world "$world" || exit $?; fi
         sid="$(lane_mail_session_id)"
         if [[ -z "$sid" ]]; then
             echo "lane-mail: neither CLAUDE_CODE_SESSION_ID nor ANTIGRAVITY_CONVERSATION_ID is set; run from inside a Claude Code or agy session" >&2
@@ -924,14 +938,17 @@ case "$cmd" in
                 set_description "$lane" "$about" || exit 2
             fi
         fi
+        if (( ! have_world )) && [[ -n "${LANE_MAIL_WORLD_CMD:-}" ]]; then world_from_command; fi
         # First of the writes: a malformed lanes.json refuses before the
         # session is registered, so the refusal changes nothing.
         if (( have_dir )); then lanes_json_set "$dir" "$lane" || exit $?; fi
+        if (( have_about )) || [[ -n "$world" ]]; then
+            lock_lane_metadata || exit $?
+        fi
         mkdir -p "$LANES_DIR"
         lane_mail_reg_write "$LANES_DIR/$sid" "$lane" || die "could not write $LANES_DIR/$sid"
         echo "lane-mail: session ${sid:0:8}... registered as @$lane"
         if (( have_about )); then set_description "$lane" "$about"; fi
-        if (( ! have_world )) && [[ -n "${LANE_MAIL_WORLD_CMD:-}" ]]; then world_from_command; fi
         if [[ -n "$world" ]]; then set_world "$lane" "$world"; fi
         # Registering arms no watch. Say how, here, where the caller acts.
         echo "lane-mail: to be woken when mail lands, run 'lane-mail-watch.sh $lane --wait'"
@@ -996,6 +1013,7 @@ case "$cmd" in
         export FORK_SANDBOX_MAIL_ROOT="$LANE_MAIL_ROOT"
         remote_hosts=()
         find_remote_hosts "$cmd" "${@:2}"
+        if (( recip_help )); then exec "$mail_bin" "$@"; fi
         [[ -z "$recip_all_host" ]] || die "$recip_all_host: broadcast is local-only; @all takes no host (name a remote lane as @lane:host); nothing was sent"
         args=("${@:2}")
         for (( i = 0; i < ${#args[@]}; i++ )); do
@@ -1040,10 +1058,10 @@ case "$cmd" in
         lister="$script_dir/../mods/lane-complete/bin/list-lanes.sh"
         [[ -x "$lister" ]] || die "lanes: $lister not found (lane-mail.sh must run from a fork-sandbox checkout)"
         if (( $# == 1 )); then
-            "$lister" | list_worlds ""
+            list_lanes "$lister" ""
         elif (( $# == 3 )) && [[ "$2" == --world ]]; then
             validate_world "$3" || exit $?
-            "$lister" | list_worlds "$3"
+            list_lanes "$lister" "$3"
         else
             exec "$lister" "${@:2}"
         fi

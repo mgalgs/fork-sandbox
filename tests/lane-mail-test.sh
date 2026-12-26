@@ -316,14 +316,22 @@ if world_register alpha:host --world north; then
 else
     ok "register --world refuses a remote lane"
 fi
+if world_register refused --world BAD --world good ||
+    [[ "$(CLAUDE_CODE_SESSION_ID="$world_sid" "$sc" registration)" != alpha ||
+       -e "$scratch/root/agents/refused" ]]; then
+    no "an invalid world is refused even when followed by a valid world"
+else
+    ok "an invalid world is refused even when followed by a valid world"
+fi
 
-for failure in invalid empty nul nonzero timeout; do
+for failure in invalid empty nul nonzero timeout inherited-stdout; do
     case "$failure" in
         invalid) body="printf 'Bad world\\n'"; reason="invalid or empty world" ;;
         empty) body="printf '\\nvalid\\n'"; reason="invalid or empty world" ;;
         nul) body="printf 'nor\\0th\\n'"; reason="invalid or empty world" ;;
         nonzero) body="printf 'valid\\n'; echo noise >&2; exit 9"; reason="failed (exit 9)" ;;
         timeout) body="printf 'valid\\n'; sleep 30"; reason="timed out" ;;
+        inherited-stdout) body="sleep 8 & printf 'valid\\n'"; reason="timed out" ;;
     esac
     printf '#!/usr/bin/env bash\n%s\n' "$body" > "$world_cmd"
     if LANE_MAIL_WORLD_CMD="$world_cmd" world_register alpha &&
@@ -334,6 +342,17 @@ for failure in invalid empty nul nonzero timeout; do
         no "$failure discovery leaves an existing world alone and warns once" "$(<"$scratch/world.err")"
     fi
 done
+
+world_home="$scratch/world-home"
+if HOME="$world_home" world_register alpha --dir /project --world north &&
+    [[ "$(<"$scratch/world.err")" == *"north-2 -> north"* && $(wc -l < "$scratch/world.err") == 1 ]] &&
+    HOME="$world_home" LANE_MAIL_WORLD_CMD=/bin/false world_register alpha --dir /project &&
+    [[ "$(<"$scratch/world.err")" == *"failed (exit 1)" && $(wc -l < "$scratch/world.err") == 1 ]] &&
+    HOME="$world_home" world_register alpha --world north-2; then
+    ok "register --dir still reports world changes and discovery failures once"
+else
+    no "register --dir still reports world changes and discovery failures once"
+fi
 
 printf '#!/usr/bin/env bash\nprintf "Invalid\\n"\n' > "$world_cmd"
 if LANE_MAIL_WORLD_CMD="$world_cmd" world_register worldless &&
@@ -347,6 +366,39 @@ mkdir -p "$scratch/world-config" "$scratch/root/threads/world-fixture"
 printf 'farhost far-dest\n' > "$scratch/world-config/lane-mail-peers"
 printf 'From: @alpha:farhost\n\n' > "$scratch/root/threads/world-fixture/fixture.msg"
 world_lanes() { FORK_SANDBOX_CONFIG_DIR="$scratch/world-config" "$sc" lanes "$@"; }
+
+race_lane=racing-world
+race_sid="$sid-world-race"; dir_sids+=("$race_sid")
+race_description() { world_lanes --world "$1" | awk -F '\t' '$2 == "racing-world" { print $3 }'; }
+cat > "$world_cmd" <<'SH'
+#!/usr/bin/env bash
+ready="${0%/*}/world-ready"
+touch "$ready"
+until [[ -f "${0%/*}/world-release" ]]; do sleep 0.02; done
+printf 'south\n'
+SH
+CLAUDE_CODE_SESSION_ID="$race_sid" "$sc" register "$race_lane" --about north-only --world north >/dev/null
+CLAUDE_CODE_SESSION_ID="$race_sid" LANE_MAIL_WORLD_CMD="$world_cmd" \
+    "$sc" register "$race_lane" --about south-only >"$scratch/race.out" 2>"$scratch/race.err" &
+race_pid=$!
+for (( attempt=0; attempt<100; attempt++ )); do
+    [[ -f "$scratch/world-ready" ]] && break
+    sleep 0.02
+done
+if [[ -f "$scratch/world-ready" && "$(race_description north)" == north-only ]] &&
+    CLAUDE_CODE_SESSION_ID="$race_sid" "$sc" register "$race_lane" --about east-only --world east >/dev/null 2>&1 &&
+    [[ "$(race_description east)" == east-only ]]; then
+    ok "pending discovery leaves the last completed registration visible"
+else
+    no "pending discovery leaves the last completed registration visible"
+fi
+touch "$scratch/world-release"
+if wait "$race_pid" && [[ "$(race_description south)" == south-only && -z "$(race_description east)" ]]; then
+    ok "the discovered world and description are published together"
+else
+    no "the discovered world and description are published together"
+fi
+
 lanes="$(world_lanes)"
 if awk -F '\t' '
     NF != 5 { bad = 1 }

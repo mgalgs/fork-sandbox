@@ -137,12 +137,26 @@ else
     no "reply-all warns for the inherited recipient, leaving out the replying lane" "$(<"$scratch/stderr")"
 fi
 
-if lm send --from @c --to @all --subject broadcast --body "$scratch/body" > /dev/null 2>"$scratch/stderr" &&
+if lm send --from @c:local-host --to @all --subject broadcast --body "$scratch/body" > /dev/null 2>"$scratch/stderr" &&
     [[ "$(note_count)" == 3 ]]; then
     ok "broadcast warns for its wrapped recipients"
 else
     no "broadcast warns for its wrapped recipients" "$(<"$scratch/stderr")"
 fi
+if foreign="$(lm send --from @other:far --to @all --cc @b --subject broadcast --body "$scratch/body" 2>"$scratch/stderr")" &&
+    [[ "$(note_count)" == 1 && "$(has_message a "$foreign")" == 0 && "$(has_message b "$foreign")" == 1 ]] &&
+    grep -Fq '@b was wrapped into' "$scratch/stderr"; then
+    ok "a foreign broadcast warns only for its explicitly addressed wrapped lane"
+else
+    no "a foreign broadcast warns only for its explicitly addressed wrapped lane" "$(<"$scratch/stderr")"
+fi
+for verb in send reply; do
+    if lm "$verb" --to @a --help > /dev/null 2>"$scratch/stderr" && [[ "$(note_count)" == 0 ]]; then
+        ok "$verb help has no wrapped notice"
+    else
+        no "$verb help has no wrapped notice" "$(<"$scratch/stderr")"
+    fi
+done
 if lm reply --from @c --to @a --reply-to missing --body "$scratch/body" > /dev/null 2>"$scratch/stderr" ||
     [[ "$(note_count)" != 0 ]]; then
     no "a failed delivery has no wrapped notice" "$(<"$scratch/stderr")"
