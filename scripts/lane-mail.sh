@@ -1,7 +1,7 @@
 #!/bin/bash
 # lane-mail.sh -- :approved: Agent mail between lane sessions
 #
-# Usage: lane-mail.sh register <lane> [--about "<text>"] [--dir <abs-path>]
+# Usage: lane-mail.sh register <lane> [--about "<text>"] [--dir <abs-path>] [--world <w>]
 #        lane-mail.sh describe <lane> "<text>"     ("" clears; "-" reads stdin)
 #        lane-mail.sh registration
 #        lane-mail.sh unregister
@@ -9,10 +9,10 @@
 #        lane-mail.sh send|reply|show|tree|list|inbox|seen [args...]
 #        lane-mail.sh send --to @lane:host ...     (another host, over ssh)
 #        lane-mail.sh send --to @all ...           (every lane on this host)
-#        lane-mail.sh lanes                        (the lanes there are)
+#        lane-mail.sh lanes [--world <w>]           (the lanes there are)
 #        lane-mail.sh kv get|set|del|list ...      (shared key/value store)
 #
-# `lanes` prints one `<source><TAB><lane><TAB><description><TAB><last seen>`
+# `lanes` prints one `<source><TAB><lane><TAB><description><TAB><last seen><TAB><world>`
 # line per lane: `live` (a session that registered it is still running),
 # `stale` (registered, but no registering session is still running --
 # registrations are never cleaned up), `mailbox`, `remote` (`lane:host` that
@@ -20,7 +20,8 @@
 # description (below), empty when unset and always empty for `remote` and
 # `peer`. The fourth is when a session of a `live` or `stale` lane was last
 # seen (local `YYYY-MM-DD HH:MM`, the latest of its registrations), empty for
-# the other sources. Read the first fields and ignore the rest if you do not
+# the other sources. The fifth is the world (below), empty when unset and
+# always empty for `remote` and `peer`. Read the first fields and ignore the rest if you do not
 # want them. `list` lists messages, not lanes.
 #
 # `send` and `reply` never refuse or hold mail over liveness, but for each
@@ -61,6 +62,17 @@
 # (<root>/agents/<lane>/about), not with the session registration, so it
 # survives a handoff replacing the session. Only local lanes have one: a
 # `lane:host` is refused, and nothing is synced between hosts.
+#
+# A local lane's world is one line at <root>/agents/<lane>/world, so it
+# survives a session handoff. Worlds match ^[a-z][a-z0-9-]{0,31}$.
+# Register with --world <w> to set it; a bad explicit value refuses the
+# registration. Without the flag, LANE_MAIL_WORLD_CMD may name a command
+# to run with no arguments, stdin from /dev/null, and a five-second timeout.
+# Its first stdout line supplies the world. Invalid or empty output, a
+# failure, or a timeout leaves the world alone and prints one stderr line;
+# with neither source, registration leaves it alone silently. Changing a
+# recorded world prints the old and new values on stderr. `lanes --world
+# <w>` lists only lanes with that exact world. Worlds are per-host.
 #
 # Key/value store. Sessions on this host sometimes need shared state that
 # is not a message ("which lane owns this pull request"). `kv` keeps it,
@@ -213,6 +225,7 @@ mail_bin="$script_dir/fork-sandbox-mail.sh"
 LANES_DIR="/tmp/claude-$(id -u)/lane-mail-lanes"
 LANES_JSON="$HOME/.local/state/fork-sandbox/lanes.json"
 BROADCAST="@all"   # the local broadcast address; see the header
+WORLD_RE='^[a-z][a-z0-9-]{0,31}$'
 work=""    # scratch dir of an in-flight cross-host send; removed on exit
 
 usage() {
@@ -222,6 +235,81 @@ usage() {
 die() {
     echo "lane-mail: $*" >&2
     exit 1
+}
+
+validate_world() {
+    local LC_ALL=C
+    if [[ ! "$1" =~ $WORLD_RE ]]; then
+        printf 'lane-mail: invalid world %q (want %s)\n' "$1" "$WORLD_RE" >&2
+        return 2
+    fi
+}
+
+# Reads the first line with a builtin so listing adds no per-lane forks.
+read_world() {
+    local file="$LANE_MAIL_ROOT/agents/$1/world"
+    lane_world=""
+    [[ -f "$file" ]] && { IFS= read -r lane_world < "$file" || true; }
+    return 0
+}
+
+lock_lane_metadata() {
+    local fd
+    mkdir -p -- "$LANE_MAIL_ROOT" || return
+    exec {fd}>>"$LANE_MAIL_ROOT/.lane-metadata.lock" || return
+    flock -x "$fd"
+}
+
+set_world() (
+    local lane="$1" world="$2" dir="$LANE_MAIL_ROOT/agents/$1" tmp
+    lock_lane_metadata || return
+    read_world "$lane"
+    [[ "$lane_world" != "$world" ]] || return 0
+    mkdir -p -- "$dir"
+    tmp="$(mktemp "$dir/.world.XXXXXX")"
+    trap 'rm -f -- "$tmp"' EXIT
+    printf '%s\n' "$world" > "$tmp"
+    mv -f -- "$tmp" "$dir/world"
+    if [[ -n "$lane_world" ]]; then
+        printf 'lane-mail: @%s world changed: %s -> %s\n' "$lane" "$lane_world" "$world" >&2
+    fi
+)
+
+world_from_command() {
+    local reason status
+    # Drain stdout so a command that writes several lines can exit normally.
+    # Reject a NUL in the first line before Bash can silently drop it.
+    if world="$(timeout -k 1s -- 5s "$LANE_MAIL_WORLD_CMD" </dev/null 2>/dev/null |
+        LC_ALL=C awk 'NR == 1 { print (index($0, sprintf("%c", 0)) ? "!" : $0) }')"; then
+        if validate_world "$world" 2>/dev/null; then return 0; fi
+        reason="returned an invalid or empty world"
+    else
+        status=$?
+        case "$status" in
+            124|137) reason="timed out" ;;
+            *) reason="failed (exit $status)" ;;
+        esac
+    fi
+    echo "lane-mail: LANE_MAIL_WORLD_CMD $reason" >&2
+    world=""
+}
+
+list_worlds() {
+    local line source lane rest filter="$1"
+    while IFS= read -r line; do
+        source="${line%%$'\t'*}"
+        lane_world=""
+        case "$source" in
+            live|stale|mailbox)
+                rest="${line#*$'\t'}"
+                lane="${rest%%$'\t'*}"
+                read_world "$lane"
+                ;;
+        esac
+        if [[ -z "$filter" || "$lane_world" == "$filter" ]]; then
+            printf '%s\t%s\n' "$line" "$lane_world"
+        fi
+    done
 }
 
 # Sets the array `remote_hosts` to the distinct hosts, other than this one,
@@ -615,7 +703,7 @@ case "$cmd" in
         set_description "$2" "$text"
         ;;
     register)
-        lane="" about="" have_about=0 dir="" have_dir=0
+        lane="" about="" have_about=0 dir="" have_dir=0 world="" have_world=0
         shift
         while (( $# )); do
             case "$1" in
@@ -625,12 +713,15 @@ case "$cmd" in
                 --dir)
                     (( $# >= 2 )) || { echo "lane-mail: --dir needs a value" >&2; exit 2; }
                     dir="$2"; have_dir=1; shift 2 ;;
+                --world)
+                    (( $# >= 2 )) || { echo "lane-mail: --world needs a value" >&2; exit 2; }
+                    world="$2"; have_world=1; shift 2 ;;
                 *)
-                    [[ -z "$lane" ]] || { echo "Usage: lane-mail.sh register <lane> [--about \"<text>\"] [--dir <abs-path>]" >&2; exit 2; }
+                    [[ -z "$lane" ]] || { echo 'Usage: lane-mail.sh register <lane> [--about "<text>"] [--dir <abs-path>] [--world <w>]' >&2; exit 2; }
                     lane="$1"; shift ;;
             esac
         done
-        [[ -n "$lane" ]] || { echo "Usage: lane-mail.sh register <lane> [--about \"<text>\"] [--dir <abs-path>]" >&2; exit 2; }
+        [[ -n "$lane" ]] || { echo 'Usage: lane-mail.sh register <lane> [--about "<text>"] [--dir <abs-path>] [--world <w>]' >&2; exit 2; }
         # @all is the broadcast address; no one mailbox may answer to it.
         if [[ "$lane" == all || "$lane" == "$BROADCAST" ]]; then
             echo "lane-mail: 'all' is reserved for broadcast (send --to @all) and cannot be registered" >&2
@@ -652,6 +743,7 @@ case "$cmd" in
             echo "lane-mail: --dir must be an absolute path (got '$dir')" >&2
             exit 2
         fi
+        if (( have_world )); then validate_world "$world" || exit $?; fi
         sid="$(lane_mail_session_id)"
         if [[ -z "$sid" ]]; then
             echo "lane-mail: neither CLAUDE_CODE_SESSION_ID nor ANTIGRAVITY_CONVERSATION_ID is set; run from inside a Claude Code or agy session" >&2
@@ -674,6 +766,8 @@ case "$cmd" in
         lane_mail_reg_write "$LANES_DIR/$sid" "$lane" || die "could not write $LANES_DIR/$sid"
         echo "lane-mail: session ${sid:0:8}... registered as @$lane"
         if (( have_about )); then set_description "$lane" "$about"; fi
+        if (( ! have_world )) && [[ -n "${LANE_MAIL_WORLD_CMD:-}" ]]; then world_from_command; fi
+        if [[ -n "$world" ]]; then set_world "$lane" "$world"; fi
         # Registering arms no watch. Say how, here, where the caller acts.
         echo "lane-mail: to be woken when mail lands, run 'lane-mail-watch.sh $lane --wait'"
         echo "lane-mail: as a background command (not a Monitor, which expires); mark"
@@ -756,7 +850,14 @@ case "$cmd" in
         # reads its paths from these scripts; one lister, two callers.
         lister="$script_dir/../mods/lane-complete/bin/list-lanes.sh"
         [[ -x "$lister" ]] || die "lanes: $lister not found (lane-mail.sh must run from a fork-sandbox checkout)"
-        exec "$lister" "${@:2}"
+        if (( $# == 1 )); then
+            "$lister" | list_worlds ""
+        elif (( $# == 3 )) && [[ "$2" == --world ]]; then
+            validate_world "$3" || exit $?
+            "$lister" | list_worlds "$3"
+        else
+            exec "$lister" "${@:2}"
+        fi
         ;;
     -h|--help|"")
         usage
