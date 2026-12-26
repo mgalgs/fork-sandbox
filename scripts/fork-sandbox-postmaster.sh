@@ -641,7 +641,14 @@
 #      (pm_spawn_wake, the one choke point: a new message and a pending
 #      message's follow-up wake). Not gated: a retry or a held seat's
 #      release (already admitted), delivery into a live run (rule 4), and
-#      a message whose From is an operator (rule 1's test). Exit 0 wakes;
+#      a message whose From is an operator (rule 1's test) -- though on a
+#      seat with `finalize:` that message runs the hook ADVISORY: same
+#      hook and inputs plus FS_HOOK_ADVISORY=1, for the floor alone (only
+#      its floor and checkout files are read, whatever it exits; its
+#      verdict and size file are ignored, nothing below is recorded off
+#      it, and the wake goes ahead on every outcome; one
+#      `advisory-gate thread=<t> agent=<a> rc=<status|missing|context>
+#      floor=<sha|-> checkout=<sha|->` event). Exit 0 wakes;
 #      exit 1 defers -- no spawn, no budget slot, `defer` event, the
 #      trigger dropped, the seat recorded in $STATE/wake-deferred/<tid>
 #      (`<agent> <message-id> <due> <attempt>`, cleared when it spawns by
@@ -731,7 +738,10 @@
 # ^[a-z][a-z0-9-]{0,15}$ that is a key of the table picks that row, and
 # anything else -- no file, empty, malformed, an unknown key, no gate on the
 # seat, or a wake that skips the gate (an operator's message) -- picks
-# `default`. A retry, a held seat's release and a fetch-wait re-dispatch
+# `default`. That operator wake still gets a floor and a checkout on a seat
+# with `finalize:`: the gate runs advisory (rule 5) and only those two
+# files are read; a fixup a finalize must fold into an earlier commit needs
+# the floor, and without it finalize refuses the series. A retry, a held seat's release and a fetch-wait re-dispatch
 # skip the gate, so the size chosen when the wake was admitted is recorded
 # (the run record's PIPELINE_SIZE, the held/ and fetch-wait/ records' SIZE)
 # and reused; with none recorded, `default`. Every composed wake logs one
@@ -760,8 +770,9 @@
 # appended to every review, fix and maintain leg's prompt (never the code
 # leg's); `finalize:` (23rd)
 # as --finalize-script, with --finalize-floor when the gate wrote a valid
-# sha to FS_HOOK_FINALIZE_FLOOR_FILE at admission (recorded and reused
-# like the size: FINALIZE_FLOOR, FLOOR). A composed `review-target: sets`
+# sha to FS_HOOK_FINALIZE_FLOOR_FILE at admission, or in its advisory run
+# on an operator's wake (recorded and reused like the size: FINALIZE_FLOOR,
+# FLOOR). A composed `review-target: sets`
 # seat starts EVERY wake from the thread's current review target sha when
 # one is recorded (lineage only when none is): its in-run review legs read
 # $base...HEAD, so the base must be the commit the other reviewers saw.
@@ -5758,16 +5769,31 @@ pm_message_is_operator() {
 # The gate gets the thread as files (export and status, the same bytes the
 # `mail export --json` and `status --thread --json` verbs print) in a temp
 # dir removed on every path. It never inherits the store lock fd.
+# An operator's message skips the gate. On a seat with a finalize script
+# the gate still runs, ADVISORY (FS_HOOK_ADVISORY=1, same hook and inputs),
+# because only it can name the finalize floor: without one, finalize falls
+# back to the base and refuses a series whose fixups target earlier
+# commits. Only its floor and checkout files are read, whatever it exits;
+# its verdict and size file are ignored and nothing is deferred, skipped or
+# recorded off it. One `advisory-gate` event per run; every failure leaves
+# the wake as it would be without the run (no floor, no checkout).
 pm_wake_gate() {
     local agent="$1" tid="$2" mid="$3" suffix="$4" has_pipelines="${5:-}" has_finalize="${6:-}"
-    local gate="$HOOKS_DIR/wake-when.$suffix" msg_file ctx log rc=0
+    local gate="$HOOKS_DIR/wake-when.$suffix" msg_file ctx log rc=0 advisory=""
     msg_file="$(pm_find_by_id "$mid" || true)"
     if [[ -n "$msg_file" ]] && pm_message_is_operator "$msg_file"; then
-        pm_rt_lap gate-context
-        return 0
+        if [[ -z "$has_finalize" ]]; then
+            pm_rt_lap gate-context
+            return 0
+        fi
+        advisory=1
     fi
     if [[ ! -f "$gate" || ! -x "$gate" ]]; then
-        pm_event "wake-gate-error thread=${tid:0:8} agent=$agent reason=missing"
+        if [[ -n "$advisory" ]]; then
+            pm_advisory_gate_event "$tid" "$agent" missing
+        else
+            pm_event "wake-gate-error thread=${tid:0:8} agent=$agent reason=missing"
+        fi
         return 0
     fi
     [[ -z "$msg_file" || "$msg_file" == /* ]] || msg_file="$PWD/$msg_file"
@@ -5776,7 +5802,11 @@ pm_wake_gate() {
         || ! "$MAIL_RENDER" --json "$MAIL_ROOT" --thread "$tid" > "$ctx/export.json" 2>/dev/null \
         || ! cmd_status_json "$tid" > "$ctx/status.json" 2>/dev/null; then
         [[ -z "$ctx" ]] || rm -rf -- "$ctx"
-        pm_event "wake-gate-error thread=${tid:0:8} agent=$agent reason=context"
+        if [[ -n "$advisory" ]]; then
+            pm_advisory_gate_event "$tid" "$agent" context
+        else
+            pm_event "wake-gate-error thread=${tid:0:8} agent=$agent reason=context"
+        fi
         pm_rt_lap gate-context
         return 0
     fi
@@ -5787,6 +5817,7 @@ pm_wake_gate() {
     local -a gate_extra=("FS_HOOK_CHECKOUT_FILE=$ctx/checkout")
     [[ -z "$has_pipelines" ]] || gate_extra+=("FS_HOOK_PIPELINE_SIZE_FILE=$ctx/pipeline-size")
     [[ -z "$has_finalize" ]] || gate_extra+=("FS_HOOK_FINALIZE_FLOOR_FILE=$ctx/finalize-floor")
+    [[ -z "$advisory" ]] || gate_extra+=("FS_HOOK_ADVISORY=1")
     pm_hook_env "wake-when" "$tid" "FS_HOOK_AGENT=$agent" "FS_HOOK_MESSAGE=$mid" \
         "FS_HOOK_MESSAGE_FILE=$msg_file" "FS_HOOK_EXPORT_FILE=$ctx/export.json" \
         "FS_HOOK_STATUS_FILE=$ctx/status.json" "${gate_extra[@]}"
@@ -5799,6 +5830,16 @@ pm_wake_gate() {
             "${FORK_SANDBOX_WAKE_GATE_TIMEOUT:-30}" "$gate" < /dev/null > "$log" 2>&1
     ) || rc=$?
     pm_rt_lap gate-hook
+    if [[ -n "$advisory" ]]; then
+        # Whatever it exited: a gate that ignores FS_HOOK_ADVISORY may still
+        # defer or skip, and the floor it wrote on the way is still good.
+        PM_GATE_CHECKOUT_TOKEN="$(pm_gate_token "$ctx/checkout")"
+        PM_GATE_FLOOR_TOKEN="$(pm_gate_token "$ctx/finalize-floor")"
+        rm -rf -- "$ctx"
+        pm_advisory_gate_event "$tid" "$agent" "$rc" "$PM_GATE_FLOOR_TOKEN" "$PM_GATE_CHECKOUT_TOKEN"
+        pm_rt_lap gate-verdict
+        return 0
+    fi
     if (( rc == 0 )); then
         [[ -z "$has_pipelines" ]] || PM_GATE_SIZE_TOKEN="$(pm_gate_token "$ctx/pipeline-size")"
         PM_GATE_CHECKOUT_TOKEN="$(pm_gate_token "$ctx/checkout")"
@@ -5822,6 +5863,17 @@ pm_wake_gate() {
     esac
     pm_rt_lap gate-verdict
     return 0
+}
+
+# `advisory-gate thread=<t8> agent=<a> rc=<status|missing|context>
+# floor=<sha|-> checkout=<sha|->` for an advisory gate run on thread $1,
+# seat $2, status $3, tokens $4 (floor) and $5 (checkout); a token that is
+# not a well-formed sha shows as `-` (pm_spawn_wake refuses it too).
+pm_advisory_gate_event() {
+    local floor="${4:-}" checkout="${5:-}"
+    [[ "$floor" =~ $PM_FINALIZE_FLOOR_RE ]] || floor="-"
+    [[ "$checkout" =~ $PM_FINALIZE_FLOOR_RE ]] || checkout="-"
+    pm_event "advisory-gate thread=${1:0:8} agent=$2 rc=$3 floor=$floor checkout=$checkout"
 }
 
 # The flags only a composed wake passes, appended to the array named $1;
@@ -5947,6 +5999,8 @@ pm_spawn_wake() {
     fi
     pm_rt_lap resolve
     # The one choke point for the wake gate: every spawn path passes here.
+    # (An operator's message is not gated; pm_wake_gate runs a finalize
+    # seat's gate advisory for it, for the floor and checkout only.)
     # A retry and a held seat's release were already admitted, so neither
     # is asked again (PM_WAKE_ADMITTED is set by pm_held_pass). A defer and
     # a skip both end the spawn here; the gate itself wrote (or dropped) the

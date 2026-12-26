@@ -1940,6 +1940,9 @@ attempts=<n> — the held wake's sha arrived and the wake proceeds; a window
 that runs out ends in the ordinary `flag` event), `wake-gate-error` (thread, agent,
 reason=exit-<N>|timeout|missing|context — a gate could not answer and
 the seat was woken anyway),
+`advisory-gate` (thread, agent, rc=<status>|missing|context, floor=<sha|->,
+checkout=<sha|-> — a finalize seat's gate ran advisory for an operator's
+wake; see rule 5),
 `refuse` (agent, thread, reason=hops|budget|budget-reserved|upstream-closed — at
 route-pass time this names only the message's `To:` candidates, since a
 refused message skips Cc resolution outright, but the same gate is
@@ -2374,6 +2377,20 @@ thread routes it.
      delivery into a seat's already-running wake (rule 4: pending, live
      delivery); and a message whose `From` is an operator (rule 1's
      test). Seats without `wake-when` behave exactly as before.
+   - **Advisory run.** An operator's message to a seat with `finalize:`
+     still runs its gate, *advisory*: the same hook and inputs plus
+     `FS_HOOK_ADVISORY=1`, so the wake gets the finalize floor (and start
+     sha) only the gate can name. Without a floor, finalize falls back to
+     the base and refuses a series whose fixups belong in earlier
+     commits. A gate that honours the variable should skip its decision
+     and writes the files it writes for an admitted wake. The postmaster
+     reads only the floor and checkout files, **whatever the gate exits**:
+     its verdict and size file are ignored (the wake runs the `default`
+     row), no `defer`, `skip` or `wake-deferred` record comes of it, and
+     the wake goes ahead on every outcome. Each run logs one
+     `advisory-gate` event (thread, agent, rc=<status>|missing|context,
+     floor=<sha|->, checkout=<sha|->); a run that fails, times out or
+     writes nothing leaves the wake with no floor and its usual checkout.
    - **Exit codes.** 0 wakes the seat. 1 *defers* it: no spawn, no budget
      slot, a `defer` event, and the trigger is dropped — the seat's next
      wake renders the whole thread anyway. 3 *skips* it: the seat owes
@@ -2571,7 +2588,8 @@ token that was refused (see the start sha below).
 
 The spawn passes `--pipeline <spec>`, `--wake-reply`, and, when the seat
 sets them, `--review-brief <file>` and `--finalize-script <file>` (with
-`--finalize-floor <sha>` when the gate wrote a valid floor at admission,
+`--finalize-floor <sha>` when the gate wrote a valid floor at admission
+or in its advisory run on an operator's wake (rule 5),
 recorded and reused like the size), plus `--effort <level>` when the seat
 sets fleet.yaml `thinking` (the code and plan segments' effort, above).
 It passes **no** `--harness`,
