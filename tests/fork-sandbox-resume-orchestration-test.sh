@@ -138,7 +138,7 @@ case "$action" in
     hang*)
         sleep "${action#hang }"
         ;;
-    price\ *|fallback\ *)
+    price\ *|fallback\ *|retry\ *)
         read -r kind cost expected_resume session_id <<< "$action"
         if [[ "${resume_id:-none}" != "$expected_resume" ]]; then
             printf 'unexpected resume session: %s\n' "$resume_id" >&2
@@ -148,6 +148,11 @@ case "$action" in
             printf 'claude-sandboxed: resume failed, retrying fresh (session %s)\n' "$resume_id" >&2
         fi
         printf '{"session_id":"%s"}\n' "$session_id" >> "$store/$session_id.jsonl"
+        if [[ "$kind" == retry ]]; then
+            printf '{"type":"result","is_error":true,"result":"API Error: 503 overloaded","total_cost_usd":%s,"session_id":"%s"}\n' \
+                "$cost" "$session_id"
+            exit 1
+        fi
         ;;
 esac
 git -c user.email=t@fork-sandbox.invalid -c user.name=Tester \
@@ -438,6 +443,8 @@ printf '0\n' > "$count_file"
     printf 'price 2 %s %s\n' "$cost_id" "$cost_id"
     printf 'price 2.5 %s %s\n' "$cost_id" "$cost_id"
     printf 'fallback 3 %s %s\n' "$cost_id" "$fresh_id"
+    printf 'retry 6 %s %s\n' "$fresh_id" "$fresh_id"
+    printf 'price 0.125 none cccccccc-3333-3333-3333-333333333333\n'
 } > "$script_file"
 cost_case=0
 while read -r label cumulative expected id; do
@@ -455,10 +462,10 @@ while read -r label cumulative expected id; do
     fi
     tmpdirs+=("$cost_rd")
     check "Claude cost ($label): summary charges this run and preserves usage" "$expected|$expected|5" \
-        "$(jq -r '[.cost_usd, .total_cost_usd, .usage.input_tokens] | join("|")' "$cost_rd/summary.json" 2>/dev/null)"
+        "$(jq -r '[(.cost_usd + 0), (.total_cost_usd + 0), .usage.input_tokens] | join("|")' "$cost_rd/summary.json" 2>/dev/null)"
     check "Claude cost ($label): the run log carries the same spend" "$expected|$expected" \
         "$(jq -r --arg id "${cost_rd##*/}" 'select(.run_id == $id)
-            | [.cost_usd, .total_cost_usd] | join("|")' "$launcher_home/.claude/sandbox-runs.jsonl" 2>/dev/null)"
+            | [(.cost_usd + 0), (.total_cost_usd + 0)] | join("|")' "$launcher_home/.claude/sandbox-runs.jsonl" 2>/dev/null)"
     check "Claude cost ($label): the store holds the ending cumulative cost" "$cumulative" \
         "$(cat "$cost_store/.fork-sandbox-cost-$id" 2>/dev/null)"
 done <<EOF
@@ -468,6 +475,7 @@ resume-again 149.5 3.125 $cost_id
 reset 2 2 $cost_id
 old-store 2.5 2.5 $cost_id
 fallback 3 3 $fresh_id
+retry 6 3.125 $fresh_id
 EOF
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

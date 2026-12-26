@@ -15736,6 +15736,13 @@ claude_block_run() {
         '}' \
         'case "$CLAUDE_STUB_MODE" in' \
         '  cost) priced_result; exit 0 ;;' \
+        '  cost-retry)' \
+        '    if [[ " $* " == *" --resume "* ]]; then' \
+        '      printf '"'"'{"type":"result","is_error":true,"result":"API Error: 503 overloaded","total_cost_usd":%s,"session_id":"%s"}\n'"'"' "$CLAUDE_STUB_COST" "$CLAUDE_STUB_ID"' \
+        '      exit 1' \
+        '    fi' \
+        '    CLAUDE_STUB_COST=0.125 CLAUDE_STUB_ID=cccccccc-3333-3333-3333-333333333333 priced_result' \
+        '    exit 0 ;;' \
         '  resume-fail)' \
         '    if printf "%s" "$*" | grep -q -- "--resume"; then' \
         '      echo "No conversation found with session ID: abc" >&2' \
@@ -23690,10 +23697,10 @@ while read -r legacy_case legacy_mode legacy_id legacy_prior legacy_gross legacy
         collectstub_collect "$legacy_cost_log" "$legacy_cost_out" \
         --branch "fs-k8s-test-legacy-cost-$legacy_case" --run-dir "$legacy_resume_rd" "$proj_dir"; then
         check "legacy Claude cost ($legacy_case): summary charges this run and adds review cost" \
-            "$legacy_net|$legacy_total|7" "$(jq -r '[.cost_usd, .total_cost_usd, .usage.input_tokens] | join("|")' "$legacy_resume_rd/summary.json" 2>/dev/null)"
+            "$legacy_net|$legacy_total|7" "$(jq -r '[(.cost_usd + 0), (.total_cost_usd + 0), .usage.input_tokens] | join("|")' "$legacy_resume_rd/summary.json" 2>/dev/null)"
         check "legacy Claude cost ($legacy_case): run log carries the same spend" "$legacy_net|$legacy_total" \
             "$(jq -r --arg id "${legacy_resume_rd##*/}" 'select(.run_id == $id)
-                | [.cost_usd, .total_cost_usd] | join("|")' "$k8s_test_runlog" 2>/dev/null)"
+                | [(.cost_usd + 0), (.total_cost_usd + 0)] | join("|")' "$k8s_test_runlog" 2>/dev/null)"
         check "legacy Claude cost ($legacy_case): collected store carries the ending cumulative cost" \
             "$legacy_gross" "$(cat "$legacy_resume_store/.fork-sandbox-cost-$legacy_id" 2>/dev/null)"
     else
@@ -23706,6 +23713,7 @@ resume-again cost $legacy_resume_id $legacy_resume_id 149.5 3.125 3.15
 reset cost $legacy_resume_id $legacy_resume_id 2 2 2.025
 old-store cost $legacy_resume_id $legacy_resume_id 2.5 2.5 2.525
 fallback resume-fail $legacy_fresh_id $legacy_resume_id 3 3 3.025
+retry cost-retry $legacy_fresh_id $legacy_fresh_id 6 3.125 3.15
 EOF
 
 legacy_usage_rd="$(mktemp -d /var/tmp/claude-scratch/forks/claude-fork-sandbox.fs-k8s-test-usage.XXXXXX)"
@@ -26675,7 +26683,7 @@ check "the --session-state walk makes exactly 5 leg calls, same as the plain leg
 check "the --session-state walk's progress.json shows every step done" \
     "done,done,done,done" "$(jq -r '[.steps[].state] | join(",")' "$wsess_run_dir/progress.json" 2>/dev/null)"
 check "the composed pod charges its resumed implement leg's delta" "0.01" \
-    "$(jq -r '.cost_usd' "$wsess_run_dir/summary.json" 2>/dev/null)"
+    "$(jq -r '.cost_usd + 0' "$wsess_run_dir/summary.json" 2>/dev/null)"
 check "the composed pod saves the implement leg's cumulative cost in its session store" "10.01" \
     "$(cat "$wsess_pod_work/session-store/.fork-sandbox-cost-$wsess_resume_id" 2>/dev/null)"
 
