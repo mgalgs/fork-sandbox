@@ -1952,7 +1952,7 @@ for agent_ok_kvs in \
     'K8S_AGENT_LIMITS_MEMORY=7.5Gi' \
     'K8S_AGENT_REQUESTS_EPHEMERAL_STORAGE=0.5Gi K8S_AGENT_LIMITS_EPHEMERAL_STORAGE=2.5G'; do
     read -r -a agent_ok_arr <<< "$agent_ok_kvs"
-    if agent_res_render "$(agent_res_cfg "${agent_ok_arr[@]}")" | grep -q '^ *resources:'; then
+    if agent_res_render "$(agent_res_cfg "${agent_ok_arr[@]}")" | grep '^ *resources:' > /dev/null; then
         ok "accepted: $agent_ok_kvs"
     else
         no "accepted: $agent_ok_kvs" "no resources stanza rendered"
@@ -3423,7 +3423,7 @@ else
     no "submit with K8S_ALLOW_UNLISTED_MODEL=1 exits 0" "(see rendered output)"
 fi
 if [[ "$(grep -cF -- '- name: ALLOW_UNLISTED_MODEL' "$allow_model_submit_out")" == 1 ]] \
-    && grep -A1 -F -- '- name: ALLOW_UNLISTED_MODEL' "$allow_model_submit_out" | grep -qF 'value: "1"'; then
+    && grep -A1 -F -- '- name: ALLOW_UNLISTED_MODEL' "$allow_model_submit_out" | grep -F 'value: "1"' > /dev/null; then
     ok "a K8S_ALLOW_UNLISTED_MODEL=1 render carries the ALLOW_UNLISTED_MODEL=1 env"
 else
     no "a K8S_ALLOW_UNLISTED_MODEL=1 render carries the ALLOW_UNLISTED_MODEL=1 env" \
@@ -3474,7 +3474,7 @@ else
         "found $model_discovery_count in the legacy submit render"
 fi
 if [[ "$(grep -cF -- '- name: MODEL_DISCOVERY' "$no_model_submit_out")" == 1 ]] \
-    && grep -A1 -F -- '- name: MODEL_DISCOVERY' "$no_model_submit_out" | grep -qF 'value: "1"'; then
+    && grep -A1 -F -- '- name: MODEL_DISCOVERY' "$no_model_submit_out" | grep -F 'value: "1"' > /dev/null; then
     ok "an endpoints install's rendered Job carries MODEL_DISCOVERY=1"
 else
     no "an endpoints install's rendered Job carries MODEL_DISCOVERY=1" \
@@ -3522,7 +3522,7 @@ else
             "$proj_dir" "$handoff_file" 2>&1)"
 fi
 if [[ "$(grep -cF -- '- name: MODEL_DISCOVERY' "$claude_gate_loop_out")" == 1 ]] \
-    && grep -A1 -F -- '- name: MODEL_DISCOVERY' "$claude_gate_loop_out" | grep -qF 'value: "1"'; then
+    && grep -A1 -F -- '- name: MODEL_DISCOVERY' "$claude_gate_loop_out" | grep -F 'value: "1"' > /dev/null; then
     ok "a claude run with a --review-loop carries MODEL_DISCOVERY=1 (the loop runs pi)"
 else
     no "a claude run with a --review-loop carries MODEL_DISCOVERY=1 (the loop runs pi)" \
@@ -5237,7 +5237,7 @@ else
 fi
 embed_locations="$(grep -E '^ *location ' <<< "$embed_keyless_out")"
 if grep -q embed <<< "$embed_locations" \
-    && ! grep -vE '^ *location (= /e/|/ \{)' <<< "$embed_locations" | grep -q .; then
+    && ! grep -vE '^ *location (= /e/|/ \{)' <<< "$embed_locations" | grep . > /dev/null; then
     ok "every location stays exact-match (or the default deny)"
 else
     no "every location stays exact-match (or the default deny)" "$embed_locations"
@@ -5295,7 +5295,7 @@ for embed_shape in legacy:"$embed_legacy_dir" keyless:"$embed_keyless_off_dir" k
     fi
     # No blank line or placeholder left where the zone line would be.
     if grep -q '__PROXY_EMBED_ZONE__' <<< "$embed_unset_out" \
-        || ! grep -A2 'zone=fork_sandbox:10m' <<< "$embed_unset_out" | sed -n 2p | grep -q '^$'; then
+        || ! grep -A2 'zone=fork_sandbox:10m' <<< "$embed_unset_out" | sed -n 2p | grep '^$' > /dev/null; then
         no "${embed_shape%%:*}: the zone line leaves no placeholder or stray gap" \
             "$(grep -A2 'zone=fork_sandbox:10m' <<< "$embed_unset_out")"
     else
@@ -5486,7 +5486,7 @@ idle_fixture "$idle_set_dir" 20m ''
 idle_submit "$idle_set_dir"
 if (( idle_rc == 0 )) \
     && [[ "$(grep -cF -- '- name: PI_HTTP_IDLE_TIMEOUT_MS' <<<"$idle_out")" == 1 ]] \
-    && grep -A1 -F -- '- name: PI_HTTP_IDLE_TIMEOUT_MS' <<<"$idle_out" | grep -qF 'value: "1200000"'; then
+    && grep -A1 -F -- '- name: PI_HTTP_IDLE_TIMEOUT_MS' <<<"$idle_out" | grep -F 'value: "1200000"' > /dev/null; then
     ok "K8S_PI_IDLE_TIMEOUT=20m renders PI_HTTP_IDLE_TIMEOUT_MS=1200000"
 else
     no "K8S_PI_IDLE_TIMEOUT=20m renders PI_HTTP_IDLE_TIMEOUT_MS=1200000" \
@@ -5497,7 +5497,7 @@ idle_fallback_dir="$(newdir)"; tmpdirs+=("$idle_fallback_dir")
 idle_fixture "$idle_fallback_dir" '' 90s
 idle_submit "$idle_fallback_dir"
 if (( idle_rc == 0 )) \
-    && grep -A1 -F -- '- name: PI_HTTP_IDLE_TIMEOUT_MS' <<<"$idle_out" | grep -qF 'value: "90000"'; then
+    && grep -A1 -F -- '- name: PI_HTTP_IDLE_TIMEOUT_MS' <<<"$idle_out" | grep -F 'value: "90000"' > /dev/null; then
     ok "K8S_PROXY_READ_TIMEOUT=90s alone renders the derived PI_HTTP_IDLE_TIMEOUT_MS=90000"
 else
     no "K8S_PROXY_READ_TIMEOUT=90s alone renders the derived PI_HTTP_IDLE_TIMEOUT_MS=90000" \
@@ -5508,7 +5508,7 @@ idle_cap_dir="$(newdir)"; tmpdirs+=("$idle_cap_dir")
 idle_fixture "$idle_cap_dir" 2147483647ms ''
 idle_submit "$idle_cap_dir"
 if (( idle_rc == 0 )) \
-    && grep -A1 -F -- '- name: PI_HTTP_IDLE_TIMEOUT_MS' <<<"$idle_out" | grep -qF 'value: "2147483647"'; then
+    && grep -A1 -F -- '- name: PI_HTTP_IDLE_TIMEOUT_MS' <<<"$idle_out" | grep -F 'value: "2147483647"' > /dev/null; then
     ok "K8S_PI_IDLE_TIMEOUT at exactly the cap is accepted"
 else
     no "K8S_PI_IDLE_TIMEOUT at exactly the cap is accepted" \
@@ -5519,7 +5519,7 @@ idle_clamp_dir="$(newdir)"; tmpdirs+=("$idle_clamp_dir")
 idle_fixture "$idle_clamp_dir" '' 30d
 idle_submit "$idle_clamp_dir"
 if (( idle_rc == 0 )) \
-    && grep -A1 -F -- '- name: PI_HTTP_IDLE_TIMEOUT_MS' <<<"$idle_out" | grep -qF 'value: "2147483647"'; then
+    && grep -A1 -F -- '- name: PI_HTTP_IDLE_TIMEOUT_MS' <<<"$idle_out" | grep -F 'value: "2147483647"' > /dev/null; then
     ok "a K8S_PROXY_READ_TIMEOUT fallback over the cap is clamped, not refused"
 else
     no "a K8S_PROXY_READ_TIMEOUT fallback over the cap is clamped, not refused" \
@@ -5530,7 +5530,7 @@ idle_both_dir="$(newdir)"; tmpdirs+=("$idle_both_dir")
 idle_fixture "$idle_both_dir" 5m 90s
 idle_submit "$idle_both_dir"
 if (( idle_rc == 0 )) \
-    && grep -A1 -F -- '- name: PI_HTTP_IDLE_TIMEOUT_MS' <<<"$idle_out" | grep -qF 'value: "300000"'; then
+    && grep -A1 -F -- '- name: PI_HTTP_IDLE_TIMEOUT_MS' <<<"$idle_out" | grep -F 'value: "300000"' > /dev/null; then
     ok "K8S_PI_IDLE_TIMEOUT takes precedence over K8S_PROXY_READ_TIMEOUT when both are set"
 else
     no "K8S_PI_IDLE_TIMEOUT takes precedence over K8S_PROXY_READ_TIMEOUT when both are set" \
@@ -5804,8 +5804,8 @@ fi
 # That label never reaches a selector: the Service's own selector and the
 # NetworkPolicy's podSelector/matchLabels must still select on branch and
 # role alone, exactly as before this run identity label existed.
-if grep -A3 '^  selector:$' "$claude_submit_out" | grep -q 'fork-sandbox/run' \
-    || grep -A2 'matchLabels:$' "$claude_submit_out" | grep -q 'fork-sandbox/run'; then
+if grep -A3 '^  selector:$' "$claude_submit_out" | grep 'fork-sandbox/run' > /dev/null \
+    || grep -A2 'matchLabels:$' "$claude_submit_out" | grep 'fork-sandbox/run' > /dev/null; then
     no "fork-sandbox/run never appears in a selector or matchLabels block" \
         "found it in $claude_submit_out"
 else
@@ -5905,7 +5905,7 @@ else
     ok "the main nginx container mounts no Secret volume directly"
 fi
 if grep -qF 'name: key' <<< "$claude_proxy_main_mounts" \
-    && ! grep -A2 'name: key$' <<< "$claude_proxy_main_mounts" | grep -qF 'readOnly: true'; then
+    && ! grep -A2 'name: key$' <<< "$claude_proxy_main_mounts" | grep -F 'readOnly: true' > /dev/null; then
     ok "the main nginx container's key mount is writable (no readOnly: true)"
 else
     no "the main nginx container's key mount is writable (no readOnly: true)" \
@@ -5915,7 +5915,7 @@ fi
 # writable key emptyDir exists too.
 if grep -qF 'name: key-secret' <<< "$claude_proxy_pod_doc" \
     && grep -qF "secretName: $claude_run_name-claude-token" <<< "$claude_proxy_pod_doc" \
-    && grep -A1 '^    - name: key$' <<< "$claude_proxy_pod_doc" | grep -qF 'emptyDir: {}'; then
+    && grep -A1 '^    - name: key$' <<< "$claude_proxy_pod_doc" | grep -F 'emptyDir: {}' > /dev/null; then
     ok "the claude-proxy Pod declares both the key-secret Secret volume and the writable key emptyDir"
 else
     no "the claude-proxy Pod declares both the key-secret Secret volume and the writable key emptyDir" \
@@ -6060,21 +6060,21 @@ else
         "not found in $claude_submit_out"
 fi
 if grep -q 'name: HARNESS' "$claude_submit_out" \
-    && grep -A1 'name: HARNESS' "$claude_submit_out" | grep -q 'value: "claude"'; then
+    && grep -A1 'name: HARNESS' "$claude_submit_out" | grep 'value: "claude"' > /dev/null; then
     ok "rendered Job sets HARNESS=claude"
 else
     no "rendered Job sets HARNESS=claude" "not found in $claude_submit_out"
 fi
 if grep -q 'name: CLAUDE_PROXY_BASE_URL' "$claude_submit_out" \
     && grep -A1 'name: CLAUDE_PROXY_BASE_URL' "$claude_submit_out" \
-        | grep -qF "http://$claude_run_name-claude-proxy.fork-sandbox-test.svc.cluster.local:8080"; then
+        | grep -F "http://$claude_run_name-claude-proxy.fork-sandbox-test.svc.cluster.local:8080" > /dev/null; then
     ok "rendered Job's CLAUDE_PROXY_BASE_URL names this run's own proxy Service"
 else
     no "rendered Job's CLAUDE_PROXY_BASE_URL names this run's own proxy Service" \
         "not found in $claude_submit_out"
 fi
 if grep -A1 'name: PROXY_HOST' "$claude_submit_out" \
-    | grep -qF "value: \"$claude_run_name-claude-proxy.fork-sandbox-test.svc.cluster.local\""; then
+    | grep -F "value: \"$claude_run_name-claude-proxy.fork-sandbox-test.svc.cluster.local\"" > /dev/null; then
     ok "the egress-gate initContainer's PROXY_HOST names this run's own proxy Service"
 else
     no "the egress-gate initContainer's PROXY_HOST names this run's own proxy Service" \
@@ -6083,7 +6083,7 @@ fi
 # The pi path's own PROXY_HOST is untouched by any of the above: a plain
 # pi run keeps probing the shared proxy.
 if grep -A1 'name: PROXY_HOST' "$submit_out" \
-    | grep -qF 'value: "fork-sandbox-proxy.fork-sandbox-test.svc.cluster.local"'; then
+    | grep -F 'value: "fork-sandbox-proxy.fork-sandbox-test.svc.cluster.local"' > /dev/null; then
     ok "a pi run's egress-gate PROXY_HOST still names the shared proxy"
 else
     no "a pi run's egress-gate PROXY_HOST still names the shared proxy" "not found in $submit_out"
@@ -6816,7 +6816,7 @@ else
         "$(cat "$k8s_test_tmp"/fs-k8s-test-pi-rm-submit.err)"
 fi
 if grep -q 'name: REVIEW_MODEL' "$pi_rm_submit_out" \
-    && grep -A1 'name: REVIEW_MODEL' "$pi_rm_submit_out" | grep -q 'value: "opus"'; then
+    && grep -A1 'name: REVIEW_MODEL' "$pi_rm_submit_out" | grep 'value: "opus"' > /dev/null; then
     ok "a pi run's rendered Job sets REVIEW_MODEL when --review-model is given"
 else
     no "a pi run's rendered Job sets REVIEW_MODEL when --review-model is given" \
@@ -6840,7 +6840,7 @@ else
         "$(cat "$k8s_test_tmp"/fs-k8s-test-claude-rm-submit.err)"
 fi
 if grep -q 'name: REVIEW_MODEL' "$claude_rm_submit_out" \
-    && grep -A1 'name: REVIEW_MODEL' "$claude_rm_submit_out" | grep -q 'value: "opus"'; then
+    && grep -A1 'name: REVIEW_MODEL' "$claude_rm_submit_out" | grep 'value: "opus"' > /dev/null; then
     ok "a claude run's rendered Job sets REVIEW_MODEL when --review-model is given"
 else
     no "a claude run's rendered Job sets REVIEW_MODEL when --review-model is given" \
@@ -6865,7 +6865,7 @@ else
         "$(cat "$k8s_test_tmp"/fs-k8s-test-pialg-submit.err)"
 fi
 if grep -q 'name: PI_ARGS' "$pialg_submit_out" \
-    && grep -A1 'name: PI_ARGS' "$pialg_submit_out" | grep -q 'value: "--thinking low"'; then
+    && grep -A1 'name: PI_ARGS' "$pialg_submit_out" | grep 'value: "--thinking low"' > /dev/null; then
     ok "the rendered Job carries PI_ARGS with the value verbatim"
 else
     no "the rendered Job carries PI_ARGS with the value verbatim" \
@@ -6948,9 +6948,9 @@ pialg_two="$(cat "$PIALG_RECORD")"
 pialg_expected_two="$pialg_base"$'\n--thinking\nlow'
 if [[ "$(printf '%s\n' "$pialg_two" | head -n1)" == 9 ]] \
     && [[ "$(printf '%s\n' "$pialg_two" | tail -n2)" == $'--thinking\nlow' ]] \
-    && printf '%s\n' "$pialg_two" | grep -qx -- '--thinking' \
-    && printf '%s\n' "$pialg_two" | grep -qx -- 'low' \
-    && ! printf '%s\n' "$pialg_two" | grep -qxF -- '--thinking low' \
+    && printf '%s\n' "$pialg_two" | grep -x -- '--thinking' > /dev/null \
+    && printf '%s\n' "$pialg_two" | grep -x -- 'low' > /dev/null \
+    && ! printf '%s\n' "$pialg_two" | grep -xF -- '--thinking low' > /dev/null \
     && [[ "$(printf '%s\n' "$pialg_two" | tail -n +2)" == "$pialg_expected_two" ]]; then
     ok "the entrypoint's pi line receives PI_ARGS as two arguments, appended to the base flags"
 else
@@ -7006,7 +7006,7 @@ pialg_sess_noid="$(cat "$PIALG_RECORD")"
 if [[ "$(printf '%s\n' "$pialg_sess_noid" | head -n1)" == 9 ]] \
     && [[ "$(printf '%s\n' "$pialg_sess_noid" | sed -n '2,8p')" == "$pialg_base" ]] \
     && [[ "$(printf '%s\n' "$pialg_sess_noid" | sed -n '9p')" == "--session-dir" ]] \
-    && ! printf '%s\n' "$pialg_sess_noid" | grep -qxF -- '--session-id'; then
+    && ! printf '%s\n' "$pialg_sess_noid" | grep -xF -- '--session-id' > /dev/null; then
     ok "SESSION_HARNESS_STORE=1 with no SESSION_ID adds --session-dir but no --session-id"
 else
     no "SESSION_HARNESS_STORE=1 with no SESSION_ID adds --session-dir but no --session-id" \
@@ -12579,7 +12579,7 @@ if K8S_STUB_SESSION_PUSH_CAPTURE="$session_push_capture" runstub_run "$session_p
     "$proj_dir" "$handoff_file"; then
     session_push_listing="$(tar tf "$session_push_capture" 2>/dev/null)"
     if grep -q 'context-extract.sh /work/session-store' "$session_push_log" \
-        && printf '%s\n' "$session_push_listing" | grep -q '66666666-6666-6666-6666-666666666666\.jsonl'; then
+        && printf '%s\n' "$session_push_listing" | grep '66666666-6666-6666-6666-666666666666\.jsonl' > /dev/null; then
         ok "--session-state's host directory is pushed into the pod's /work/session-store"
     else
         no "--session-state's host directory is pushed into the pod's /work/session-store" \
@@ -14255,7 +14255,7 @@ else
         "$(cat "$k8s_test_tmp"/fs-k8s-flag-test-ep-nomodel.err)"
 fi
 if [[ "$(grep -cF -- '- name: MODEL_DISCOVERY' "$k8s_flag_ep_nm_out")" == 1 ]] \
-    && grep -A1 -F -- '- name: MODEL_DISCOVERY' "$k8s_flag_ep_nm_out" | grep -qF 'value: "1"'; then
+    && grep -A1 -F -- '- name: MODEL_DISCOVERY' "$k8s_flag_ep_nm_out" | grep -F 'value: "1"' > /dev/null; then
     ok "the no-model --k8s --endpoint render carries MODEL_DISCOVERY=1"
 else
     no "the no-model --k8s --endpoint render carries MODEL_DISCOVERY=1" \
@@ -14361,7 +14361,7 @@ else
         "$(cat "$k8s_test_tmp"/fs-k8s-flag-test-pi-review-model.err)"
 fi
 if grep -q 'name: REVIEW_MODEL' "$pi_review_model_out" \
-    && grep -A1 'name: REVIEW_MODEL' "$pi_review_model_out" | grep -q 'value: "opus"'; then
+    && grep -A1 'name: REVIEW_MODEL' "$pi_review_model_out" | grep 'value: "opus"' > /dev/null; then
     ok "--k8s --harness pi forwards --review-model through to the rendered Job env"
 else
     no "--k8s --harness pi forwards --review-model through to the rendered Job env" \
@@ -14542,7 +14542,7 @@ if HOME="$claude_home" FORK_SANDBOX_CONFIG_DIR="$config_dir" \
     --preset pi-review --branch fs-k8s-flag-test-pi-review-preset \
     "$k8s_flag_claude_proj" "$k8s_flag_handoff" > "$k8s_cc_out" 2>&1 \
     && ! grep -qxF k8s=runner "$k8s_cc_out" \
-    && grep -A1 'name: REVIEW_MODEL' "$k8s_cc_out" | grep -q 'value: "moonshotai/kimi-k3"'; then
+    && grep -A1 'name: REVIEW_MODEL' "$k8s_cc_out" | grep 'value: "moonshotai/kimi-k3"' > /dev/null; then
     ok "--k8s a legacy-shaped preset with a pi reviewer keeps the single-leg path"
 else
     no "--k8s a legacy-shaped preset with a pi reviewer keeps the single-leg path" "$(cat "$k8s_cc_out")"
@@ -14592,7 +14592,7 @@ else
         "$(cat "$k8s_test_tmp"/fs-k8s-flag-test-claude-review.err)"
 fi
 if grep -q 'name: REVIEW_MODEL' "$claude_review_out" \
-    && grep -A1 'name: REVIEW_MODEL' "$claude_review_out" | grep -q 'value: "moonshotai/kimi-k3"'; then
+    && grep -A1 'name: REVIEW_MODEL' "$claude_review_out" | grep 'value: "moonshotai/kimi-k3"' > /dev/null; then
     ok "--k8s --harness claude forwards --review-model through to the rendered Job env"
 else
     no "--k8s --harness claude forwards --review-model through to the rendered Job env" \
@@ -15007,7 +15007,7 @@ if FORK_SANDBOX_CONFIG_DIR="$config_dir" "$k8s_sh" submit --dry-run \
 else
     no "submit --dry-run --review-loop 1 --checkout exits 0" "$(cat "$co_out6")"
 fi
-if grep -A1 'name: BASE_SHA' "$co_out6" | grep -qF "value: \"$co_tag_sha\""; then
+if grep -A1 'name: BASE_SHA' "$co_out6" | grep -F "value: \"$co_tag_sha\"" > /dev/null; then
     ok "under --checkout, the review base is the same revision the push sends"
 else
     no "under --checkout, the review base is the same revision the push sends" \
@@ -15022,7 +15022,7 @@ if FORK_SANDBOX_CONFIG_DIR="$config_dir" "$k8s_sh" submit --dry-run \
 else
     no "submit --dry-run --review-loop 1 (no --checkout) exits 0" "$(cat "$co_out7")"
 fi
-if grep -A1 'name: BASE_SHA' "$co_out7" | grep -qF "value: \"$co_head_sha\""; then
+if grep -A1 'name: BASE_SHA' "$co_out7" | grep -F "value: \"$co_head_sha\"" > /dev/null; then
     ok "no --checkout: the review base is HEAD's sha, exactly as before"
 else
     no "no --checkout: the review base is HEAD's sha, exactly as before" \
@@ -15058,7 +15058,7 @@ else
     no "direct run --dry-run --checkout (matching args) exits 0" "$(cat "$co_out9")"
 fi
 if diff -q "$co_out8" "$co_out9" >/dev/null 2>&1 \
-    && grep -A1 'name: BASE_SHA' "$co_out8" | grep -qF "value: \"$co_tag_sha\""; then
+    && grep -A1 'name: BASE_SHA' "$co_out8" | grep -F "value: \"$co_tag_sha\"" > /dev/null; then
     ok "--k8s --checkout forwards the flag (render matches the direct run --checkout call, base is the checkout sha)"
 else
     no "--k8s --checkout forwards the flag (render matches the direct run --checkout call, base is the checkout sha)" \
@@ -15127,7 +15127,7 @@ if FORK_SANDBOX_CONFIG_DIR="$config_dir" "$k8s_sh" submit --dry-run \
     --branch fs-k8s-test-er-env --model moonshotai/kimi-k3 \
     --extra-ref "upstream=$er_ref_sha" --extra-ref "other-ref=$co_head_sha" \
     "$co_proj" "$handoff_file" > "$er_out4" 2>&1 \
-    && grep -A1 'name: EXTRA_REFS' "$er_out4" | grep -qF "value: \"upstream=$er_ref_sha other-ref=$co_head_sha\""; then
+    && grep -A1 'name: EXTRA_REFS' "$er_out4" | grep -F "value: \"upstream=$er_ref_sha other-ref=$co_head_sha\"" > /dev/null; then
     ok "submit --dry-run --extra-ref renders EXTRA_REFS as space-separated NAME=SHA pairs"
 else
     no "submit --dry-run --extra-ref renders EXTRA_REFS as space-separated NAME=SHA pairs" "$(grep -n EXTRA_REFS "$er_out4")"
@@ -16037,7 +16037,7 @@ fi
 claude_block_run ok ""
 mkdir -p "$CLAUDE_BLOCK_HOME/.claude/projects/-work-clone"
 printf '{"reviewer":true}\n' > "$CLAUDE_BLOCK_HOME/.claude/projects/-work-clone/reviewer-transcript.jsonl"
-if ! find "$CLAUDE_BLOCK_STORE" -name 'reviewer-transcript.jsonl' | grep -q .; then
+if ! find "$CLAUDE_BLOCK_STORE" -name 'reviewer-transcript.jsonl' | grep . > /dev/null; then
     ok "a post-block ~/.claude/projects write (simulating the review loop) never appears in the store"
 else
     no "a post-block ~/.claude/projects write (simulating the review loop) never appears in the store" \
@@ -16920,7 +16920,7 @@ fi
 # in this script reads the pod log.
 if grep -qF -- '"$push_src:refs/heads/$branch" "${extra_refspecs[@]}") || push_rc=$?' "$k8s_sh" \
     && grep -A4 -F 'if (( push_rc != 0 )); then' "$k8s_sh" \
-        | grep -qF 'kubectl logs "$pod_name"'; then
+        | grep -F 'kubectl logs "$pod_name"' > /dev/null; then
     ok "a failed repository push surfaces the pod's container log"
 else
     no "a failed repository push surfaces the pod's container log" \
@@ -17026,14 +17026,14 @@ fi
 
 if grep -A1 -qF -- 'synthesize_pi_config "$MODEL" "$REVIEW_MODEL"' "$entrypoint_sh" \
     && grep -A1 -F 'synthesize_pi_config "$MODEL" "$REVIEW_MODEL"' "$entrypoint_sh" \
-        | grep -qF -- '"$CTX" "$MAX_TOKENS" "$REVIEW_CTX" "$REVIEW_MAX_TOKENS"'; then
+        | grep -F -- '"$CTX" "$MAX_TOKENS" "$REVIEW_CTX" "$REVIEW_MAX_TOKENS"' > /dev/null; then
     ok "the pi coding leg's synthesize_pi_config passes both models' discovered windows"
 else
     no "the pi coding leg's synthesize_pi_config passes both models' discovered windows" \
         "missing a per-model CTX/MAX_TOKENS wiring in $entrypoint_sh"
 fi
 if grep -A1 -F 'synthesize_pi_config "$review_loop_model"' "$entrypoint_sh" \
-    | grep -qF -- '"$REVIEW_CTX" "$REVIEW_MAX_TOKENS"'; then
+    | grep -F -- '"$REVIEW_CTX" "$REVIEW_MAX_TOKENS"' > /dev/null; then
     ok "a claude coding leg's synthesize_pi_config uses the review model's own window"
 else
     no "a claude coding leg's synthesize_pi_config uses the review model's own window" \
@@ -17564,9 +17564,9 @@ else
 fi
 for profile_leak_probe in 'REPO_RULE=github.com/somecorp/* alpha' 'PROFILE_somecorp_CLAUDE_POOL=/x.json'; do
     if grep -Eo 'REPO_RULE=[^[:space:]`|]+' <<< "$profile_leak_probe" \
-        | grep -Evq '^REPO_RULE=([a-z0-9*-]+\.)*(example\.(com|org|net)|[a-z0-9-]+\.(example|invalid|test))(/|$)' \
+        | grep -Ev '^REPO_RULE=([a-z0-9*-]+\.)*(example\.(com|org|net)|[a-z0-9-]+\.(example|invalid|test))(/|$)' > /dev/null \
         || grep -Eo 'PROFILE_[a-z0-9-]+_(CLAUDE_POOL|CODEX_HOME)' <<< "$profile_leak_probe" \
-        | grep -Evq '^PROFILE_(alpha|beta|gamma|delta)_'; then
+        | grep -Ev '^PROFILE_(alpha|beta|gamma|delta)_' > /dev/null; then
         ok "the profile leak guard catches '$profile_leak_probe'"
     else
         no "the profile leak guard catches '$profile_leak_probe'"
@@ -17792,12 +17792,12 @@ fi
 check "one-service spec: initContainers has exactly three entries (egress-gate, postgres, service-ready)" \
     3 "$(svc_initcontainers_count "$svc1_out")"
 if grep -qF -- '        - name: postgres' "$svc1_out" \
-    && grep -A1 -F -- '        - name: postgres' "$svc1_out" | grep -qF 'image: "registry.example/rootless/postgres:16"'; then
+    && grep -A1 -F -- '        - name: postgres' "$svc1_out" | grep -F 'image: "registry.example/rootless/postgres:16"' > /dev/null; then
     ok "one-service spec: the sidecar's name and image render as given"
 else
     no "one-service spec: the sidecar's name and image render as given" "$(cat "$svc1_out")"
 fi
-if grep -A3 -F -- '        - name: postgres' "$svc1_out" | grep -qF 'restartPolicy: Always'; then
+if grep -A3 -F -- '        - name: postgres' "$svc1_out" | grep -F 'restartPolicy: Always' > /dev/null; then
     ok "one-service spec: the sidecar carries restartPolicy: Always (native sidecar)"
 else
     no "one-service spec: the sidecar carries restartPolicy: Always (native sidecar)" "$(cat "$svc1_out")"
@@ -17810,7 +17810,7 @@ if grep -qF 'allowPrivilegeEscalation: false' <<< "$svc1_postgres_block" \
 else
     no "one-service spec: the harness's security context is present on the sidecar" "$svc1_postgres_block"
 fi
-if grep -A2 -F 'env:' "$svc1_out" | grep -qF -- '- name: POSTGRES_PASSWORD'; then
+if grep -A2 -F 'env:' "$svc1_out" | grep -F -- '- name: POSTGRES_PASSWORD' > /dev/null; then
     ok "one-service spec: env renders the given key"
 else
     no "one-service spec: env renders the given key" "$(cat "$svc1_out")"
@@ -17842,7 +17842,7 @@ if grep -qF 'command: ["bash", "/mnt/fork-sandbox/service-ready.sh"]' <<< "$svc1
 else
     no "the service-ready checker runs service-ready.sh" "$svc1_ready_block"
 fi
-if grep -A1 -F -- '- name: SERVICE_READY_CHECKS' <<< "$svc1_ready_block" | grep -qF 'value: "postgres:5432:180"'; then
+if grep -A1 -F -- '- name: SERVICE_READY_CHECKS' <<< "$svc1_ready_block" | grep -F 'value: "postgres:5432:180"' > /dev/null; then
     ok "the service-ready checker's env carries name:port:<default 180s window>"
 else
     no "the service-ready checker's env carries name:port:<default 180s window>" "$svc1_ready_block"
@@ -17855,19 +17855,19 @@ else
     no "the service-ready checker carries the harness's own security context" "$svc1_ready_block"
 fi
 if grep -qF -- '- name: postgres-wd0' "$svc1_out" \
-    && grep -A1 -F -- '- name: postgres-wd0' "$svc1_out" | grep -qF 'mountPath: "/var/lib/postgresql/data"'; then
+    && grep -A1 -F -- '- name: postgres-wd0' "$svc1_out" | grep -F 'mountPath: "/var/lib/postgresql/data"' > /dev/null; then
     ok "writableDirs renders a volumeMount"
 else
     no "writableDirs renders a volumeMount" "$(cat "$svc1_out")"
 fi
 if [[ "$(svc_volumes_count "$svc1_out")" -eq 5 ]] \
-    && grep -A1 -F -- '        - name: postgres-wd0' "$svc1_out" | grep -qF 'emptyDir: {}'; then
+    && grep -A1 -F -- '        - name: postgres-wd0' "$svc1_out" | grep -F 'emptyDir: {}' > /dev/null; then
     ok "writableDirs renders exactly one emptyDir volume for the one entry given"
 else
     no "writableDirs renders exactly one emptyDir volume for the one entry given" "$(cat "$svc1_out")"
 fi
 if grep -qF '  sandbox-env: |' "$svc1_out" \
-    && grep -A1 -F '  sandbox-env: |' "$svc1_out" | grep -qF 'DATABASE_URL=postgres://dev:dev@127.0.0.1:5432/dev'; then
+    && grep -A1 -F '  sandbox-env: |' "$svc1_out" | grep -F 'DATABASE_URL=postgres://dev:dev@127.0.0.1:5432/dev' > /dev/null; then
     ok ".env.sandbox content (sandbox-env ConfigMap key) matches sandboxEnv"
 else
     no ".env.sandbox content (sandbox-env ConfigMap key) matches sandboxEnv" "$(cat "$svc1_out")"
@@ -17962,14 +17962,14 @@ if [[ "$(grep -c '^            requests:$' <<<"$svc_partial_block")" == 1 \
 else
     no "partial resources service renders both resource blocks" "$svc_partial_block"
 fi
-if grep -A12 -F -- '        - name: capped' "$svc_cap_out" | grep -qF 'cpu: "1000m"' \
-    && grep -A12 -F -- '        - name: capped' "$svc_cap_out" | grep -qF 'memory: "1Gi"'; then
+if grep -A12 -F -- '        - name: capped' "$svc_cap_out" | grep -F 'cpu: "1000m"' > /dev/null \
+    && grep -A12 -F -- '        - name: capped' "$svc_cap_out" | grep -F 'memory: "1Gi"' > /dev/null; then
     ok "no-resources service defaults cpu and memory to their caps"
 else
     no "no-resources service defaults cpu and memory to their caps" "$svc_cap_block"
 fi
-if grep -A12 -F -- '        - name: partial' "$svc_cap_out" | grep -qF 'cpu: "250m"' \
-    && grep -A12 -F -- '        - name: partial' "$svc_cap_out" | grep -qF 'memory: "1Gi"'; then
+if grep -A12 -F -- '        - name: partial' "$svc_cap_out" | grep -F 'cpu: "250m"' > /dev/null \
+    && grep -A12 -F -- '        - name: partial' "$svc_cap_out" | grep -F 'memory: "1Gi"' > /dev/null; then
     ok "partial resources preserves cpu and defaults memory to its cap"
 else
     no "partial resources preserves cpu and defaults memory to its cap" "$svc_partial_block"
@@ -18007,7 +18007,7 @@ else
         "$(cat "$k8s_test_tmp"/fs-k8s-test-svc-budget-render.err)"
 fi
 if grep -A1 -F -- '- name: SERVICE_READY_CHECKS' "$svc_budget_render_out" \
-    | grep -qF 'value: "postgres:5432:45"'; then
+    | grep -F 'value: "postgres:5432:45"' > /dev/null; then
     ok "rendering with readyWhen.startupSeconds=45 carries 45 in SERVICE_READY_CHECKS, not the 180s default"
 else
     no "rendering with readyWhen.startupSeconds=45 carries 45 in SERVICE_READY_CHECKS, not the 180s default" \
@@ -20414,7 +20414,7 @@ fi
 # `run --dry-run` forwards the flag, rendering the same volume.
 if FORK_SANDBOX_CONFIG_DIR="$config_dir" "$k8s_sh" run --dry-run \
     --branch fs-k8s-test-cs-branch --model moonshotai/kimi-k3 --context-secret preview-ctx \
-    "$proj_dir" "$handoff_file" 2>/dev/null | grep -q 'secretName: preview-ctx'; then
+    "$proj_dir" "$handoff_file" 2>/dev/null | grep 'secretName: preview-ctx' > /dev/null; then
     ok "run --dry-run forwards --context-secret to submit"
 else
     no "run --dry-run forwards --context-secret to submit"
@@ -20794,7 +20794,7 @@ fi
 
 # T14 (R14): the base image ships no provisioning executable, and the docs
 # name the contract's fixed path.
-if grep -c 'provision' "$repo_dir/images/sandbox/Dockerfile" | grep -qx 1; then
+if grep -c 'provision' "$repo_dir/images/sandbox/Dockerfile" | grep -x 1 > /dev/null; then
     ok "the base Dockerfile mentions 'provision' exactly once (the comment, no COPY/RUN)"
 else
     no "the base Dockerfile mentions 'provision' exactly once (the comment, no COPY/RUN)" \
@@ -20991,7 +20991,7 @@ EOF
 pm_cfg_without_key() {
     local base="$1" key="$2" d
     d="$(newdir)"; tmpdirs+=("$d")
-    cp -r "$base"/. "$d"/
+    cp -RP "$base"/. "$d"/
     chmod 600 "$d/deploy-key" "$d/pi.env"
     grep -v "^${key}=" "$base/k8s.env" > "$d/k8s.env"
     printf '%s' "$d"
@@ -21044,7 +21044,7 @@ rm -f "$k8s_test_tmp"/fs-k8s-test-pm1.err
 check "storageClassName field absent when K8S_POSTMASTER_STORAGE_CLASS is unset" \
     "0" "$(grep -c '^  storageClassName:' "$pm_out1")"
 pm_cfg_sc="$(newdir)"; tmpdirs+=("$pm_cfg_sc")
-cp -r "$pm_cfg1"/. "$pm_cfg_sc"/
+cp -RP "$pm_cfg1"/. "$pm_cfg_sc"/
 chmod 600 "$pm_cfg_sc/deploy-key" "$pm_cfg_sc/pi.env"
 printf 'K8S_POSTMASTER_STORAGE_CLASS=fast-ssd\n' >> "$pm_cfg_sc/k8s.env"
 pm_log_sc="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_log_sc")")
@@ -21057,7 +21057,7 @@ check "storageClassName renders the configured class on both PVCs" \
 check "access mode defaults to ReadWriteOncePod on both PVCs" \
     "2" "$(grep -c '^    - ReadWriteOncePod$' "$pm_out1")"
 pm_cfg_rwo="$(newdir)"; tmpdirs+=("$pm_cfg_rwo")
-cp -r "$pm_cfg1"/. "$pm_cfg_rwo"/
+cp -RP "$pm_cfg1"/. "$pm_cfg_rwo"/
 chmod 600 "$pm_cfg_rwo/deploy-key" "$pm_cfg_rwo/pi.env"
 printf 'K8S_POSTMASTER_ACCESS_MODE=ReadWriteOnce\n' >> "$pm_cfg_rwo/k8s.env"
 pm_log_rwo="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_log_rwo")")
@@ -21066,7 +21066,7 @@ pm_out_rwo="$(PATH="$pm_stub_bin:$PATH" K8S_STUB_LOG="$pm_log_rwo" FORK_SANDBOX_
 check "access mode ReadWriteOnce renders on both PVCs" "2" "$(grep -c '^    - ReadWriteOnce$' <<< "$pm_out_rwo")"
 
 pm_cfg_badam="$(newdir)"; tmpdirs+=("$pm_cfg_badam")
-cp -r "$pm_cfg1"/. "$pm_cfg_badam"/
+cp -RP "$pm_cfg1"/. "$pm_cfg_badam"/
 chmod 600 "$pm_cfg_badam/deploy-key" "$pm_cfg_badam/pi.env"
 printf 'K8S_POSTMASTER_ACCESS_MODE=ReadWriteMany\n' >> "$pm_cfg_badam/k8s.env"
 pm_log_badam="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_log_badam")")
@@ -21084,7 +21084,7 @@ fi
 # before its config is shipped to the pod, or every k8s seat wake fails.
 for pm_services_value in true false; do
     pm_cfg_services="$(newdir)"; tmpdirs+=("$pm_cfg_services")
-    cp -r "$pm_cfg1"/. "$pm_cfg_services"/
+    cp -RP "$pm_cfg1"/. "$pm_cfg_services"/
     chmod 600 "$pm_cfg_services/deploy-key" "$pm_cfg_services/pi.env"
     printf 'K8S_POSTMASTER_SEAT_SERVICES=%s\n' "$pm_services_value" >> "$pm_cfg_services/k8s.env"
     if PATH="$pm_stub_bin:$PATH" FORK_SANDBOX_CONFIG_DIR="$pm_cfg_services" \
@@ -21096,7 +21096,7 @@ for pm_services_value in true false; do
 done
 for pm_services_value in no False 0; do
     pm_cfg_services="$(newdir)"; tmpdirs+=("$pm_cfg_services")
-    cp -r "$pm_cfg1"/. "$pm_cfg_services"/
+    cp -RP "$pm_cfg1"/. "$pm_cfg_services"/
     chmod 600 "$pm_cfg_services/deploy-key" "$pm_cfg_services/pi.env"
     printf 'K8S_POSTMASTER_SEAT_SERVICES=%s\n' "$pm_services_value" >> "$pm_cfg_services/k8s.env"
     pm_log_services="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_log_services")")
@@ -21128,7 +21128,7 @@ pm_check_integration() {
 pm_mk_optdir() {
     local base="$1" name="$2" d
     d="$(newdir)"; tmpdirs+=("$d")
-    cp -r "$base"/. "$d"/
+    cp -RP "$base"/. "$d"/
     chmod 600 "$d/deploy-key" "$d/pi.env"
     mkdir -p "$d/$name"
     echo content > "$d/$name/file1.txt"
@@ -21280,7 +21280,7 @@ done
 
 # 10. A malformed repo URL and a malformed project name each refuse.
 pm_cfg_badurl="$(newdir)"; tmpdirs+=("$pm_cfg_badurl")
-cp -r "$pm_cfg1"/. "$pm_cfg_badurl"/
+cp -RP "$pm_cfg1"/. "$pm_cfg_badurl"/
 chmod 600 "$pm_cfg_badurl/deploy-key" "$pm_cfg_badurl/pi.env"
 sed -i 's|^K8S_POSTMASTER_REPO_URL=.*|K8S_POSTMASTER_REPO_URL=https://git.example/you/proj.git|' "$pm_cfg_badurl/k8s.env"
 pm_log_badurl="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_log_badurl")")
@@ -21290,7 +21290,7 @@ refuses "a malformed K8S_POSTMASTER_REPO_URL refuses" \
     "$k8s_sh" install --postmaster --dry-run
 
 pm_cfg_badproj="$(newdir)"; tmpdirs+=("$pm_cfg_badproj")
-cp -r "$pm_cfg1"/. "$pm_cfg_badproj"/
+cp -RP "$pm_cfg1"/. "$pm_cfg_badproj"/
 chmod 600 "$pm_cfg_badproj/deploy-key" "$pm_cfg_badproj/pi.env"
 printf 'K8S_POSTMASTER_PROJECT=../escape\n' >> "$pm_cfg_badproj/k8s.env"
 pm_log_badproj="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_log_badproj")")
@@ -21305,7 +21305,7 @@ refuses "a malformed K8S_POSTMASTER_PROJECT refuses" \
 # fork-sandbox-postmaster-pod-init.sh's own derivation, which the same
 # fixture URL exercises there.
 pm_cfg_rootscp="$(newdir)"; tmpdirs+=("$pm_cfg_rootscp")
-cp -r "$pm_cfg1"/. "$pm_cfg_rootscp"/
+cp -RP "$pm_cfg1"/. "$pm_cfg_rootscp"/
 chmod 600 "$pm_cfg_rootscp/deploy-key" "$pm_cfg_rootscp/pi.env"
 sed -i 's|^K8S_POSTMASTER_REPO_URL=.*|K8S_POSTMASTER_REPO_URL=git@git.example:proj.git|' "$pm_cfg_rootscp/k8s.env"
 pm_log_rootscp="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_log_rootscp")")
@@ -21323,7 +21323,7 @@ rm -f "$k8s_test_tmp"/fs-k8s-test-rootscp.err
 # without one, so installing anyway would render and apply a Deployment
 # whose pod crash-loops forever with no signal at install time.
 pm_cfg_nofleet="$(newdir)"; tmpdirs+=("$pm_cfg_nofleet")
-cp -r "$pm_cfg1"/. "$pm_cfg_nofleet"/
+cp -RP "$pm_cfg1"/. "$pm_cfg_nofleet"/
 chmod 600 "$pm_cfg_nofleet/deploy-key" "$pm_cfg_nofleet/pi.env"
 rm -f "$pm_cfg_nofleet/fleet.yaml"
 pm_log_nofleet="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_log_nofleet")")
@@ -21339,7 +21339,7 @@ fi
 
 # 11. The checksum/pm-config annotation changes when fleet.yaml changes.
 pm_cfg_fleet="$(newdir)"; tmpdirs+=("$pm_cfg_fleet")
-cp -r "$pm_cfg1"/. "$pm_cfg_fleet"/
+cp -RP "$pm_cfg1"/. "$pm_cfg_fleet"/
 chmod 600 "$pm_cfg_fleet/deploy-key" "$pm_cfg_fleet/pi.env"
 printf 'agents:\n  alpha: {harness: pi, backend: k8s}\n' > "$pm_cfg_fleet/fleet.yaml"
 pm_log_fleet1="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_log_fleet1")")
@@ -21522,7 +21522,7 @@ pm_api_marker_key='MARKER-GIT-KEY-c04d5e'
 pm_api_cfg() {
     local d line
     d="$(newdir)"; tmpdirs+=("$d")
-    cp -r "$pm_cfg1"/. "$d"/
+    cp -RP "$pm_cfg1"/. "$d"/
     chmod 600 "$d/deploy-key" "$d/pi.env"
     sed -i "s|^K8S_POSTMASTER_GIT_KEY_FILE=.*|K8S_POSTMASTER_GIT_KEY_FILE=$d/deploy-key|; s|^K8S_POSTMASTER_KNOWN_HOSTS_FILE=.*|K8S_POSTMASTER_KNOWN_HOSTS_FILE=$d/known_hosts|" "$d/k8s.env"
     printf '# %s\n' "$pm_api_marker_key" >> "$d/deploy-key"
@@ -22592,7 +22592,7 @@ done
 
 # The key without the API: ignored, said once, nothing rendered.
 pm_cfg_tsub_noapi="$(newdir)"; tmpdirs+=("$pm_cfg_tsub_noapi")
-cp -r "$pm_cfg1"/. "$pm_cfg_tsub_noapi"/
+cp -RP "$pm_cfg1"/. "$pm_cfg_tsub_noapi"/
 printf 'K8S_MAIL_TEAM_SUBJECTS=user:alice\n' >> "$pm_cfg_tsub_noapi/k8s.env"
 pm_api_install "$pm_cfg_tsub_noapi"
 check "team subjects: without the API the install exits 0" "0" "$pm_api_rc"
@@ -22753,7 +22753,7 @@ printf '\n== install --postmaster: K8S_AGENT_* keys reach a postmaster-launched 
 # taking the k8s.env out of the rendered ConfigMap and rendering a seat's
 # pod spec from it.
 pm_ar_cfg="$(newdir)"; tmpdirs+=("$pm_ar_cfg")
-cp -r "$pm_cfg1"/. "$pm_ar_cfg"/
+cp -RP "$pm_cfg1"/. "$pm_ar_cfg"/
 chmod 600 "$pm_ar_cfg/deploy-key" "$pm_ar_cfg/pi.env"
 printf 'K8S_AGENT_REQUESTS_MEMORY=1Gi\nK8S_AGENT_LIMITS_MEMORY=6Gi\n' >> "$pm_ar_cfg/k8s.env"
 pm_ar_log="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_ar_log")")
@@ -22777,7 +22777,7 @@ check "a seat rendered from the pod's k8s.env gets the stanza" \
 
 # A bad value is refused at install --postmaster, before anything is applied.
 pm_ar_bad="$(newdir)"; tmpdirs+=("$pm_ar_bad")
-cp -r "$pm_cfg1"/. "$pm_ar_bad"/
+cp -RP "$pm_cfg1"/. "$pm_ar_bad"/
 chmod 600 "$pm_ar_bad/deploy-key" "$pm_ar_bad/pi.env"
 printf 'K8S_AGENT_LIMITS_MEMORY=64Gi\n' >> "$pm_ar_bad/k8s.env"
 pm_ar_bad_log="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$pm_ar_bad_log")")
@@ -23701,10 +23701,13 @@ while read -r legacy_case legacy_mode legacy_id legacy_prior legacy_gross legacy
     printf 'version=1\nharness=claude\nmodel=sonnet\nPROJECT=%s\nsession_state=%s\nresume_session=%s\n' \
         "$proj_dir" "$legacy_resume_store" "${legacy_prior#none}" > "$legacy_resume_rd/run.env"
     printf 'test\n' > "$legacy_resume_rd/run-source"
+    legacy_logs_rc=0
+    [[ "$legacy_case" != resume ]] || legacy_logs_rc=1
     if PATH="$repo_dir/scripts:$PATH" K8S_STUB_RUN_COMPLETE=0 K8S_STUB_WORK_DIR="$legacy_resume_work" \
+        K8S_STUB_LOGS_RC="$legacy_logs_rc" \
         K8S_STUB_SESSION_DIR="$CLAUDE_BLOCK_STORE" K8S_STUB_SESSION_RC=0 \
         collectstub_collect "$legacy_cost_log" "$legacy_cost_out" \
-        --branch "fs-k8s-test-legacy-cost-$legacy_case" --run-dir "$legacy_resume_rd" "$proj_dir"; then
+        --keep --branch "fs-k8s-test-legacy-cost-$legacy_case" --run-dir "$legacy_resume_rd" "$proj_dir"; then
         check "legacy Claude cost ($legacy_case): summary charges this run and adds review cost" \
             "$legacy_net|$legacy_total|7" "$(jq -r '[(.cost_usd + 0), (.total_cost_usd + 0), .usage.input_tokens] | join("|")' "$legacy_resume_rd/summary.json" 2>/dev/null)"
         check "legacy Claude cost ($legacy_case): run log carries the same spend" "$legacy_net|$legacy_total" \
@@ -23712,6 +23715,18 @@ while read -r legacy_case legacy_mode legacy_id legacy_prior legacy_gross legacy
                 | [(.cost_usd + 0), (.total_cost_usd + 0)] | join("|")' "$k8s_test_runlog" 2>/dev/null)"
         check "legacy Claude cost ($legacy_case): collected store carries the ending cumulative cost" \
             "$legacy_gross" "$(cat "$legacy_resume_store/.fork-sandbox-cost-$legacy_id" 2>/dev/null)"
+        if [[ "$legacy_case" == resume ]]; then
+            check "legacy Claude cost (resume): collect encountered a container log failure" \
+                "yes" "$(grep -q 'could not capture the pod logs' "$legacy_cost_out" && echo yes)"
+        elif [[ "$legacy_case" == fresh ]]; then
+            legacy_cost_fields='"(total_)?cost_usd"[[:space:]]*:[[:space:]]*[0-9.]+'
+            check "fresh legacy Claude summary preserves the serialized cost fields" \
+                "$(printf '"cost_usd": 131.125\n"total_cost_usd": 131.15')" \
+                "$(grep -oE "$legacy_cost_fields" "$legacy_resume_rd/summary.json")"
+            check "fresh legacy Claude run log preserves the serialized cost fields" \
+                "$(printf '"cost_usd":131.125\n"total_cost_usd":131.15')" \
+                "$(grep -F "\"run_id\":\"${legacy_resume_rd##*/}\"" "$k8s_test_runlog" | grep -oE "$legacy_cost_fields")"
+        fi
     else
         no "legacy Claude cost ($legacy_case): collect succeeds" "$(cat "$legacy_cost_out")"
     fi
@@ -24651,7 +24666,7 @@ else
 fi
 # Never commits the work -- same local behaviour as a plain run's own
 # check -- and leaves the clone's own index unstaged behind it.
-if ! git -C "$uwp_clone" status --porcelain 2>/dev/null | grep -q '^[MARCD]' \
+if ! git -C "$uwp_clone" status --porcelain 2>/dev/null | grep '^[MARCD]' > /dev/null \
     && [[ -n "$(git -C "$uwp_clone" status --porcelain 2>/dev/null)" ]]; then
     ok "the patch block never commits the work and leaves the clone's index unstaged"
 else
@@ -24956,7 +24971,7 @@ cat > "$leg_resume_dir/claude" <<'STUB'
 printf 'argv:%s|stdin:%s\n' "$*" "$(cat)" >> "$LEG_RECORD"
 case " $* " in
     *" --resume "*)
-        echo "${LEG_RESUME_ERR:-}" >&2
+        printf '%s' "${LEG_RESUME_ERR:-}" >&2
         exit "${LEG_RESUME_RC:-0}" ;;
 esac
 exit 0
@@ -24993,6 +25008,9 @@ leg_lacks "leg wrapper (claude --resume, no transcript): retry drops --resume" \
     "$leg_retry_line" "--resume"
 leg_contains "leg wrapper (claude --resume, no transcript): the failed resume's stderr passes through" \
     "$(cat "$leg_resume_dir/stderr")" "No conversation found"
+check "leg wrapper (claude --resume): fallback marker starts on its own line" \
+    "fork-sandbox-k8s-leg: resume failed, retrying fresh" \
+    "$(grep '^fork-sandbox-k8s-leg: resume failed' "$leg_resume_dir/stderr")"
 leg_rc="$(LEG_RESUME_RC=7 LEG_RESUME_ERR='model overloaded' leg_resume_run)"
 check "leg wrapper (claude --resume, other failure): exit code is the harness's own" \
     "7" "$leg_rc"
@@ -25115,7 +25133,7 @@ walk_config_dir="$(newdir)"; tmpdirs+=("$walk_config_dir")
 # `exec "$script_dir/fork-sandbox-k8s.sh"` is an absolute, install-relative
 # path, never a PATH lookup.
 walk_scripts="$(newdir)/scripts-copy"
-cp -r "$repo_dir/scripts" "$walk_scripts"
+cp -RP "$repo_dir/scripts" "$walk_scripts"
 printf '#!/usr/bin/env bash\nprintf "k8s-stub %%s\\n" "$*"\n' > "$walk_scripts/fork-sandbox-k8s.sh"
 chmod +x "$walk_scripts/fork-sandbox-k8s.sh"
 
@@ -25124,7 +25142,7 @@ chmod +x "$walk_scripts/fork-sandbox-k8s.sh"
 # refused by name before any run directory is created (the same shape as
 # the runner-source check beside it, scripts/fork-sandbox.sh:5758).
 walk_missing_scripts="$(newdir)/scripts-missing-leg"
-cp -r "$walk_scripts" "$walk_missing_scripts"
+cp -RP "$walk_scripts" "$walk_missing_scripts"
 rm -f "$walk_missing_scripts/fork-sandbox-k8s-leg.sh"
 walk_missing_mktemps="$(newdir)/mktemp.log"
 walk_missing_out="$(newdir)/missing-leg-out.txt"
@@ -25536,7 +25554,7 @@ if grep -qF 'a --k8s pod run does not fetch back' "$walk_run_dir/summary.txt" 2>
 else
     no "summary.txt records the pod's tidy skip reason" "$(cat "$walk_run_dir/summary.txt" 2>/dev/null)"
 fi
-if ! git -C "$walk_proj" for-each-ref 'refs/fork-sandbox/tidy/*' | grep -q .; then
+if ! git -C "$walk_proj" for-each-ref 'refs/fork-sandbox/tidy/*' | grep . > /dev/null; then
     ok "the pod walk never runs the tidy leg or touches origin's tidy refs"
 else
     no "the pod walk never runs the tidy leg or touches origin's tidy refs" \
@@ -25689,7 +25707,7 @@ fi
 
 printf '\n== composed pipeline on --k8s: collect lands the pod walk'"'"'s records ==\n'
 walk_pod_copy="$(newdir)"; tmpdirs+=("$walk_pod_copy")
-cp -r "$walk_run_dir/." "$walk_pod_copy/"
+cp -RP "$walk_run_dir/." "$walk_pod_copy/"
 printf 'RUNNER=1\nharness=claude\nmodel=sonnet\nPROJECT=%s\n' "$walk_proj" > "$walk_run_dir/run.env"
 rm -f "$walk_run_dir/step-2-loop.json" "$walk_run_dir/step-3-loop.json" \
     "$walk_run_dir/step-4-loop.json" "$walk_run_dir/progress.json"
@@ -25725,7 +25743,7 @@ fi
 # which would also abort the surrounding `tar` pull-back pipeline (and so
 # everything else in the SAME pull) rather than just this one file.
 walk_unreadable_run_dir="$(newdir)"; tmpdirs+=("$walk_unreadable_run_dir")
-cp -r "$walk_run_dir/." "$walk_unreadable_run_dir/"
+cp -RP "$walk_run_dir/." "$walk_unreadable_run_dir/"
 rm -f "$walk_unreadable_run_dir/progress.json"
 ln -s /nonexistent-fs-k8s-test-path/progress.json "$walk_unreadable_run_dir/progress.json"
 walk_unreadable_log="$(newdir)/kubectl.log"; walk_unreadable_out="$(newdir)/collect-out.txt"
@@ -25803,7 +25821,7 @@ check "progress.json's overall state is failed" \
     "failed" "$(jq -r '.state' "$walk2_run_dir/progress.json" 2>/dev/null)"
 
 walk2_pod_copy="$(newdir)"; tmpdirs+=("$walk2_pod_copy")
-cp -r "$walk2_run_dir/." "$walk2_pod_copy/"
+cp -RP "$walk2_run_dir/." "$walk2_pod_copy/"
 printf 'RUNNER=1\nharness=claude\nmodel=sonnet\nPROJECT=%s\n' "$walk_proj" > "$walk2_run_dir/run.env"
 rm -f "$walk2_run_dir/progress.json"
 walk2_collect_log="$(newdir)/kubectl.log"; walk2_collect_out="$(newdir)/collect2-out.txt"
@@ -26731,7 +26749,7 @@ else
     no "--resume-session reaches the first code step's own leg's claude argv as --resume" \
         "$(sed -n '1p' "$wsess_argv_log")"
 fi
-if sed -n '2,5p' "$wsess_argv_log" | grep -q -- '--resume '; then
+if sed -n '2,5p' "$wsess_argv_log" | grep -- '--resume ' > /dev/null; then
     no "no later leg's claude/pi argv ever carries --resume" "$(sed -n '2,5p' "$wsess_argv_log")"
 else
     ok "no later leg's claude/pi argv ever carries --resume"
@@ -26767,7 +26785,7 @@ check "request 2's own \$HOME/.claude/projects is empty (no session.tar for a se
 # $HOME/.claude/projects -- proof fs_run_leg_split's own snapshot-back
 # (session-out.tar, through context-extract.sh, atomically swapped in)
 # actually ran, not just that the seed going in worked.
-if find "$wsess_pod_work/session-store" -name 'leg-written-1.jsonl' 2>/dev/null | grep -q .; then
+if find "$wsess_pod_work/session-store" -name 'leg-written-1.jsonl' 2>/dev/null | grep . > /dev/null; then
     ok "after the walk, the pod's own session-store carries request 1's own new transcript content"
 else
     no "after the walk, the pod's own session-store carries request 1's own new transcript content" \
@@ -27187,7 +27205,8 @@ printf '\n== fs_run_leg_split: a tampered hand-off file never hangs the walker =
 # writes the hand-off response itself, in the same order leg-loop.sh
 # guarantees (the response fully written, including any tampering,
 # strictly before `done` appears).
-fshr_fn="$(sed -n '/^fs_run_leg_split() {$/,/^}$/p; /^fs_leg_handoff_read() {$/,/^}$/p' "$runner_sh")"
+fshr_fn="$(sed -n '/^fs_run_leg_split() {$/,/^}$/p; /^fs_leg_handoff_read() {$/,/^}$/p
+    /^fs_run_claude_leg_with_retry() {$/,/^}$/p' "$runner_sh")"
 fshr_lib_file="$(newdir)/fshr-lib.sh"; tmpdirs+=("$(dirname "$fshr_lib_file")")
 if [[ -n "$fshr_fn" ]]; then
     ok "fs_run_leg_split and fs_leg_handoff_read are isolable in the runner"
@@ -27227,6 +27246,12 @@ fshr_responder() {
         ;;
     clean|donedir)
         printf 'clean stdout\n' > "$handoff/stdout"
+        : > "$handoff/stderr"
+        ;;
+    rejected-session)
+        printf '%s\n' '{"type":"result","total_cost_usd":106,"session_id":"deadbeef-0000-0000-0000-000000000000"}' \
+            > "$handoff/stdout"
+        printf 'incomplete snapshot\n' > "$handoff/session-out.tar"
         : > "$handoff/stderr"
         ;;
     esac
@@ -27289,6 +27314,33 @@ if (( FSHR_ELAPSED < 10 )); then
 else
     no "...as soon as the lock is free, not at the leg deadline" "elapsed=${FSHR_ELAPSED}s out=$FSHR_OUT"
 fi
+
+fshr_session_run="$(newdir)"; tmpdirs+=("$fshr_session_run")
+fshr_session_handoff="$(newdir)"; tmpdirs+=("$fshr_session_handoff")
+fshr_session_store="$fshr_session_run/session-store"
+mkdir -p "$fshr_session_run/.leg-req" "$fshr_session_store"
+printf '100\n' > "$fshr_session_store/.fork-sandbox-cost-$wsess_resume_id"
+: > "$fshr_session_run/sandbox.log"
+fshr_responder "$fshr_session_run" "$fshr_session_handoff" rejected-session &
+fshr_session_pid=$!
+fshr_session_out="$(run_dir="$fshr_session_run" FORK_SANDBOX_LEG_HANDOFF_DIR="$fshr_session_handoff" \
+    FORK_SANDBOX_K8S_WORK_DIR="$fshr_session_run" FORK_SANDBOX_K8S_MOUNTS_DIR="$walk_mounts" \
+    FORK_SANDBOX_LEG_TIMEOUT=15 bash -c '
+        source "$1"
+        FS_LEG_RETRY_DELAYS_ARR=()
+        fs_leg_wants_session=1
+        run_attempt() {
+            fs_run_leg_split echo hi | tee "$run_dir/events.jsonl"
+            _fs_leg_attempt_rc="${PIPESTATUS[0]}"
+        }
+        fs_run_claude_leg_with_retry claude "$run_dir/events.jsonl" "$run_dir/sandbox.log" \
+            "the implement leg" run_attempt "" "$run_dir/session-store" "$2"
+    ' bash "$fshr_lib_file" "$wsess_resume_id" < /dev/null 2>&1)"
+wait "$fshr_session_pid"
+check "a rejected Claude session snapshot still returns the priced result" "106" \
+    "$(jq -Rr 'fromjson? | .total_cost_usd' <<< "$fshr_session_out")"
+check "a rejected Claude session snapshot leaves its retained baseline intact" "100" \
+    "$(cat "$fshr_session_store/.fork-sandbox-cost-$wsess_resume_id")"
 
 printf '\n== fs_run_leg_split: a dead or wedged loop is noticed via its heartbeat, in seconds not hours ==\n'
 # Separate from the signal/response-directory survival fixes in

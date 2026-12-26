@@ -170,7 +170,7 @@ refuses() {
     out="$(dry_run "$@")"; rc=$?
     if (( rc == 0 )); then
         no "$label" "accepted; expected a refusal"
-    elif ! printf '%s' "$out" | grep -qF -- "$needle"; then
+    elif ! printf '%s' "$out" | grep -F -- "$needle" > /dev/null; then
         no "$label" "refused with the wrong message: $out"
     else
         ok "$label"
@@ -187,7 +187,7 @@ refuses() {
 pi_state_out="$(dry_run --harness pi --model vendor/model --session-state "$scratch/fs-resume-unused")"
 pi_state_rc=$?
 if (( pi_state_rc == 0 )) && printf '%s\n' "$pi_state_out" \
-    | grep -q '^session_state='; then
+    | grep '^session_state=' > /dev/null; then
     ok "--session-state accepted on --harness pi"
 else
     no "--session-state accepted on --harness pi" "$pi_state_out"
@@ -195,7 +195,7 @@ fi
 codex_state_out="$(dry_run --harness codex --session-state "$scratch/fs-resume-unused")"
 codex_state_rc=$?
 if (( codex_state_rc == 0 )) && printf '%s\n' "$codex_state_out" \
-    | grep -q '^session_state='; then
+    | grep '^session_state=' > /dev/null; then
     ok "--session-state accepted on --harness codex"
 else
     no "--session-state accepted on --harness codex" "$codex_state_out"
@@ -217,7 +217,7 @@ k8s_state_out="$(dry_run --k8s --model vendor/model \
 k8s_state_rc=$?
 if (( k8s_state_rc == 0 )) && printf '%s\n' "$k8s_state_out" \
     | grep -A1 -F -- '- name: SESSION_HARNESS_STORE' \
-    | grep -q 'value: "1"'; then
+    | grep 'value: "1"' > /dev/null; then
     ok "--session-state accepted with --k8s"
 else
     no "--session-state accepted with --k8s" "$k8s_state_out"
@@ -228,7 +228,7 @@ k8s_resume_out="$(dry_run --k8s --harness claude --model vendor/model \
 k8s_resume_rc=$?
 if (( k8s_resume_rc == 0 )) && printf '%s\n' "$k8s_resume_out" \
     | grep -A1 -F -- '- name: RESUME_SESSION' \
-    | grep -qF -- '0123abcd-4567-89ab-cdef-0123456789ab'; then
+    | grep -F -- '0123abcd-4567-89ab-cdef-0123456789ab' > /dev/null; then
     ok "--resume-session accepted with --k8s"
 else
     no "--resume-session accepted with --k8s" "$k8s_resume_out"
@@ -246,7 +246,7 @@ k8s_sid_out="$(dry_run --k8s --model vendor/model \
 k8s_sid_rc=$?
 if (( k8s_sid_rc == 0 )) && printf '%s\n' "$k8s_sid_out" \
     | grep -A1 -F -- '- name: SESSION_ID' \
-    | grep -qF -- '0123abcd-4567-89ab-cdef-0123456789ab'; then
+    | grep -F -- '0123abcd-4567-89ab-cdef-0123456789ab' > /dev/null; then
     ok "--session-id accepted with --k8s (default pi harness)"
 else
     no "--session-id accepted with --k8s (default pi harness)" "$k8s_sid_out"
@@ -277,7 +277,7 @@ sealed_state_out="$(dry_run --harness pi --network sealed \
     --session-state "$scratch/fs-resume-unused")"
 sealed_state_rc=$?
 if (( sealed_state_rc == 0 )) && printf '%s\n' "$sealed_state_out" \
-    | grep -q '^session_state='; then
+    | grep '^session_state=' > /dev/null; then
     ok "--session-state accepted with --harness pi --network sealed"
 else
     no "--session-state accepted with --harness pi --network sealed" "$sealed_state_out"
@@ -286,7 +286,7 @@ pilocal_state_out="$(dry_run --harness pi-local \
     --session-state "$scratch/fs-resume-unused")"
 pilocal_state_rc=$?
 if (( pilocal_state_rc == 0 )) && printf '%s\n' "$pilocal_state_out" \
-    | grep -q '^session_state='; then
+    | grep '^session_state=' > /dev/null; then
     ok "--session-state accepted with --harness pi-local"
 else
     no "--session-state accepted with --harness pi-local" "$pilocal_state_out"
@@ -296,7 +296,7 @@ sealed_id_out="$(dry_run --harness pi --network sealed \
     --session-id 0123abcd-4567-89ab-cdef-0123456789ab)"
 sealed_id_rc=$?
 if (( sealed_id_rc == 0 )) && printf '%s\n' "$sealed_id_out" \
-    | grep -qx 'session_id=0123abcd-4567-89ab-cdef-0123456789ab'; then
+    | grep -x 'session_id=0123abcd-4567-89ab-cdef-0123456789ab' > /dev/null; then
     ok "--session-id accepted with --harness pi --network sealed"
 else
     no "--session-id accepted with --harness pi --network sealed" "$sealed_id_out"
@@ -348,7 +348,7 @@ tmp_root_out="$(dry_run --harness claude \
     --session-state /tmp/claude-scratch/fs-resume-tmp-root/state)"
 tmp_root_rc=$?
 if (( tmp_root_rc == 0 )) && printf '%s\n' "$tmp_root_out" \
-    | grep -q '^session_state='; then
+    | grep '^session_state=' > /dev/null; then
     ok "--session-state accepts a /tmp/claude-scratch path"
 else
     no "--session-state accepts a /tmp/claude-scratch path" "$tmp_root_out"
@@ -359,13 +359,13 @@ printf '\n== fork-sandbox.sh: --dry-run prints both flags resolved ==\n'
 dry_state="$scratch/fs-resume-dry.$$/state"
 dry_out="$(dry_run --harness claude --session-state "$dry_state" \
     --resume-session 0123abcd-4567-89ab-cdef-0123456789ab)"
-if printf '%s\n' "$dry_out" | grep -qx "session_state=$dry_state"; then
+if printf '%s\n' "$dry_out" | grep -x "session_state=$dry_state" > /dev/null; then
     ok "--dry-run prints the resolved session_state"
 else
     no "--dry-run prints the resolved session_state" "$dry_out"
 fi
 if printf '%s\n' "$dry_out" \
-    | grep -qx 'resume_session=0123abcd-4567-89ab-cdef-0123456789ab'; then
+    | grep -x 'resume_session=0123abcd-4567-89ab-cdef-0123456789ab' > /dev/null; then
     ok "--dry-run prints resume_session"
 else
     no "--dry-run prints resume_session" "$dry_out"
@@ -381,7 +381,7 @@ dry_pi_state="$scratch/fs-resume-dry-pi.$$/state"
 dry_pi_out="$(dry_run --harness pi --model vendor/model --session-state "$dry_pi_state" \
     --session-id 0123abcd-4567-89ab-cdef-0123456789ab)"
 if printf '%s\n' "$dry_pi_out" \
-    | grep -qx 'session_id=0123abcd-4567-89ab-cdef-0123456789ab'; then
+    | grep -x 'session_id=0123abcd-4567-89ab-cdef-0123456789ab' > /dev/null; then
     ok "--dry-run prints session_id"
 else
     no "--dry-run prints session_id" "$dry_pi_out"
@@ -391,7 +391,7 @@ fi
 # A run with neither flag must print neither key, so a caller parsing the
 # dry run can tell "not requested" from "requested and empty".
 dry_out_plain="$(dry_run --harness claude)"
-if printf '%s\n' "$dry_out_plain" | grep -q '^session_state='; then
+if printf '%s\n' "$dry_out_plain" | grep '^session_state=' > /dev/null; then
     no "--dry-run omits session_state when the flag is absent" "$dry_out_plain"
 else
     ok "--dry-run omits session_state when the flag is absent"
@@ -1223,7 +1223,7 @@ cat >> "$CLAUDE_STDIN_FILE"
 if [[ -n "${CLAUDE_FAIL_ONCE:-}" ]]; then
     if [[ -e "$CLAUDE_FAIL_ONCE" ]]; then
         rm -f "$CLAUDE_FAIL_ONCE"
-        printf '%s\n' "${CLAUDE_FAIL_MESSAGE:-failed}" >&2
+        printf '%s' "${CLAUDE_FAIL_MESSAGE:-failed}" >&2
         exit 1
     fi
     exit 0
@@ -1364,7 +1364,7 @@ retry_rc=$?
 tmpdirs+=("$scratch/fs-resume-retryargv.$$" "$scratch/fs-resume-retrystdin.$$")
 retry_argv="$scratch/fs-resume-retryargv.$$"
 
-if printf '%s\n' "$retry_out" | grep -q 'resume failed, retrying fresh'; then
+if grep -q '^claude-sandboxed: resume failed, retrying fresh' <<< "$retry_out"; then
     ok "a resume-shaped failure logs the marker line"
 else
     no "a resume-shaped failure logs the marker line" "$retry_out"
@@ -1456,7 +1456,7 @@ cs_refuses() {
     rc=$?
     if (( rc == 0 )); then
         no "$label" "accepted; expected a refusal"
-    elif ! printf '%s' "$out" | grep -qF -- "$needle"; then
+    elif ! printf '%s' "$out" | grep -F -- "$needle" > /dev/null; then
         no "$label" "refused with the wrong message: $out"
     else
         ok "$label"
@@ -1828,7 +1828,7 @@ codex_rc=$?
 codex_run_dir="$(printf '%s\n' "$codex_out" | sed -n 's/^  run dir:  *//p' | head -1)"
 [[ -n "$codex_run_dir" ]] && tmpdirs+=("$codex_run_dir")
 
-if printf '%s\n' "$codex_out" | grep -q 'codex resume failed, retrying fresh'; then
+if printf '%s\n' "$codex_out" | grep 'codex resume failed, retrying fresh' > /dev/null; then
     ok "a resume-shaped codex failure logs the marker line"
 else
     no "a resume-shaped codex failure logs the marker line" "$codex_out"

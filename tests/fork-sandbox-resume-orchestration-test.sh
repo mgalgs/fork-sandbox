@@ -466,6 +466,18 @@ while read -r label cumulative expected id; do
     check "Claude cost ($label): the run log carries the same spend" "$expected|$expected" \
         "$(jq -r --arg id "${cost_rd##*/}" 'select(.run_id == $id)
             | [(.cost_usd + 0), (.total_cost_usd + 0)] | join("|")' "$launcher_home/.claude/sandbox-runs.jsonl" 2>/dev/null)"
+    if [[ "$label" == fresh ]]; then
+        # The summary writes six decimal places if this jq preserves
+        # numeric literals. The Python run log serializes the float anew.
+        summary_cost="$(jq -n '131.125000')"
+        cost_fields='"(total_)?cost_usd"[[:space:]]*:[[:space:]]*[0-9.]+'
+        check "fresh Claude summary preserves the serialized cost fields" \
+            "$(printf '"cost_usd": %s\n"total_cost_usd": %s' "$summary_cost" "$summary_cost")" \
+            "$(grep -oE "$cost_fields" "$cost_rd/summary.json")"
+        check "fresh Claude run log preserves the serialized cost fields" \
+            "$(printf '"cost_usd":131.125\n"total_cost_usd":131.125')" \
+            "$(grep -F "\"run_id\":\"${cost_rd##*/}\"" "$launcher_home/.claude/sandbox-runs.jsonl" | grep -oE "$cost_fields")"
+    fi
     check "Claude cost ($label): the store holds the ending cumulative cost" "$cumulative" \
         "$(cat "$cost_store/.fork-sandbox-cost-$id" 2>/dev/null)"
 done <<EOF
