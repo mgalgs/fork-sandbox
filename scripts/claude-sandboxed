@@ -610,7 +610,7 @@ cleanup() {
     # There is no transcript in --exec mode: that directory is claude's.
     if (( ! EXEC_MODE )) \
         && find "$STATE_DIR/claude/projects" -name '*.jsonl' -print -quit 2>/dev/null \
-        | grep -q .; then
+        | grep . > /dev/null; then
         mkdir -p "$WORK_DIR/claude-session"
         find "$STATE_DIR/claude/projects" -name '*.jsonl' \
             -exec cp {} "$WORK_DIR/claude-session/" \; 2>/dev/null
