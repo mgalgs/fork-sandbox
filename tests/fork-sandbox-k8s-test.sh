@@ -7325,12 +7325,15 @@ rm -f "$k8s_test_tmp"/fs-k8s-test-rm.err
 printf '\n== fork-sandbox-k8s.sh leftovers: which branches still own what rm deletes ==\n'
 # The stub kubectl answers any `get` with the listing in $lo_listing (kind,
 # name, branch label, tab-separated: the shape leftovers' jsonpath asks
-# for), logs its argv, and fails when $lo_fail exists.
+# for), logs its argv, fails when $lo_fail exists, and blocks while
+# $lo_hold exists.
 lo_bin="$(newdir)"; tmpdirs+=("$lo_bin")
 lo_log="$lo_bin/kubectl.log"; lo_listing="$lo_bin/listing"; lo_fail="$lo_bin/fail"
+lo_hold="$lo_bin/hold"
 cat > "$lo_bin/kubectl" <<STUB
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$lo_log"
+while [[ -e "$lo_hold" ]]; do sleep 0.1; done
 [[ -e "$lo_fail" ]] && { echo "stub: forbidden" >&2; exit 1; }
 case " \$* " in *" get "*) cat "$lo_listing" ;; esac
 exit 0
@@ -7398,6 +7401,24 @@ fi
 rm -f -- "$lo_fail"
 refuses "leftovers: takes no arguments" "branches come on stdin" \
     env PATH="$lo_bin:$PATH" FORK_SANDBOX_CONFIG_DIR="$config_dir" "$k8s_sh" leftovers --branch x
+# Scratch: none left in TMPDIR after an answer, nor after a TERM (a
+# timeout's) part-way -- here while kubectl lists.
+lo_tmp="$(newdir)"; tmpdirs+=("$lo_tmp")
+: > "$lo_log"
+lo_out="$(printf '%s\n' "${lo_in[@]}" | TMPDIR="$lo_tmp" lo_verb 2>"$lo_bin/err")"
+check "leftovers: leaves no scratch in TMPDIR" ":9" \
+    "$(find "$lo_tmp" -mindepth 1 | head -n 3 | tr '\n' ' '):$(grep -c . <<< "$lo_out")"
+: > "$lo_log"; : > "$lo_hold"
+printf '%s\n' "${lo_in[@]}" > "$lo_bin/in"
+PATH="$lo_bin:$PATH" FORK_SANDBOX_CONFIG_DIR="$config_dir" TMPDIR="$lo_tmp" \
+    "$k8s_sh" leftovers < "$lo_bin/in" > /dev/null 2>&1 &
+lo_pid=$!
+for _ in $(seq 1 100); do [[ -s "$lo_log" ]] && break; sleep 0.1; done
+lo_mid="$(find "$lo_tmp" -mindepth 1 -maxdepth 1 | wc -l)"
+kill -TERM "$lo_pid"; rm -f -- "$lo_hold"
+lo_rc=0; wait "$lo_pid" || lo_rc=$?
+check "leftovers: a TERM part-way exits non-zero and removes its scratch (which existed)" \
+    "1:143:" "$lo_mid:$lo_rc:$(find "$lo_tmp" -mindepth 1 | head -n 3 | tr '\n' ' ')"
 # k8s_safe_names_batch must agree with k8s_safe_name/k8s_legacy_safe_name
 # (and so with what submit named the objects), including on the inputs
 # the in-bash sanitising has to treat byte for byte like tr did.
@@ -7412,6 +7433,20 @@ for i in "${!lo_names[@]}"; do
         && "${lo_blegacy[i]}" == "$(lo_legacy "${lo_names[i]}")" ]] || lo_bad+=" ${lo_names[i]}"
 done
 check "k8s_safe_names_batch: matches the one-at-a-time names" "" "$lo_bad"
+# A digest input that cannot be written fails the batch (and cleans up)
+# rather than hashing a short file into a well-formed, wrong name -- even
+# under `if !`, where set -e would not stop it.
+lo_tmp="$(newdir)"; tmpdirs+=("$lo_tmp")
+lo_rc="$( (
+    trap '' XFSZ; ulimit -f 0
+    if ! TMPDIR="$lo_tmp" k8s_safe_names_batch fork-sandbox-agent lo_names lo_bsafe lo_blegacy 2>/dev/null; then
+        echo failed
+    else
+        echo ok
+    fi
+) )"
+check "k8s_safe_names_batch: a failed digest-input write fails the batch, leaving no scratch" \
+    "failed:" "$lo_rc:$(find "$lo_tmp" -mindepth 1 | head -n 3 | tr '\n' ' ')"
 check "k8s_safe_name: a normalized branch's name is unchanged" \
     "fork-sandbox-agent-feature-foo-cc4d8924 fork-sandbox-agent--bc--3b9e9fd2 fork-sandbox-agent-1234567890123456789012-e1b85b27" \
     "$(lo_safe Feature/Foo) $(lo_safe $'\xc3\x84bC/\xc3\xa9') $(lo_safe 12345678901234567890123456789012)"

@@ -7148,7 +7148,11 @@ k8s_legacy_safe_name_assemble() {
 # processes rather than several per branch (a retention sweep can ask
 # about thousands): names derive in bash, and the digests the names need
 # come from one batched sha256sum. Returns 1 when a digest could not be
-# computed; the output arrays are then incomplete.
+# computed (a failed write of a digest input counts: hashing the short
+# file would yield a well-formed, wrong name); the output arrays are then
+# incomplete. Its scratch files live under $TMPDIR and are removed before
+# it returns, but not if the process is killed part-way: a caller that can
+# be timed out points TMPDIR at a directory it removes itself.
 k8s_safe_names_batch() {
     local _k8s_prefix="$1"
     local -n _k8s_in="$2" _k8s_safe="$3" _k8s_legacy="$4"
@@ -7174,7 +7178,11 @@ k8s_safe_names_batch() {
         # line ("<hex>  <index>") needs no unescaping.
         _k8s_dir="$(mktemp -d)" || return 1
         for _k8s_i in "${_k8s_need[@]}"; do
-            printf '%s' "${_k8s_in[_k8s_i]}" > "$_k8s_dir/$_k8s_i"
+            # Explicit: callers run this under `if !`, where set -e is off.
+            if ! printf '%s' "${_k8s_in[_k8s_i]}" > "$_k8s_dir/$_k8s_i"; then
+                rm -rf -- "$_k8s_dir"
+                return 1
+            fi
         done
         while IFS= read -r _k8s_line; do
             _k8s_digest[${_k8s_line##* }]="${_k8s_line:0:8}"

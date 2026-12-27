@@ -573,17 +573,28 @@ k8s_wake_fixture() {
 # \`leftovers\` logs each call (and the branches it was given) and echoes
 # back every branch, or only those listed in leftovers-list when that
 # exists; it exits with leftovers-rc, printing nothing, when that exists.
+# It records the TMPDIR it was given in leftovers-tmpdir and leaves a file
+# there, standing in for scratch a killed verb could not remove. When
+# leftovers-signal exists it ignores TERM and, after answering, sends TERM
+# to the pid that file names: a shutdown that lands mid-listing.
 set -uo pipefail
 case "\${1:-}" in
     leftovers)
         echo x >> "$K8S_WAKE_BIN/leftovers-calls.log"
         in="\$(cat)"
         printf '%s\n' "\$in" >> "$K8S_WAKE_BIN/leftovers-in.log"
+        printf '%s\n' "\${TMPDIR-}" > "$K8S_WAKE_BIN/leftovers-tmpdir"
+        [[ -n "\${TMPDIR-}" ]] && : > "\$TMPDIR/stub-scratch"
         [[ -f "$K8S_WAKE_BIN/leftovers-rc" ]] && exit "\$(cat "$K8S_WAKE_BIN/leftovers-rc")"
         if [[ -f "$K8S_WAKE_BIN/leftovers-list" ]]; then
             grep -xF -f "$K8S_WAKE_BIN/leftovers-list" <<< "\$in"
         else
             printf '%s\n' "\$in"
+        fi
+        if [[ -f "$K8S_WAKE_BIN/leftovers-signal" ]]; then
+            trap '' TERM
+            kill -TERM "\$(cat "$K8S_WAKE_BIN/leftovers-signal")"
+            sleep 0.3
         fi
         exit 0 ;;
     wait)

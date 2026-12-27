@@ -10767,7 +10767,17 @@ cmd_leftovers() {
         branches+=("$line")
     done
     (( ${#branches[@]} )) || return 0
-    if ! k8s_safe_names_batch fork-sandbox-agent branches safe legacy; then
+    # The name derivation's scratch files go in a directory of our own,
+    # removed on exit -- including the exit a timeout's TERM (or an INT)
+    # turns into -- so repeated timed-out sweeps cannot pile them up.
+    K8S_LEFTOVERS_TMP="$(mktemp -d)" || {
+        echo "Error: leftovers could not create a scratch directory." >&2
+        exit 1
+    }
+    trap 'rm -rf -- "${K8S_LEFTOVERS_TMP:-}"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    if ! TMPDIR="$K8S_LEFTOVERS_TMP" k8s_safe_names_batch fork-sandbox-agent branches safe legacy; then
         echo "Error: leftovers could not derive the object names to look for." >&2
         exit 1
     fi

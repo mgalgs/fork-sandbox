@@ -29,7 +29,7 @@ kr_reset() {
     KR_STATE="$FORK_SANDBOX_MAIL_ROOT/.postmaster"
     mkdir -p "$KR_STATE/runs" "$KR_STATE/harvested"
     rm -f "$K8S_WAKE_BIN"/{rm-calls,probe-calls,leftovers-calls,leftovers-in}.log \
-        "$K8S_WAKE_BIN"/{probe-rc,rm-rc,leftovers-rc,leftovers-list}
+        "$K8S_WAKE_BIN"/{probe-rc,rm-rc,leftovers-rc,leftovers-list,leftovers-tmpdir,leftovers-signal}
 }
 
 # kr_run <rid> <branch> <seconds since harvest> [backend]; omit the age to
@@ -181,6 +181,40 @@ check "retention: a failed listing clears nothing (only rm marks reaped)" 5 "$(k
 check "retention: ...and the sweep probes as before, capped" 5 "$(kr_probe_count)"
 check "retention: ...with no summary event" "" "$(grep 'k8s-retention-cleared' "$work/once.out")"
 rm -f "$K8S_WAKE_BIN/leftovers-rc"
+
+# The verb's scratch lives under the pass's own staging directory, which
+# the pass removes, so a verb killed by the timeout leaves nothing behind.
+kr_reset
+kr_run r-1 sbx-mail-0123abcd-tests-1 $(( 4 * day ))
+: > "$K8S_WAKE_BIN/leftovers-list"
+once
+kr_tmpdir="$(cat "$K8S_WAKE_BIN/leftovers-tmpdir" 2>/dev/null)"
+check "retention: leftovers runs with TMPDIR inside the pass's staging directory" yes \
+    "$([[ "$kr_tmpdir" == "$KR_STATE"/.k8s-retention.* ]] && echo yes || echo no)"
+check "retention: ...which the pass removes, with whatever the verb left there" no \
+    "$([[ -e "$kr_tmpdir" ]] && echo yes || echo no)"
+
+# A shutdown that lands while the listing runs: the listing answers, but
+# nothing is cleared (or probed) after it.
+kr_reset
+for n in 1 2 3 4 5 6 7; do kr_run "r-$n" "sbx-mail-0123abcd-tests-$n" $(( 4 * day )); done
+: > "$K8S_WAKE_BIN/leftovers-list"
+(
+    # The stub runs under timeout, so it is told this subshell's pid.
+    echo "$BASHPID" > "$K8S_WAKE_BIN/leftovers-signal"
+    # shellcheck disable=SC1090
+    source "$postmaster"
+    # shellcheck disable=SC2034  # read by the sourced functions
+    PM_EVENTS_ENABLED=1
+    # shellcheck disable=SC2034  # read by the sourced functions
+    PM_STOP_REQUESTED=0
+    trap 'PM_STOP_REQUESTED=1' TERM
+    pm_k8s_retention_pass
+) > "$work/once.out" 2>&1
+check "retention: a shutdown during the listing: the listing ran" 1 "$(kr_leftovers_count)"
+check "retention: ...but clears nothing" 0 "$(kr_reaped_count)"
+check "retention: ...and probes nothing" 0 "$(kr_probe_count)"
+rm -f "$K8S_WAKE_BIN/leftovers-signal"
 
 # ============================================================
 printf '\n== k8s dead-seat teardown: the pass ==\n'

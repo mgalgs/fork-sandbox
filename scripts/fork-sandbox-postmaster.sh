@@ -1111,7 +1111,8 @@
 # branch, so nothing new can appear under it. Only the branches it names
 # are probed, at most $PM_K8S_REAP_PER_PASS per pass; when the listing
 # fails (or passes $PM_K8S_DEAD_REAP_TIMEOUT seconds, or is stopped by a
-# shutdown), nothing is cleared and every due run takes that capped path.
+# shutdown), nothing is cleared and every due run takes that capped path;
+# a shutdown also stops the clearing part-way.
 # A failed rm (or one past $PM_K8S_DEAD_REAP_TIMEOUT seconds, or stopped by
 # a shutdown) is retried next time. Objects of runs the postmaster did not
 # launch are never touched.
@@ -9021,9 +9022,14 @@ pm_k8s_retention_pass() {
     # One listing says which due branches still own anything; the rest are
     # marked reaped with no probe or rm. Any failure lists nothing, and
     # every due run takes the capped path below, as if unasked.
+    # pm_run_stoppable notices a stop only once it is waiting, so a stop
+    # that landed while staging is checked here, before the listing starts.
+    # The verb's own scratch files go under $tmp (TMPDIR), so a timeout's
+    # KILL cannot leave them behind.
     if tmp="$(mktemp -d "$STATE/.k8s-retention.XXXXXX" 2>/dev/null)"; then
         if printf '%s\n' "${due_branches[@]}" > "$tmp/branches" \
-            && pm_run_stoppable --stdin "$tmp/branches" "$FS_TIMEOUT" --kill-after 10 \
+            && (( ! PM_STOP_REQUESTED )) \
+            && TMPDIR="$tmp" pm_run_stoppable --stdin "$tmp/branches" "$FS_TIMEOUT" --kill-after 10 \
                 "$PM_K8S_DEAD_REAP_TIMEOUT" "$k8s" leftovers > "$tmp/leftovers" 2>/dev/null; then
             listed=1
             while IFS= read -r line; do
@@ -9032,8 +9038,9 @@ pm_k8s_retention_pass() {
         fi
         rm -rf -- "$tmp"
     fi
-    # Uncapped: clearing costs no cluster call.
+    # Uncapped: clearing costs no cluster call. A shutdown stops it too.
     for i in "${!due_rids[@]}"; do
+        (( PM_STOP_REQUESTED )) && break
         (( listed )) && [[ -z "${leftover[${due_branches[i]}]-}" ]] || continue
         : > "$reaped/${due_rids[i]}"
         unset 'due_rids[i]' 'due_branches[i]'
