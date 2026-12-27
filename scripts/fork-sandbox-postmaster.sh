@@ -1102,11 +1102,19 @@
 # $STATE/k8s-reaped/<run id> and emitted as `k8s-reaped`. It runs at most
 # every $FORK_SANDBOX_POSTMASTER_K8S_RETENTION_EVERY seconds (default 600),
 # and only for a branch this script minted whose `wait --probe` exits 0 or
-# 2 -- never a Job still running (a wait timeout's, say). At most
-# $PM_K8S_REAP_PER_PASS runs are probed per pass. A failed rm (or one past
-# $PM_K8S_DEAD_REAP_TIMEOUT seconds, or stopped by a shutdown) is retried
-# next time. Objects of runs the postmaster did not launch are never
-# touched.
+# 2 -- never a Job still running (a wait timeout's, say). Most due runs own
+# nothing by then (a successful run removes its own objects), so each pass
+# first asks `fork-sandbox-k8s.sh leftovers` about every due branch at once
+# -- one cluster listing -- and marks each branch it does not name reaped
+# with no probe or rm, counted in one `k8s-retention-cleared count=N`
+# event. That is safe: a due run is harvested and a retry never reuses its
+# branch, so nothing new can appear under it. Only the branches it names
+# are probed, at most $PM_K8S_REAP_PER_PASS per pass; when the listing
+# fails (or passes $PM_K8S_DEAD_REAP_TIMEOUT seconds, or is stopped by a
+# shutdown), nothing is cleared and every due run takes that capped path.
+# A failed rm (or one past $PM_K8S_DEAD_REAP_TIMEOUT seconds, or stopped by
+# a shutdown) is retried next time. Objects of runs the postmaster did not
+# launch are never touched.
 #
 # ROUTE PLAN. A message's routed marker is written before its seats are
 # woken, so a process that dies part-way through a multi-seat message (a
@@ -8926,9 +8934,12 @@ pm_harvest_pass() {
 # the trap until it returned -- with a black-holed API server, a whole
 # teardown stage past the pod's grace period, before the drain marked
 # anything.
+# A leading `--stdin FILE` feeds FILE to it; otherwise its stdin is
+# /dev/null, as bash gives any background command.
 pm_run_stoppable() {
-    local pid rc
-    "$@" &
+    local pid rc in=/dev/null
+    [[ "${1-}" == --stdin ]] && { in="$2"; shift 2; }
+    "$@" < "$in" &
     pid=$!
     while :; do
         rc=0
@@ -8966,8 +8977,10 @@ pm_k8s_retention_pass() {
     mkdir -p -- "$reaped"
     printf '%s\n' "$now" > "$stamp"
     local k8s="${FORK_SANDBOX_POSTMASTER_K8S:-$script_dir/fork-sandbox-k8s.sh}"
-    local f rid branch harvested_at probe_rc tried=0 backend i line
-    local -a cands=() markers=()
+    local f rid branch harvested_at probe_rc tried=0 backend i line tmp
+    local listed=0 cleared=0
+    local -a cands=() markers=() due_rids=() due_branches=()
+    local -A leftover=()
     local -A harvested_mtime=()
     # Every harvested record, not just live ones: no index covers these. The
     # per-record work is fork-free; the harvest markers of every unreaped
@@ -8995,11 +9008,40 @@ pm_k8s_retention_pass() {
         harvested_at="${harvested_mtime[$HARVESTED/$rid]:-}"
         [[ "$harvested_at" =~ ^[0-9]+$ ]] || continue
         (( now - harvested_at >= retention )) || continue
-        branch="$(fs_pm_env_get "$f" BRANCH)"
+        fs_pm_env_read branch "$f" BRANCH
         if [[ ! "$branch" =~ $PM_K8S_REAP_BRANCH_RE ]]; then
             : > "$reaped/$rid"
             continue
         fi
+        due_rids+=("$rid")
+        due_branches+=("$branch")
+    done
+    (( ${#due_rids[@]} )) || return 0
+    (( PM_STOP_REQUESTED )) && return 0
+    # One listing says which due branches still own anything; the rest are
+    # marked reaped with no probe or rm. Any failure lists nothing, and
+    # every due run takes the capped path below, as if unasked.
+    if tmp="$(mktemp -d "$STATE/.k8s-retention.XXXXXX" 2>/dev/null)"; then
+        if printf '%s\n' "${due_branches[@]}" > "$tmp/branches" \
+            && pm_run_stoppable --stdin "$tmp/branches" "$FS_TIMEOUT" --kill-after 10 \
+                "$PM_K8S_DEAD_REAP_TIMEOUT" "$k8s" leftovers > "$tmp/leftovers" 2>/dev/null; then
+            listed=1
+            while IFS= read -r line; do
+                [[ -n "$line" ]] && leftover[$line]=1
+            done < "$tmp/leftovers"
+        fi
+        rm -rf -- "$tmp"
+    fi
+    # Uncapped: clearing costs no cluster call.
+    for i in "${!due_rids[@]}"; do
+        (( listed )) && [[ -z "${leftover[${due_branches[i]}]-}" ]] || continue
+        : > "$reaped/${due_rids[i]}"
+        unset 'due_rids[i]' 'due_branches[i]'
+        (( ++cleared ))
+    done
+    (( cleared )) && pm_event "k8s-retention-cleared count=$cleared"
+    for i in "${!due_rids[@]}"; do
+        rid="${due_rids[i]}"; branch="${due_branches[i]}"
         (( PM_STOP_REQUESTED )) && break
         (( tried++ >= PM_K8S_REAP_PER_PASS )) && break
         # Exit 0 (finished) or 2 (failed or gone) only: 1 is a Job still
