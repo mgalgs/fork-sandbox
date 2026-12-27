@@ -4430,14 +4430,14 @@ pm_review_history_refs() {
     done < <(git -C "$project" for-each-ref --format='%(refname) %(objectname)' "$pin_root" 2>/dev/null)
 
     local -a entries=() heads=() candidates=() checkouts=() creates=()
-    local checkout_read=0
+    local checkout_read=0 upstream_read=0 upstream_branch=""
     local current_name="" line h_set h_version h_head h_from h_mid g_set g_version g_head g_from g_mid
     local set_value version value from sha name branch
     # Pin the current target from the state file, including a version
     # re-frozen after a force-push that has no message (ORPHANED TARGET).
     if [[ -n "$current" && -n "$project" ]]; then
         current_name="review-v$current"
-        if [[ "$rt_sha" =~ ^[0-9a-f]{40}$ ]]; then
+        if [[ "$rt_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
             entries+=("$current_name" "$rt_sha")
         else
             pm_review_history_pin "$project" "$tid" "$current_name" "$rt_sha" \
@@ -4498,6 +4498,15 @@ pm_review_history_refs() {
             fi
             (( checkout_index > 0 && checkout_index <= 0x7fffffff && checkout_index <= ${#checkouts[@]} )) || continue
             branch="${checkouts[checkout_index-1]}$suffix"
+        elif [[ "$branch" =~ ^@\{(u|upstream)\}(.*)$ ]]; then
+            local upstream_suffix="${BASH_REMATCH[2]}"
+            # Like the checkout shorthand, this uses the invocation repo.
+            if (( ! upstream_read )); then
+                upstream_read=1
+                upstream_branch="$(git check-ref-format --branch '@{u}' 2>/dev/null)" || upstream_branch=""
+            fi
+            [[ -n "$upstream_branch" ]] || continue
+            branch="$upstream_branch$upstream_suffix"
         fi
         pm_review_history_branch_valid "$branch" || continue
         name="${h_mid//-/}"
@@ -4505,9 +4514,9 @@ pm_review_history_refs() {
     done
     entries+=("${heads[@]}")
 
-    local i
+    local i pin_candidate
     local -a entry_names=()
-    local -A shas=()
+    local -A shas=() selected=()
     for (( i = 0; i < ${#entries[@]}; i += 2 )); do
         name="${entries[i]}" sha="${entries[i+1]}"
         [[ "$name" == "$current_name" || "$name" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || continue
@@ -4515,8 +4524,10 @@ pm_review_history_refs() {
         entry_names+=("$name")
         shas["$name"]="$sha"
         candidates+=("$sha")
-        if [[ "$name" == review-v* && "$name" != "$current_name" && -n "${pins["$name"]:-}" ]]; then
-            candidates+=("${pins["$name"]}")
+        if [[ "$name" == review-v* && "$name" != "$current_name" ]]; then
+            # A loose ref may be readable by name even if Git could not list
+            # its directory. Resolve unlisted prior pins in the same batch.
+            candidates+=("${pins["$name"]:-$pin_root$name}")
         fi
     done
     pm_review_history_commits "$project" commits "${candidates[@]}"
@@ -4524,11 +4535,15 @@ pm_review_history_refs() {
         sha="${shas["$name"]}"
         pinned="${pins["$name"]:-}"
         # A prior review version's pin records what was actually reviewed.
+        pin_candidate="${pinned:-$pin_root$name}"
         if [[ "$name" == review-v* && "$name" != "$current_name" \
-            && -n "$pinned" && -n "${commits["$pinned"]:-}" ]]; then
-            sha="${commits["$pinned"]}"
+            && -n "${commits["$pin_candidate"]:-}" ]]; then
+            sha="${commits["$pin_candidate"]}"
+            pinned="$sha"
         elif [[ -z "${commits["$sha"]:-}" ]]; then
-            rh_missing+="$sha "
+            if [[ "$name" != "$current_name" || "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+                rh_missing+="$sha "
+            fi
             if [[ "$name" != "$current_name" && -z "${PM_RH_MISSING_SENT["$tid/$name"]:-}" ]]; then
                 PM_RH_MISSING_SENT["$tid/$name"]=1
                 pm_event "review-history-missing thread=${tid:0:8} ref=$name"
@@ -4536,7 +4551,7 @@ pm_review_history_refs() {
             continue
         fi
         [[ -z "$pinned" && -n "$project" ]] && creates+=("$name" "$sha")
-        [[ "$name" == "$current_name" ]] || out_ref+=("$name=$sha")
+        [[ "$name" == "$current_name" ]] || selected["$name"]="$sha"
     done
     # All creates succeed together, or each pin gets its own attempt.
     if (( ${#creates[@]} )) && ! {
@@ -4548,8 +4563,17 @@ pm_review_history_refs() {
             name="${creates[i]}" sha="${creates[i+1]}"
             pm_review_history_pin "$project" "$tid" "$name" "$sha" \
                 || rh_unpinned+="$name $sha"$'\n'
+            # A racing creator may have pinned another SHA after the read.
+            if [[ "$name" == review-v* && "$name" != "$current_name" ]] \
+                && pinned="$(git -C "$project" rev-parse --verify --quiet "$pin_root$name^{commit}" 2>/dev/null)" \
+                && [[ "$pinned" != "${commits["$sha"]}" ]]; then
+                selected["$name"]="$pinned"
+            fi
         done
     fi
+    for name in "${entry_names[@]}"; do
+        [[ -z "${selected["$name"]:-}" ]] || out_ref+=("$name=${selected["$name"]}")
+    done
     PM_RH_CACHE_KEY["$tid"]="$key"
     PM_RH_CACHE_MISS["$tid"]="$rh_missing"
     PM_RH_CACHE_UNPINNED["$tid"]="$rh_unpinned"
@@ -4616,8 +4640,8 @@ pm_review_history_branch_valid() {
     esac
 }
 
-# Look up each sha as <sha>^{commit} in one process. Git replies in input
-# order, including a "missing" line for objects that cannot peel to commits.
+# Look up each object name as <name>^{commit} in one process. Git replies
+# in input order, including a "missing" line for names that cannot peel.
 pm_review_history_commits() {
     local project="$1"
     local -n found_commits="$2"
@@ -4633,6 +4657,14 @@ pm_review_history_commits() {
         i=$(( i + 1 ))
     done < <(printf '%s^{commit}\n' "$@" |
         git -C "$project" cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null)
+    # A corrupt object can stop Git before it answers the remaining inputs.
+    # Check each unanswered input separately so one failure cannot hide others.
+    for (( ; i < ${#requested[@]}; i++ )); do
+        if oid="$(git -C "$project" rev-parse --verify --quiet "${requested[i]}^{commit}" 2>/dev/null)"; then
+            # shellcheck disable=SC2034  # output through the nameref
+            found_commits["${requested[i]}"]="$oid"
+        fi
+    done
 }
 
 # Pins <sha> under refs/fork-sandbox/review/<tid>/<name> when the project

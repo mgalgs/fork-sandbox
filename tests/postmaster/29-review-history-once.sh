@@ -10,7 +10,7 @@
 #
 # Most checks source the postmaster and call the function directly, with
 # FLEET pointed at a wrapper around the real fleet script that logs every
-# `resolve` and `members`, and `git` wrapped to count pin scans, so
+# `resolve` and `members`, and the branch validators wrapped to log names, so
 # "computed once" is counted, not inferred. A frozen copy of
 # the per-seat implementation this replaced is the reference the new list
 # must equal, ref for ref, on a thread with review-target versions and
@@ -181,8 +181,8 @@ chmod +x "$work/fleet-wrap"
 
 # rh_run <mail-root> <script>: runs bash <script> with the postmaster and
 # the reference sourced, FLEET wrapped, Git calls logged, and events on.
-# The walk log tracks pin scans in the current code and branch-name checks
-# in the reference. Prints stdout.
+# The walk log tracks the Bash validator in the current code and Git's
+# branch-name checks in the reference. Prints stdout.
 rh_run() {
     local root="$1" script="$2"
     : > "$RH_RESOLVE_LOG"
@@ -193,11 +193,15 @@ rh_run() {
         source "$1"; source "$2"
         FLEET="$3"; PM_EVENTS_ENABLED=1
         rh_walk_log="$5" rh_git_log="$6"
+        validator="$(declare -f pm_review_history_branch_valid)"
+        eval "${validator/#pm_review_history_branch_valid/rh_branch_valid}"
+        pm_review_history_branch_valid() {
+            printf "%s\n" "$1" >> "$rh_walk_log"
+            rh_branch_valid "$@"
+        }
         git() {
             printf "%s\n" "$*" >> "$rh_git_log"
-            case "${1-}:${3-}" in
-                check-ref-format:*|-C:for-each-ref) printf "%s\n" "${3-}" >> "$rh_walk_log" ;;
-            esac
+            [[ "${1-}" != check-ref-format ]] || printf "%s\n" "${3-}" >> "$rh_walk_log"
             command git "$@"
         }
         eval "$4"' _ "$postmaster" "$work/old-refs.sh" "$work/fleet-wrap" "$script" "$RH_WALK_LOG" "$work/git.log"
@@ -247,7 +251,8 @@ rh_out="$(rh_run "$RH_ROOT" '
         pm_review_history_refs "'"$RH_PROJ8"'" "'"$rh_tid"'" l
         printf "SEAT%s %s\n" "$s" "${l[*]}"
     done')"
-check "once: eight seats walk the thread once" "for-each-ref" "$(cat "$RH_WALK_LOG")"
+check "once: eight seats walk the thread once (one check per well-formed non-fleet head)" \
+    "feature/a feature/b feature/gone feature/late" "$(tr '\n' ' ' < "$RH_WALK_LOG" | sed 's/ $//')"
 check "once: fleet membership comes from one members call" 1 "$(wc -l < "$RH_MEMBERS_LOG")"
 check "once: and no resolve at all" 0 "$(wc -l < "$RH_RESOLVE_LOG")"
 check "once: every seat gets the same list" 1 \
@@ -272,7 +277,7 @@ rh_out="$(rh_run "$RH_ROOT" '
     pm_review_history_refs "'"$RH_PROJ8"'" "'"$rh_tid"'" l')"
 check "once: a new pass reports the missing heads again, once each" 4 \
     "$(grep -c "^pm review-history-missing thread=$rh_short ref=head-" <<< "$rh_out")"
-check "once: and walks the thread afresh, once" 2 "$(wc -l < "$RH_WALK_LOG")"
+check "once: and walks the thread afresh, once" 8 "$(wc -l < "$RH_WALK_LOG")"
 check "once: and builds the fleet set afresh, once" 2 "$(wc -l < "$RH_MEMBERS_LOG")"
 
 # ============================================================
@@ -405,6 +410,75 @@ rh_batch_case() {
 }
 rh_batch_case 2 3
 rh_batch_case 20 30
+
+printf '\n== review history: shorthand and incomplete Git lookups ==\n'
+
+new_scratch_root RH_EDGE_ROOT
+new_root RH_EDGE_REPO
+new_root RH_CHECKOUT
+git clone -q --mirror "$RH_PROJ" "$RH_EDGE_REPO"
+git init -q -b main "$RH_CHECKOUT"
+git -C "$RH_CHECKOUT" -c user.name=test -c user.email=test@example.com commit --allow-empty -qm initial
+git -C "$RH_CHECKOUT" branch topic
+git -C "$RH_CHECKOUT" switch -q topic
+git -C "$RH_CHECKOUT" branch --set-upstream-to=main >/dev/null
+rh_edge_thread="$RH_EDGE_ROOT/threads/$rh_tid"
+rh_edge_pins="refs/fork-sandbox/review/$rh_tid"
+rh_msg "$rh_edge_thread" 1 "@carol" "X-Review-Target-Set: review $sha_gone" "X-Version: 1"
+rh_msg "$rh_edge_thread" 2 "@ci-demo" "X-Upstream-Head: @{-1} $sha_ha"
+rh_msg "$rh_edge_thread" 3 "@ci-demo" "X-Upstream-Head: @{u} $sha_hb"
+mkdir -p "$RH_EDGE_ROOT/.postmaster/review-target"
+printf 'VERSION=2\nSHA=%s\n' "$sha_v2" > "$RH_EDGE_ROOT/.postmaster/review-target/$rh_tid.env"
+git -C "$RH_EDGE_REPO" update-ref "$rh_edge_pins/review-v1" "$sha_v4"
+chmod 0311 "$RH_EDGE_REPO/$rh_edge_pins"
+rh_out="$(rh_run "$RH_EDGE_ROOT" '
+    cd "'"$RH_CHECKOUT"'" || exit 1
+    p="'"$RH_EDGE_REPO"'" t="'"$rh_tid"'"
+    pm_review_history_refs "$p" "$t" l
+    printf "L %s\n" "${l[*]}"
+    pm_review_history_refs "$p" "$t" l
+    printf "L %s\n" "${l[*]}"')"
+chmod 0755 "$RH_EDGE_REPO/$rh_edge_pins"
+rh_expected="L review-v1=$sha_v4 head-abcd00020000=$sha_ha head-abcd00030000=$sha_hb"
+check "lookup: unlisted pin wins over the archived SHA and both shorthands work on reuse" \
+    "$rh_expected"$'\n'"$rh_expected" "$(grep '^L ' <<< "$rh_out")"
+not_contains "lookup: the unlisted pin does not cause a missing event" "$rh_out" "review-history-missing"
+
+new_scratch_root RH_CORRUPT_ROOT
+rh_corrupt_tid="eeee0000-0000-4000-8000-000000000007"
+rh_corrupt="$(rh_commit "$RH_EDGE_REPO" corrupt)"
+rh_corrupt_file="$RH_EDGE_REPO/objects/${rh_corrupt:0:2}/${rh_corrupt:2}"
+chmod u+w "$rh_corrupt_file"
+printf 'invalid loose object\n' > "$rh_corrupt_file"
+rh_msg "$RH_CORRUPT_ROOT/threads/$rh_corrupt_tid" 1 "@ci-demo" "X-Upstream-Head: feature/corrupt $rh_corrupt"
+rh_msg "$RH_CORRUPT_ROOT/threads/$rh_corrupt_tid" 2 "@ci-demo" "X-Upstream-Head: feature/healthy $sha_ha"
+rh_out="$(rh_run "$RH_CORRUPT_ROOT" '
+    pm_review_history_refs "'"$RH_EDGE_REPO"'" "'"$rh_corrupt_tid"'" l
+    printf "L %s\n" "${l[*]}"')"
+check "lookup: the head after a corrupt batch input is handed out" \
+    "L head-abcd00020000=$sha_ha" "$(grep '^L ' <<< "$rh_out")"
+check "lookup: the head after a corrupt batch input is pinned" "$sha_ha" \
+    "$(git -C "$RH_EDGE_REPO" rev-parse --verify "refs/fork-sandbox/review/$rh_corrupt_tid/head-abcd00020000")"
+check "lookup: only the corrupt object produces a missing event" \
+    "pm review-history-missing thread=${rh_corrupt_tid:0:8} ref=head-abcd00010000" \
+    "$(grep '^pm review-history-missing ' <<< "$rh_out")"
+
+new_scratch_root RH_SHA256_ROOT
+new_root RH_SHA256_REPO
+git init -q --object-format=sha256 "$RH_SHA256_REPO"
+git -C "$RH_SHA256_REPO" -c user.name=test -c user.email=test@example.com commit --allow-empty -qm target
+rh_sha256="$(git -C "$RH_SHA256_REPO" rev-parse HEAD)"
+mkdir -p "$RH_SHA256_ROOT/.postmaster/review-target"
+printf 'VERSION=1\nSHA=%s\n' "$rh_sha256" > "$RH_SHA256_ROOT/.postmaster/review-target/$rh_tid.env"
+rh_msg "$RH_SHA256_ROOT/threads/$rh_tid" 1 "@ci-demo" "X-Upstream-Head: feature/sha256 ${rh_sha256:0:40}"
+rh_out="$(rh_run "$RH_SHA256_ROOT" '
+    pm_review_history_refs "'"$RH_SHA256_REPO"'" "'"$rh_tid"'" l
+    printf "L %s\n" "${l[*]}"')"
+check "batch: a SHA-256 target and a 40-hex upstream prefix use three Git calls" 3 "$(wc -l < "$work/git.log")"
+check "batch: the SHA-256 current target is pinned" "$rh_sha256" \
+    "$(git -C "$RH_SHA256_REPO" rev-parse --verify "$rh_edge_pins/review-v1")"
+check "batch: only the upstream prefix is handed out" \
+    "L head-abcd00010000=${rh_sha256:0:40}" "$(grep '^L ' <<< "$rh_out")"
 
 printf '\n== review history: senders, a missing From, a failed pin ==\n'
 
