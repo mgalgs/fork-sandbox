@@ -10,8 +10,7 @@
 #
 # Most checks source the postmaster and call the function directly, with
 # FLEET pointed at a wrapper around the real fleet script that logs every
-# `resolve` and `members`, and `git` wrapped to log every branch-name check
-# (one per well-formed non-fleet upstream head, per walk of the thread), so
+# `resolve` and `members`, and `git` wrapped to count pin scans, so
 # "computed once" is counted, not inferred. A frozen copy of
 # the per-seat implementation this replaced is the reference the new list
 # must equal, ref for ref, on a thread with review-target versions and
@@ -181,20 +180,27 @@ EOF2
 chmod +x "$work/fleet-wrap"
 
 # rh_run <mail-root> <script>: runs bash <script> with the postmaster and
-# the reference sourced, FLEET wrapped, git's `check-ref-format` (a walk
-# step: once per well-formed non-fleet head per walk) logged, events on;
-# prints its stdout.
+# the reference sourced, FLEET wrapped, Git calls logged, and events on.
+# The walk log tracks pin scans in the current code and branch-name checks
+# in the reference. Prints stdout.
 rh_run() {
     local root="$1" script="$2"
     : > "$RH_RESOLVE_LOG"
     : > "$RH_MEMBERS_LOG"
     : > "$RH_WALK_LOG"
+    : > "$work/git.log"
     FORK_SANDBOX_MAIL_ROOT="$root" bash -c '
         source "$1"; source "$2"
         FLEET="$3"; PM_EVENTS_ENABLED=1
-        rh_walk_log="$5"
-        git() { [[ "${1-}" != check-ref-format ]] || printf "%s\n" "${3-}" >> "$rh_walk_log"; command git "$@"; }
-        eval "$4"' _ "$postmaster" "$work/old-refs.sh" "$work/fleet-wrap" "$script" "$RH_WALK_LOG"
+        rh_walk_log="$5" rh_git_log="$6"
+        git() {
+            printf "%s\n" "$*" >> "$rh_git_log"
+            case "${1-}:${3-}" in
+                check-ref-format:*|-C:for-each-ref) printf "%s\n" "${3-}" >> "$rh_walk_log" ;;
+            esac
+            command git "$@"
+        }
+        eval "$4"' _ "$postmaster" "$work/old-refs.sh" "$work/fleet-wrap" "$script" "$RH_WALK_LOG" "$work/git.log"
 }
 
 rh_tid="eeee0000-0000-4000-8000-000000000001"
@@ -241,8 +247,7 @@ rh_out="$(rh_run "$RH_ROOT" '
         pm_review_history_refs "'"$RH_PROJ8"'" "'"$rh_tid"'" l
         printf "SEAT%s %s\n" "$s" "${l[*]}"
     done')"
-check "once: eight seats walk the thread once (one check per well-formed non-fleet head)" \
-    "feature/a feature/b feature/gone feature/late" "$(tr '\n' ' ' < "$RH_WALK_LOG" | sed 's/ $//')"
+check "once: eight seats walk the thread once" "for-each-ref" "$(cat "$RH_WALK_LOG")"
 check "once: fleet membership comes from one members call" 1 "$(wc -l < "$RH_MEMBERS_LOG")"
 check "once: and no resolve at all" 0 "$(wc -l < "$RH_RESOLVE_LOG")"
 check "once: every seat gets the same list" 1 \
@@ -267,7 +272,7 @@ rh_out="$(rh_run "$RH_ROOT" '
     pm_review_history_refs "'"$RH_PROJ8"'" "'"$rh_tid"'" l')"
 check "once: a new pass reports the missing heads again, once each" 4 \
     "$(grep -c "^pm review-history-missing thread=$rh_short ref=head-" <<< "$rh_out")"
-check "once: and walks the thread afresh, once" 8 "$(wc -l < "$RH_WALK_LOG")"
+check "once: and walks the thread afresh, once" 2 "$(wc -l < "$RH_WALK_LOG")"
 check "once: and builds the fleet set afresh, once" 2 "$(wc -l < "$RH_MEMBERS_LOG")"
 
 # ============================================================
@@ -314,7 +319,7 @@ check "invalidate: the final list is the reference's on the same state" \
     "$(sed -n 's/^REF //p' <<< "$rh_out")" "$rh_E"
 
 # ============================================================
-printf '\n== review history: senders, a missing From, a failed pin ==\n'
+printf '\n== review history: Git calls stay constant as history grows ==\n'
 # ============================================================
 
 # rh_msg <dir> <n> <from-or-empty> <header-line>...: one message file; an
@@ -332,6 +337,76 @@ rh_msg() {
         printf 'Subject: rh\n\nbody\n'
     } > "$dir/$(printf '%03d' "$n")-$mid.msg"
 }
+
+rh_batch_case() {
+    local versions="$1" heads="$2" tid="$rh_tid" root repo n i mid name sha branch
+    local expected=() expected_pins=()
+    new_scratch_root root
+    new_root repo
+    git clone -q --mirror "$RH_PROJ" "$repo"
+    local thread="$root/threads/$tid" pins="refs/fork-sandbox/review/$tid"
+    mkdir -p "$root/.postmaster/review-target"
+    printf 'VERSION=%s\nSHA=%s\n' "$(( versions + 1 ))" "$sha_v3" \
+        > "$root/.postmaster/review-target/$tid.env"
+    git -C "$repo" update-ref "$pins/review-v1" "$sha_v4"
+    git -C "$repo" update-ref "$pins/head-abcd00010000" "$sha_hb"
+    expected_pins+=("$pins/review-v$(( versions + 1 )) $sha_v3")
+    for (( i = 1; i <= versions; i++ )); do
+        n=$(( 2 * i ))
+        name="review-v$i"
+        rh_msg "$thread" "$n" "@carol" "X-Review-Target-Set: review $sha_v1" "X-Version: $i"
+        sha="$sha_v1"
+        [[ "$i" != 1 ]] || sha="$sha_v4"
+        expected+=("$name=$sha")
+        expected_pins+=("$pins/$name $sha")
+    done
+    for (( i = 1; i <= heads; i++ )); do
+        n=$(( 2 * i - 1 ))
+        printf -v mid 'abcd%04x0000' "$n"
+        name="head-$mid"
+        branch="feature/h$i"
+        [[ "$i" != 1 ]] || branch="feature./@"
+        rh_msg "$thread" "$n" "@ci-demo" "X-Upstream-Head: $branch $sha_ha"
+        expected+=("$name=$sha_ha")
+        sha="$sha_ha"
+        [[ "$i" != 1 ]] || sha="$sha_hb"
+        expected_pins+=("$pins/$name $sha")
+    done
+    rh_msg "$thread" 100 "@ci-demo" "X-Upstream-Head: feature/gone $sha_gone"
+    rh_msg "$thread" 101 "@ci-demo" "X-Upstream-Head: feature/late $sha_late"
+    local tree
+    tree="$(git -C "$repo" rev-parse 'HEAD^{tree}')"
+    rh_msg "$thread" 102 "@ci-demo" "X-Upstream-Head: feature/tree $tree"
+    rh_msg "$thread" 103 "@ci-demo" "X-Upstream-Head: HEAD $sha_ha"
+    rh_msg "$thread" 104 "@ci-demo" "X-Upstream-Head: feature//head $sha_ha"
+    rh_msg "$thread" 105 "@ci-demo" "X-Upstream-Head: feature.lock/head $sha_ha"
+    local actual
+    actual="$(rh_run "$root" '
+        p="'"$repo"'" t="'"$tid"'"
+        pm_review_history_refs "$p" "$t" l
+        printf "ENTRY %s\n" "${l[@]}"
+        printf "CALLS %s\n" "$(wc -l < "$rh_git_log")"
+        : > "$rh_git_log"
+        pm_review_history_refs "$p" "$t" l
+        printf "CACHED %s\n" "${l[@]}"')"
+    check "batch: $versions versions and $heads heads use three Git calls" "CALLS 3" \
+        "$(sed -n '/^CALLS /p' <<< "$actual")"
+    check "batch: $versions versions and $heads heads produce the expected ordered list" \
+        "$(printf '%s\n' "${expected[@]}")" "$(sed -n 's/^ENTRY //p' <<< "$actual")"
+    check "batch: $versions versions and $heads heads leave the expected pins" \
+        "$(printf '%s\n' "${expected_pins[@]}" | LC_ALL=C sort)" \
+        "$(git -C "$repo" for-each-ref --format='%(refname) %(objectname)' "$pins/")"
+    check "batch: the cache checks two missing objects and a tree in one Git call" \
+        "-C $repo cat-file --batch-check=%(objectname) %(objecttype)" "$(cat "$work/git.log")"
+    check "batch: the cache preserves the list" \
+        "$(printf '%s\n' "${expected[@]}")" "$(sed -n 's/^CACHED //p' <<< "$actual")"
+    check "batch: missing objects and a tree each produce one event" 3 \
+        "$(grep -c '^pm review-history-missing ' <<< "$actual")"
+}
+rh_batch_case 2 3
+rh_batch_case 20 30
+
+printf '\n== review history: senders, a missing From, a failed pin ==\n'
 
 # Eight upstream heads from eight distinct non-fleet senders: the fleet is
 # still asked once, so the subprocess count does not follow the senders.
@@ -393,6 +468,7 @@ check "fallback: one resolve per distinct sender" \
 rh_tid6="eeee0000-0000-4000-8000-000000000006"
 new_scratch_root RH_ROOT6
 rh_msg "$RH_ROOT6/threads/$rh_tid6" 1 "@carol" "X-Review-Target-Set: rh-branch $sha_v1" "X-Version: 1"
+rh_msg "$RH_ROOT6/threads/$rh_tid6" 2 "@ci-demo" "X-Upstream-Head: feature/lock $sha_ha"
 mkdir -p "$RH_ROOT6/.postmaster/review-target"
 rh_rt6="$RH_ROOT6/.postmaster/review-target/$rh_tid6.env"
 printf 'BRANCH=rh-branch\nSHA=%s\nVERSION=1\nSET_BY=@ken\nSET_AT=0\n' "$sha_hb" > "$rh_rt6"
@@ -404,16 +480,23 @@ rh_out="$(rh_run "$RH_ROOT6" '
     mkdir -p -- "'"${rh_lock%/*}"'"; : > "'"$rh_lock"'"
     pm_review_history_refs "$p" "$t" l
     git -C "$p" rev-parse --verify --quiet "refs/fork-sandbox/review/$t/review-v1" >/dev/null && echo PINNED-UNDER-LOCK
+    printf "FAILED %s\n" "${PM_RH_CACHE_UNPINNED[$t]%$'\''\n'\''}"
+    printf "OTHER %s\n" "$(git -C "$p" rev-parse --verify --quiet "refs/fork-sandbox/review/$t/head-abcd00020000")"
     rm -f -- "'"$rh_lock"'"
     pm_review_history_refs "$p" "$t" l
+    printf "RETRIED %s\n" "${PM_RH_CACHE_UNPINNED[$t]:-clear}"
     sed -i "s/^VERSION=1$/VERSION=2/; s/^SHA=.*/SHA='"$sha_v2"'/" "'"$rh_rt6"'"
     pm_review_history_refs "$p" "$t" l
     printf "L %s\n" "${l[*]}"' 2>&1)"
 not_contains "pin: the lock really blocked the first pin" "$rh_out" "PINNED-UNDER-LOCK"
+contains "pin: creation tried a batch transaction" "$(cat "$work/git.log")" "update-ref --stdin"
+check "pin: only the locked pin is queued to retry" "FAILED review-v1 $sha_hb" "$(grep '^FAILED ' <<< "$rh_out")"
+check "pin: fallback creates the other pin despite the lock" "OTHER $sha_ha" "$(grep '^OTHER ' <<< "$rh_out")"
+check "pin: cached retry clears the queue" "RETRIED clear" "$(grep '^RETRIED ' <<< "$rh_out")"
 check "pin: a cache-hit seat retries the failed pin" "$sha_hb" \
     "$(git -C "$RH_PROJ6" rev-parse "refs/fork-sandbox/review/$rh_tid6/review-v1" 2>&1)"
 check "pin: and the next version hands out the re-frozen sha, not the stamp" \
-    "L review-v1=$sha_hb" "$(grep '^L ' <<< "$rh_out")"
+    "L review-v1=$sha_hb head-abcd00020000=$sha_ha" "$(grep '^L ' <<< "$rh_out")"
 
 # ============================================================
 printf '\n== review history: a ~300-message thread, eight seats (timing) ==\n'
