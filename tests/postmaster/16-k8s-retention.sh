@@ -28,7 +28,8 @@ kr_reset() {
     export FORK_SANDBOX_MAIL_ROOT
     KR_STATE="$FORK_SANDBOX_MAIL_ROOT/.postmaster"
     mkdir -p "$KR_STATE/runs" "$KR_STATE/harvested"
-    rm -f "$K8S_WAKE_BIN"/{rm-calls,probe-calls}.log "$K8S_WAKE_BIN"/{probe-rc,rm-rc}
+    rm -f "$K8S_WAKE_BIN"/{rm-calls,probe-calls,leftovers-calls,leftovers-in}.log \
+        "$K8S_WAKE_BIN"/{probe-rc,rm-rc,leftovers-rc,leftovers-list}
 }
 
 # kr_run <rid> <branch> <seconds since harvest> [backend]; omit the age to
@@ -48,6 +49,8 @@ kr_run() {
 
 kr_rm_calls() { cat "$K8S_WAKE_BIN/rm-calls.log" 2>/dev/null; }
 kr_probe_count() { [[ -f "$K8S_WAKE_BIN/probe-calls.log" ]] && wc -l < "$K8S_WAKE_BIN/probe-calls.log" || echo 0; }
+kr_leftovers_count() { [[ -f "$K8S_WAKE_BIN/leftovers-calls.log" ]] && wc -l < "$K8S_WAKE_BIN/leftovers-calls.log" || echo 0; }
+kr_reaped_count() { find "$KR_STATE/k8s-reaped" -type f 2>/dev/null | wc -l; }
 
 # ============================================================
 printf '\n== k8s retention: which runs are reaped ==\n'
@@ -134,6 +137,50 @@ kr_reset
 kr_run r-old sbx-mail-0123abcd-tests-6 $(( 400 * day ))
 FORK_SANDBOX_POSTMASTER_K8S_RETENTION=0 once
 check "retention: 0 disables it" "" "$(kr_rm_calls)"
+
+# ============================================================
+printf '\n== k8s retention: one listing clears the runs with nothing left ==\n'
+# ============================================================
+
+kr_reset
+for n in $(seq 1 50); do kr_run "r-$n" "sbx-mail-0123abcd-tests-$n" $(( 4 * day )); done
+kr_run r-young sbx-mail-0123abcd-tests-99 $(( 1 * day ))
+kr_run r-forged fork-sandbox-agent-live $(( 4 * day ))
+printf '%s\n' sbx-mail-0123abcd-tests-{7,21,33,40,44,48,50} > "$K8S_WAKE_BIN/leftovers-list"
+once
+check "retention: one leftovers call for the whole sweep" 1 "$(kr_leftovers_count)"
+check "retention: ...given exactly the due branches this script minted" \
+    "$(printf '%s\n' sbx-mail-0123abcd-tests-{1..50} | sort)" \
+    "$(grep . "$K8S_WAKE_BIN/leftovers-in.log" | sort)"
+# Run records are swept in name order: r-21 ... r-48 first, r-50 and r-7 next.
+check "retention: only branches that still own objects are probed, still capped" 5 "$(kr_probe_count)"
+check "retention: ...and removed" \
+    "$(printf 'rm --branch %s\n' sbx-mail-0123abcd-tests-{21,33,40,44,48})" "$(kr_rm_calls)"
+check "retention: every due run is marked reaped but the two left for next pass (and the forged one is marked too)" \
+    49 "$(kr_reaped_count)"
+check "retention: ...not the young run" no \
+    "$([[ -e "$KR_STATE/k8s-reaped/r-young" ]] && echo yes || echo no)"
+check "retention: one summary event for the runs cleared without a probe" \
+    "pm k8s-retention-cleared count=43" "$(grep 'k8s-retention-cleared' "$work/once.out")"
+check "retention: no k8s-reaped event for a cleared run" 5 \
+    "$(grep -c 'pm k8s-reaped ' "$work/once.out")"
+once
+check "retention: the next pass probes the rest of the runs that own objects" 7 "$(kr_probe_count)"
+check "retention: ...and lists only those" "sbx-mail-0123abcd-tests-50 sbx-mail-0123abcd-tests-7" \
+    "$(tail -n 2 "$K8S_WAKE_BIN/leftovers-in.log" | grep . | sort | tr '\n' ' ' | sed 's/ $//')"
+check "retention: ...clearing nothing, so no summary event" "" \
+    "$(grep 'k8s-retention-cleared' "$work/once.out")"
+check "retention: every due run is now reaped" 51 "$(kr_reaped_count)"
+
+kr_reset
+for n in 1 2 3 4 5 6 7; do kr_run "r-$n" "sbx-mail-0123abcd-tests-$n" $(( 4 * day )); done
+: > "$K8S_WAKE_BIN/leftovers-list"
+echo 1 > "$K8S_WAKE_BIN/leftovers-rc"
+once
+check "retention: a failed listing clears nothing (only rm marks reaped)" 5 "$(kr_reaped_count)"
+check "retention: ...and the sweep probes as before, capped" 5 "$(kr_probe_count)"
+check "retention: ...with no summary event" "" "$(grep 'k8s-retention-cleared' "$work/once.out")"
+rm -f "$K8S_WAKE_BIN/leftovers-rc"
 
 # ============================================================
 printf '\n== k8s dead-seat teardown: the pass ==\n'

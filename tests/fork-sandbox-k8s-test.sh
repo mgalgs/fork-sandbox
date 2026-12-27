@@ -7322,6 +7322,102 @@ else
     no "rm still issues its original job/configmap deletes too" "$(cat "$kubectl_log")"
 fi
 rm -f "$k8s_test_tmp"/fs-k8s-test-rm.err
+printf '\n== fork-sandbox-k8s.sh leftovers: which branches still own what rm deletes ==\n'
+# The stub kubectl answers any `get` with the listing in $lo_listing (kind,
+# name, branch label, tab-separated: the shape leftovers' jsonpath asks
+# for), logs its argv, and fails when $lo_fail exists.
+lo_bin="$(newdir)"; tmpdirs+=("$lo_bin")
+lo_log="$lo_bin/kubectl.log"; lo_listing="$lo_bin/listing"; lo_fail="$lo_bin/fail"
+cat > "$lo_bin/kubectl" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$lo_log"
+[[ -e "$lo_fail" ]] && { echo "stub: forbidden" >&2; exit 1; }
+case " \$* " in *" get "*) cat "$lo_listing" ;; esac
+exit 0
+STUB
+chmod +x "$lo_bin/kubectl"
+lo_verb() {
+    PATH="$lo_bin:$PATH" FORK_SANDBOX_CONFIG_DIR="$config_dir" "$k8s_sh" leftovers
+}
+lo_safe() { k8s_safe_name fork-sandbox-agent "$1"; }
+lo_legacy() { k8s_legacy_safe_name fork-sandbox-agent "$1"; }
+# A branch whose legacy name differs from its current one (it is
+# normalized, so the current name carries a digest).
+lo_leg_job="Fs-K8s/Legacy-Job"; lo_leg_label="Fs-K8s/Legacy-Label"
+check "leftovers: the legacy-name fixtures really differ from their current names" yes \
+    "$([[ "$(lo_safe "$lo_leg_job")" != "$(lo_legacy "$lo_leg_job")" ]] && echo yes || echo no)"
+{
+    printf 'Job\t%s\t\n' "$(lo_safe fs-lo-job)"
+    printf 'ConfigMap\t%s-scripts\t\n' "$(lo_safe fs-lo-scripts)"
+    printf 'Pod\tproxy-x\t%s\n' "$(lo_safe fs-lo-pod)"
+    printf 'Service\tsvc-x\t%s\n' "$(lo_safe fs-lo-service)"
+    printf 'Secret\tsec-x\t%s\n' "$(lo_safe fs-lo-secret)"
+    printf 'ConfigMap\tcm-x\t%s\n' "$(lo_safe fs-lo-configmap)"
+    printf 'NetworkPolicy\tnp-x\t%s\n' "$(lo_safe fs-lo-netpol)"
+    printf 'Job\t%s\t\n' "$(lo_legacy "$lo_leg_job")"
+    printf 'Secret\tsec-y\t%s\n' "$(lo_legacy "$lo_leg_label")"
+    # Neither is something rm deletes: a Pod only by its name, a Job only
+    # by its label.
+    printf 'Pod\t%s\t\n' "$(lo_safe fs-lo-pod-named)"
+    printf 'Job\tother-job\t%s\n' "$(lo_safe fs-lo-job-labelled)"
+} > "$lo_listing"
+lo_in=(fs-lo-job fs-lo-absent fs-lo-scripts fs-lo-pod fs-lo-service fs-lo-secret
+    fs-lo-configmap fs-lo-netpol "$lo_leg_job" "$lo_leg_label" fs-lo-pod-named
+    fs-lo-job-labelled)
+: > "$lo_log"
+lo_rc=0
+lo_out="$(printf '%s\n' "${lo_in[@]}" | lo_verb 2>"$lo_bin/err")" || lo_rc=$?
+check "leftovers: exits 0 when kubectl answers" 0 "$lo_rc"
+check "leftovers: names each branch owning a Job, scripts ConfigMap or labelled object, current or legacy name, in input order" \
+    "$(printf '%s\n' fs-lo-job fs-lo-scripts fs-lo-pod fs-lo-service fs-lo-secret \
+        fs-lo-configmap fs-lo-netpol "$lo_leg_job" "$lo_leg_label")" "$lo_out"
+check "leftovers: one kubectl call for the whole batch" 1 "$(wc -l < "$lo_log")"
+lo_call="$(cat "$lo_log")"
+if [[ "$lo_call" == *" get job,pod,service,secret,configmap,networkpolicy -o jsonpath="* \
+    && "$lo_call" != *".data"* && "$lo_call" != *"-o json "* && "$lo_call" != *"yaml"* ]]; then
+    ok "leftovers: lists every kind rm deletes, by jsonpath, never Secret data"
+else
+    no "leftovers: lists every kind rm deletes, by jsonpath, never Secret data" "$lo_call"
+fi
+lo_many=(); for n in $(seq 1 40); do lo_many+=("fs-lo-many-$n"); done
+: > "$lo_log"
+lo_out="$(printf '%s\n' "${lo_many[@]}" | lo_verb 2>"$lo_bin/err")"
+check "leftovers: still one kubectl call for 40 branches" 1 "$(wc -l < "$lo_log")"
+check "leftovers: a branch owning nothing is not printed" "" "$lo_out"
+: > "$lo_log"
+lo_out="$(lo_verb < /dev/null 2>"$lo_bin/err")"
+check "leftovers: no branches asks the cluster nothing" "0:" "$(wc -l < "$lo_log"):$lo_out"
+: > "$lo_fail"
+lo_rc=0
+lo_out="$(printf '%s\n' "${lo_in[@]}" | lo_verb 2>"$lo_bin/err")" || lo_rc=$?
+if (( lo_rc != 0 )) && [[ -z "$lo_out" ]]; then
+    ok "leftovers: a kubectl failure exits non-zero and prints nothing"
+else
+    no "leftovers: a kubectl failure exits non-zero and prints nothing" "rc=$lo_rc out=$lo_out"
+fi
+rm -f -- "$lo_fail"
+refuses "leftovers: takes no arguments" "branches come on stdin" \
+    env PATH="$lo_bin:$PATH" FORK_SANDBOX_CONFIG_DIR="$config_dir" "$k8s_sh" leftovers --branch x
+# k8s_safe_names_batch must agree with k8s_safe_name/k8s_legacy_safe_name
+# (and so with what submit named the objects), including on the inputs
+# the in-bash sanitising has to treat byte for byte like tr did.
+lo_names=(sbx-mail-0123abcd-tests-1 sbx-mail-0123abcd-a-much-longer-seat-name-77 Feature/Foo
+    feature-foo -x- --y-- $'\xc3\x84bC/\xc3\xa9' "a b" abc_def .
+    1234567890123456789012345678901 12345678901234567890123456789012)
+lo_bsafe=(); lo_blegacy=()
+k8s_safe_names_batch fork-sandbox-agent lo_names lo_bsafe lo_blegacy
+lo_bad=""
+for i in "${!lo_names[@]}"; do
+    [[ "${lo_bsafe[i]}" == "$(lo_safe "${lo_names[i]}")" \
+        && "${lo_blegacy[i]}" == "$(lo_legacy "${lo_names[i]}")" ]] || lo_bad+=" ${lo_names[i]}"
+done
+check "k8s_safe_names_batch: matches the one-at-a-time names" "" "$lo_bad"
+check "k8s_safe_name: a normalized branch's name is unchanged" \
+    "fork-sandbox-agent-feature-foo-cc4d8924 fork-sandbox-agent--bc--3b9e9fd2 fork-sandbox-agent-1234567890123456789012-e1b85b27" \
+    "$(lo_safe Feature/Foo) $(lo_safe $'\xc3\x84bC/\xc3\xa9') $(lo_safe 12345678901234567890123456789012)"
+check "k8s_legacy_safe_name: unchanged" \
+    "fork-sandbox-agent-feature-foo fork-sandbox-agent--bc- fork-sandbox-agent-1234567890123456789012345678901" \
+    "$(lo_legacy Feature/Foo) $(lo_legacy $'\xc3\x84bC/\xc3\xa9') $(lo_legacy 12345678901234567890123456789012)"
 
 printf '\n== fork-sandbox-k8s.sh install --dry-run excludes 31-claude-proxy.yaml ==\n'
 if grep -q 'claude-proxy' "$install_out"; then

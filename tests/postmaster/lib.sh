@@ -570,8 +570,22 @@ k8s_wake_fixture() {
 # alone a cluster). \`resume\` blocks while resume-hold exists, standing in
 # for an adopted run whose Job is still going; \`rm\` blocks while rm-hold
 # exists, standing in for an API server that black-holes requests.
+# \`leftovers\` logs each call (and the branches it was given) and echoes
+# back every branch, or only those listed in leftovers-list when that
+# exists; it exits with leftovers-rc, printing nothing, when that exists.
 set -uo pipefail
 case "\${1:-}" in
+    leftovers)
+        echo x >> "$K8S_WAKE_BIN/leftovers-calls.log"
+        in="\$(cat)"
+        printf '%s\n' "\$in" >> "$K8S_WAKE_BIN/leftovers-in.log"
+        [[ -f "$K8S_WAKE_BIN/leftovers-rc" ]] && exit "\$(cat "$K8S_WAKE_BIN/leftovers-rc")"
+        if [[ -f "$K8S_WAKE_BIN/leftovers-list" ]]; then
+            grep -xF -f "$K8S_WAKE_BIN/leftovers-list" <<< "\$in"
+        else
+            printf '%s\n' "\$in"
+        fi
+        exit 0 ;;
     wait)
         printf '%s\n' "\$*" >> "$K8S_WAKE_BIN/probe-calls.log"
         rc=2
