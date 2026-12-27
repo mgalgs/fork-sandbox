@@ -4482,9 +4482,10 @@ pm_review_history_refs() {
         # invocation directory's HEAD reflog.
         if [[ "$branch" =~ ^@\{-[[:space:]]*\+?0*([1-9][0-9]*)\}(.*)$ ]]; then
             local checkout_index="${BASH_REMATCH[1]}" suffix="${BASH_REMATCH[2]}"
+            local checkout_limit=9223372036854775808
             # Git reads the index as a signed long and stores it as an int.
             (( ${#checkout_index} <= 19 )) || continue
-            [[ ${#checkout_index} != 19 || "$checkout_index" < 9223372036854775808 ]] || continue
+            [[ ${#checkout_index} != 19 || "$checkout_index" < "$checkout_limit" ]] || continue
             checkout_index=$(( checkout_index & 0xffffffff ))
             if (( ! checkout_read )); then
                 checkout_read=1
