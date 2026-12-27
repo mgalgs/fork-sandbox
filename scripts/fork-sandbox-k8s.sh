@@ -55,6 +55,7 @@
 #        fork-sandbox-k8s.sh peek <run-dir> [--after BYTES] [--max BYTES]
 #                            [--file NAME]
 #        fork-sandbox-k8s.sh rm --branch NAME
+#        fork-sandbox-k8s.sh leftovers < BRANCHES      # one branch per line
 #        fork-sandbox-k8s.sh check-grant [--allow-namespace NS[:PORT]]...
 #                            [--reach-probe HOST:PORT]...
 #                            [--host-alias IP=HOST[,HOST...]]...
@@ -311,6 +312,16 @@
 # one from byte 0 regardless of --after.
 #
 # rm deletes the run's Job, its pod, and its ConfigMap.
+#
+# leftovers reads branch names from stdin, one per line, and prints, one
+# per line, those that still own an object `rm --branch` would delete:
+# the Job or `-scripts` ConfigMap by name, or a Pod, Service, Secret,
+# ConfigMap or NetworkPolicy by fork-sandbox/branch label, under the
+# current or legacy name. One kubectl call lists the namespace's objects
+# of those kinds (names and that label only, never Secret data), however
+# many branches are asked about, so a caller can skip `rm` for every run
+# with nothing left. Any kubectl failure exits non-zero with nothing on
+# stdout, so a caller can fail closed.
 #
 # check-grant validates a --allow-namespace/--reach-probe/--host-alias/
 # --seat-resources/--context-ro/--context-secret grant with NO kubectl and NO
@@ -10741,6 +10752,51 @@ cmd_rm() {
     echo "fork-sandbox-k8s: removed job and configmap for branch $branch" >&2
 }
 
+# See "leftovers" in the header. Name matching mirrors cmd_rm above: a
+# change to what rm deletes must change this too.
+cmd_leftovers() {
+    if (( $# )); then
+        echo "Error: unknown option '$1' for leftovers (branches come on stdin)." >&2
+        exit 1
+    fi
+    local line i kind name label listing
+    local -a branches=() safe=() legacy=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] || continue
+        fs_reject_unsafe_chars "$line" || exit 1
+        branches+=("$line")
+    done
+    (( ${#branches[@]} )) || return 0
+    if ! k8s_safe_names_batch fork-sandbox-agent branches safe legacy; then
+        echo "Error: leftovers could not derive the object names to look for." >&2
+        exit 1
+    fi
+    # Kind, name and branch label of every object, one line each; a
+    # missing label renders empty. Captured whole before any matching, so
+    # a failure part-way prints nothing.
+    if ! listing="$(kubectl get job,pod,service,secret,configmap,networkpolicy \
+        -o jsonpath='{range .items[*]}{.kind}{"\t"}{.metadata.name}{"\t"}{.metadata.labels.fork-sandbox/branch}{"\n"}{end}')"; then
+        echo "Error: leftovers could not list the namespace's objects." >&2
+        exit 1
+    fi
+    local -A owned=()
+    while IFS=$'\t' read -r kind name label; do
+        case "$kind" in
+            Job) owned["$name"]=1 ;;
+            ConfigMap)
+                [[ "$name" == *-scripts ]] && owned["${name%-scripts}"]=1
+                [[ -n "$label" ]] && owned["$label"]=1
+                ;;
+            Pod|Service|Secret|NetworkPolicy) [[ -n "$label" ]] && owned["$label"]=1 ;;
+        esac
+    done <<< "$listing"
+    for i in "${!branches[@]}"; do
+        if [[ -n "${owned[${safe[i]}]-}" || -n "${owned[${legacy[i]}]-}" ]]; then
+            printf '%s\n' "${branches[i]}"
+        fi
+    done
+}
+
 # k8s_push_claude_key <safe_name> <hm-display> < token-on-stdin
 #
 # Pushes a replacement Claude access token to this run's live proxy pod --
@@ -14260,9 +14316,10 @@ case "$verb" in
     say) cmd_say "$@" ;;
     peek) cmd_peek "$@" ;;
     rm) cmd_rm "$@" ;;
+    leftovers) cmd_leftovers "$@" ;;
     check-grant) cmd_check_grant "$@" ;;
     *)
-        echo "Error: unknown command '$verb'. Use install, upgrade-postmaster, deploy-main, submit, run, resume, adopt, wait, collect, fetch, say, peek, rm or check-grant." >&2
+        echo "Error: unknown command '$verb'. Use install, upgrade-postmaster, deploy-main, submit, run, resume, adopt, wait, collect, fetch, say, peek, rm, leftovers or check-grant." >&2
         exit 1
         ;;
 esac

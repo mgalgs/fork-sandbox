@@ -7067,11 +7067,22 @@ k8s_sha256_stdin() {
 # path (which has no 63-char Kubernetes object-name limit) can reuse it
 # without the truncation that would otherwise chop it.
 k8s_safe_name_component() {
-    local branch="$1" safe
-    safe="$(printf '%s' "$branch" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-')"
-    safe="${safe##-}"
-    safe="${safe%%-}"
+    local safe
+    k8s_safe_name_component_into safe "$1"
     printf '%s' "$safe"
+}
+
+# k8s_safe_name_component's result into variable $1, with no process: the
+# batch below derives thousands of names per call. Byte-wise under the C
+# locale, exactly as the tr pipeline it replaced was: ASCII upper case to
+# lower, every other byte outside [a-z0-9-] to '-', then one '-' trimmed
+# from each end.
+k8s_safe_name_component_into() {
+    local LC_ALL=C
+    local _k8s_c="${2,,}"
+    _k8s_c="${_k8s_c//[^a-z0-9-]/-}"
+    _k8s_c="${_k8s_c##-}"
+    printf -v "$1" '%s' "${_k8s_c%%-}"
 }
 
 # A Kubernetes object name: lowercase RFC 1123, <=63 chars. Branch names are
@@ -7086,17 +7097,29 @@ k8s_safe_name_component() {
 # such as feature/foo and feature-foo (or Feature/foo and feature-foo) share
 # one set of Kubernetes objects.
 k8s_safe_name() {
-    local prefix="$1" branch="$2" component candidate digest base
-    component="$(k8s_safe_name_component "$branch")"
-    candidate="$prefix-$component"
-    if [[ "$component" == "$branch" ]] && (( ${#candidate} <= 50 )); then
-        printf '%s' "$candidate"
-        return
+    local prefix="$1" branch="$2" component name digest
+    k8s_safe_name_component_into component "$branch"
+    if ! k8s_safe_name_assemble name "$prefix" "$branch" "$component" ""; then
+        digest="$(printf '%s' "$branch" | k8s_sha256_stdin | cut -c1-8)"
+        k8s_safe_name_assemble name "$prefix" "$branch" "$component" "$digest"
     fi
-    digest="$(printf '%s' "$branch" | k8s_sha256_stdin | cut -c1-8)"
-    base="${candidate:0:41}"
-    base="${base%-}"
-    printf '%s-%s' "$base" "$digest"
+    printf '%s' "$name"
+}
+
+# The one home of k8s_safe_name's naming rule: sets variable $1 to the name
+# for prefix $2, branch $3 and its component $4, given $5, the first 8 hex
+# digits of the branch's sha256. Returns 1, setting nothing, when the name
+# needs that digest and $5 is empty -- so a caller computes a digest only
+# when one is used.
+k8s_safe_name_assemble() {
+    local _k8s_cand="$2-$4" _k8s_base
+    if [[ "$4" == "$3" ]] && (( ${#_k8s_cand} <= 50 )); then
+        printf -v "$1" '%s' "$_k8s_cand"
+        return 0
+    fi
+    [[ -n "$5" ]] || return 1
+    _k8s_base="${_k8s_cand:0:41}"
+    printf -v "$1" '%s-%s' "${_k8s_base%-}" "$5"
 }
 
 # The object-name derivation used before k8s_safe_name added digests. Keep it
@@ -7105,9 +7128,69 @@ k8s_safe_name() {
 # use k8s_safe_name: unlike this legacy form, it distinguishes names that
 # sanitize to the same component.
 k8s_legacy_safe_name() {
-    local prefix="$1" branch="$2"
-    printf '%s-%s' "$prefix" "$(k8s_safe_name_component "$branch")" \
-        | cut -c1-50 | sed 's/-$//'
+    local component
+    k8s_safe_name_component_into component "$2"
+    k8s_legacy_safe_name_assemble component "$1" "$component"
+    printf '%s' "$component"
+}
+
+# Sets variable $1 to k8s_legacy_safe_name's result for prefix $2 and
+# component $3: the first 50 bytes, less one trailing '-'.
+k8s_legacy_safe_name_assemble() {
+    local _k8s_l="$2-$3"
+    _k8s_l="${_k8s_l:0:50}"
+    printf -v "$1" '%s' "${_k8s_l%-}"
+}
+
+# k8s_safe_names_batch <prefix> <branches> <safe> <legacy>: k8s_safe_name and
+# k8s_legacy_safe_name of every element of array <branches>, into arrays
+# <safe> and <legacy> at the same indices, in a constant number of
+# processes rather than several per branch (a retention sweep can ask
+# about thousands): names derive in bash, and the digests the names need
+# come from one batched sha256sum. Returns 1 when a digest could not be
+# computed; the output arrays are then incomplete.
+k8s_safe_names_batch() {
+    local _k8s_prefix="$1"
+    local -n _k8s_in="$2" _k8s_safe="$3" _k8s_legacy="$4"
+    local _k8s_i _k8s_comp _k8s_name _k8s_dir _k8s_line
+    local -a _k8s_need=() _k8s_comps=()
+    local -A _k8s_digest=()
+    _k8s_safe=()
+    _k8s_legacy=()
+    for _k8s_i in "${!_k8s_in[@]}"; do
+        k8s_safe_name_component_into _k8s_comp "${_k8s_in[_k8s_i]}"
+        _k8s_comps[_k8s_i]="$_k8s_comp"
+        k8s_legacy_safe_name_assemble _k8s_name "$_k8s_prefix" "$_k8s_comp"
+        _k8s_legacy[_k8s_i]="$_k8s_name"
+        if k8s_safe_name_assemble _k8s_name "$_k8s_prefix" "${_k8s_in[_k8s_i]}" "$_k8s_comp" ""; then
+            _k8s_safe[_k8s_i]="$_k8s_name"
+        else
+            _k8s_need+=("$_k8s_i")
+        fi
+    done
+    (( ${#_k8s_need[@]} )) || return 0
+    if command -v sha256sum >/dev/null 2>&1; then
+        # One file per branch, named by its index, so sha256sum's own output
+        # line ("<hex>  <index>") needs no unescaping.
+        _k8s_dir="$(mktemp -d)" || return 1
+        for _k8s_i in "${_k8s_need[@]}"; do
+            printf '%s' "${_k8s_in[_k8s_i]}" > "$_k8s_dir/$_k8s_i"
+        done
+        while IFS= read -r _k8s_line; do
+            _k8s_digest[${_k8s_line##* }]="${_k8s_line:0:8}"
+        done < <(cd -- "$_k8s_dir" && printf '%s\0' "${_k8s_need[@]}" | xargs -0 sha256sum --)
+        rm -rf -- "$_k8s_dir"
+    else
+        for _k8s_i in "${_k8s_need[@]}"; do
+            _k8s_digest[$_k8s_i]="$(printf '%s' "${_k8s_in[_k8s_i]}" | k8s_sha256_stdin | cut -c1-8)"
+        done
+    fi
+    for _k8s_i in "${_k8s_need[@]}"; do
+        [[ "${_k8s_digest[$_k8s_i]-}" =~ ^[0-9a-f]{8}$ ]] || return 1
+        k8s_safe_name_assemble _k8s_name "$_k8s_prefix" "${_k8s_in[_k8s_i]}" \
+            "${_k8s_comps[_k8s_i]}" "${_k8s_digest[$_k8s_i]}"
+        _k8s_safe[_k8s_i]="$_k8s_name"
+    done
 }
 
 # `kill -0` alone cannot tell a running process from a zombie one: POSIX
