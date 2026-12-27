@@ -4485,6 +4485,7 @@ pm_review_history_refs() {
             local checkout_limit=9223372036854775808
             # Git reads the index as a signed long and stores it as an int.
             (( ${#checkout_index} <= 19 )) || continue
+            # shellcheck disable=SC2071  # the limit exceeds Bash's signed integer range
             [[ ${#checkout_index} != 19 || "$checkout_index" < "$checkout_limit" ]] || continue
             checkout_index=$(( checkout_index & 0xffffffff ))
             if (( ! checkout_read )); then
