@@ -4429,8 +4429,7 @@ pm_review_history_refs() {
         pins["${pin#"$pin_root"}"]="$pinned"
     done < <(git -C "$project" for-each-ref --format='%(refname) %(objectname)' "$pin_root" 2>/dev/null)
 
-    local -a entries=() heads=() candidates=() checkouts=() creates=()
-    local checkout_read=0 upstream_read=0 upstream_branch=""
+    local -a entries=() heads=() candidates=() creates=()
     local current_name="" line h_set h_version h_head h_from h_mid g_set g_version g_head g_from g_mid
     local set_value version value from sha name branch
     # Pin the current target from the state file, including a version
@@ -4478,36 +4477,8 @@ pm_review_history_refs() {
         branch="${value%% *}"
         sha="${value#* }"
         [[ "$value" == "$branch $sha" && -n "$branch" && "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
-        # Git accepts @{-N} as a branch name after expanding it from the
-        # invocation directory's HEAD reflog.
-        if [[ "$branch" =~ ^@\{-[[:space:]]*\+?0*([1-9][0-9]*)\}(.*)$ ]]; then
-            local checkout_index="${BASH_REMATCH[1]}" suffix="${BASH_REMATCH[2]}"
-            local checkout_limit=9223372036854775808
-            # Git reads the index as a signed long and stores it as an int.
-            (( ${#checkout_index} <= 19 )) || continue
-            # shellcheck disable=SC2071  # the limit exceeds Bash's signed integer range
-            [[ ${#checkout_index} != 19 || "$checkout_index" < "$checkout_limit" ]] || continue
-            checkout_index=$(( checkout_index & 0xffffffff ))
-            if (( ! checkout_read )); then
-                checkout_read=1
-                while IFS= read -r line; do
-                    [[ "$line" == 'checkout: moving from '*" to "* ]] || continue
-                    line="${line#checkout: moving from }"
-                    checkouts+=("${line%% to *}")
-                done < <(git reflog show --format=%gs HEAD 2>/dev/null)
-            fi
-            (( checkout_index > 0 && checkout_index <= 0x7fffffff && checkout_index <= ${#checkouts[@]} )) || continue
-            branch="${checkouts[checkout_index-1]}$suffix"
-        elif [[ "$branch" =~ ^@\{(u|upstream)\}(.*)$ ]]; then
-            local upstream_suffix="${BASH_REMATCH[2]}"
-            # Like the checkout shorthand, this uses the invocation repo.
-            if (( ! upstream_read )); then
-                upstream_read=1
-                upstream_branch="$(git check-ref-format --branch '@{u}' 2>/dev/null)" || upstream_branch=""
-            fi
-            [[ -n "$upstream_branch" ]] || continue
-            branch="$upstream_branch$upstream_suffix"
-        fi
+        # A literal branch name only: shorthand such as @{-1} or @{u} would
+        # resolve against the postmaster's own cwd, not the project.
         pm_review_history_branch_valid "$branch" || continue
         name="${h_mid//-/}"
         heads+=("head-${name:0:12}" "$sha")

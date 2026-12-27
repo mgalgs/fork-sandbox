@@ -439,8 +439,8 @@ rh_out="$(rh_run "$RH_EDGE_ROOT" '
     pm_review_history_refs "$p" "$t" l
     printf "L %s\n" "${l[*]}"')"
 chmod 0755 "$RH_EDGE_REPO/$rh_edge_pins"
-rh_expected="L review-v1=$sha_v4 head-abcd00020000=$sha_ha head-abcd00030000=$sha_hb"
-check "lookup: unlisted pin wins over the archived SHA and both shorthands work on reuse" \
+rh_expected="L review-v1=$sha_v4"
+check "lookup: unlisted pin wins, and shorthand heads are refused even from a checkout, on reuse too" \
     "$rh_expected"$'\n'"$rh_expected" "$(grep '^L ' <<< "$rh_out")"
 not_contains "lookup: the unlisted pin does not cause a missing event" "$rh_out" "review-history-missing"
 
