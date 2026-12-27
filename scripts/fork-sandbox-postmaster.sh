@@ -4482,6 +4482,10 @@ pm_review_history_refs() {
         # invocation directory's HEAD reflog.
         if [[ "$branch" =~ ^@\{-[[:space:]]*\+?0*([1-9][0-9]*)\}(.*)$ ]]; then
             local checkout_index="${BASH_REMATCH[1]}" suffix="${BASH_REMATCH[2]}"
+            # Git reads the index as a signed long and stores it as an int.
+            (( ${#checkout_index} <= 19 )) || continue
+            [[ ${#checkout_index} != 19 || "$checkout_index" < 9223372036854775808 ]] || continue
+            checkout_index=$(( checkout_index & 0xffffffff ))
             if (( ! checkout_read )); then
                 checkout_read=1
                 while IFS= read -r line; do
@@ -4490,7 +4494,7 @@ pm_review_history_refs() {
                     checkouts+=("${line%% to *}")
                 done < <(git reflog show --format=%gs HEAD 2>/dev/null)
             fi
-            (( ${#checkout_index} <= 10 && checkout_index <= ${#checkouts[@]} )) || continue
+            (( checkout_index > 0 && checkout_index <= 0x7fffffff && checkout_index <= ${#checkouts[@]} )) || continue
             branch="${checkouts[checkout_index-1]}$suffix"
         fi
         pm_review_history_branch_valid "$branch" || continue
@@ -4500,13 +4504,13 @@ pm_review_history_refs() {
     entries+=("${heads[@]}")
 
     local i
-    local -a names=()
+    local -a entry_names=()
     local -A shas=()
     for (( i = 0; i < ${#entries[@]}; i += 2 )); do
         name="${entries[i]}" sha="${entries[i+1]}"
         [[ "$name" == "$current_name" || "$name" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || continue
         [[ -z "${shas["$name"]:-}" ]] || continue
-        names+=("$name")
+        entry_names+=("$name")
         shas["$name"]="$sha"
         candidates+=("$sha")
         if [[ "$name" == review-v* && "$name" != "$current_name" && -n "${pins["$name"]:-}" ]]; then
@@ -4514,14 +4518,14 @@ pm_review_history_refs() {
         fi
     done
     pm_review_history_commits "$project" commits "${candidates[@]}"
-    for name in "${names[@]}"; do
+    for name in "${entry_names[@]}"; do
         sha="${shas["$name"]}"
         pinned="${pins["$name"]:-}"
         # A prior review version's pin records what was actually reviewed.
-        if [[ "$name" == review-v* && "$name" != "$current_name" && -n "$pinned" ]]; then
-            sha="${commits["$pinned"]:-$sha}"
-        fi
-        if [[ -z "${commits["$sha"]:-}" ]]; then
+        if [[ "$name" == review-v* && "$name" != "$current_name" \
+            && -n "$pinned" && -n "${commits["$pinned"]:-}" ]]; then
+            sha="${commits["$pinned"]}"
+        elif [[ -z "${commits["$sha"]:-}" ]]; then
             rh_missing+="$sha "
             if [[ "$name" != "$current_name" && -z "${PM_RH_MISSING_SENT["$tid/$name"]:-}" ]]; then
                 PM_RH_MISSING_SENT["$tid/$name"]=1
@@ -4621,8 +4625,8 @@ pm_review_history_commits() {
     local -a requested=("$@")
     while read -r oid type reply; do
         if [[ "$type" == commit && -z "$reply" && "$oid" =~ ^[0-9a-f]{40,64}$ ]]; then
+            # shellcheck disable=SC2034  # output through the nameref
             found_commits["${requested[i]}"]="$oid"
-            found_commits["$oid"]="$oid"
         fi
         i=$(( i + 1 ))
     done < <(printf '%s^{commit}\n' "$@" |
