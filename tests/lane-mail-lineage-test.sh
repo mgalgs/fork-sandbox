@@ -207,7 +207,7 @@ unchanged() {
     [[ ! -e "$reg_dir/wrapped-session" && "$(<"$root/agents/old/about")" == kept &&
        ! -e "$root/agents/old/world" ]] && cmp -s -- "$lanes_json" "$scratch/lanes.bak"
 }
-want="lane-mail: @old was wrapped into @mid (1969-12-31 16:00); register @new instead, or run 'lane-mail.sh unwrap old' first"
+want="lane-mail: @old was wrapped into @mid (1969-12-31 16:00); register new instead, or run 'lane-mail.sh unwrap old' first"
 if error="$(reg old --dir /proj/x --about changed --world north 2>&1)"; then
     no "register refuses a wrapped lane" "$error"
 elif [[ "$error" == "$want" ]] && unchanged; then
@@ -215,14 +215,14 @@ elif [[ "$error" == "$want" ]] && unchanged; then
 else
     no "register refuses a wrapped lane, naming its major and the chain's end, writing nothing" "$error"
 fi
-if error="$(reg mid 2>&1)" || [[ "$error" != *"@mid was wrapped into @new"*"register @new instead"* ]] ||
+if error="$(reg mid 2>&1)" || [[ "$error" != *"@mid was wrapped into @new"*"register new instead"* ]] ||
     [[ -e "$reg_dir/wrapped-session" ]]; then
     no "register refuses a lane wrapped directly into its major" "$error"
 else
     ok "register refuses a lane wrapped directly into its major"
 fi
 if error="$(lm set-lane-for /proj/old @old 2>&1)" ||
-    [[ "$error" != *"@old was wrapped into @mid"*"point it at @new instead"*"unwrap old"* ]] || ! unchanged; then
+    [[ "$error" != *"@old was wrapped into @mid"*"point it at new instead"*"unwrap old"* ]] || ! unchanged; then
     no "set-lane-for refuses a wrapped lane with lanes.json unchanged" "$error"
 else
     ok "set-lane-for refuses a wrapped lane with lanes.json unchanged"
@@ -253,7 +253,7 @@ if [[ "$(CLAUDE_CODE_SESSION_ID=wrapped-session lm registration)" == new ]] &&
     error="$(CLAUDE_CODE_SESSION_ID=other-session lm register new 2>&1)"; then
     no "wrapping a lane leaves an existing registration alone, refusing only new claims" "$error"
 elif [[ "$(CLAUDE_CODE_SESSION_ID=wrapped-session lm registration)" == new &&
-        "$error" == *"register @newest instead"* && ! -e "$reg_dir/other-session" ]]; then
+        "$error" == *"register newest instead"* && ! -e "$reg_dir/other-session" ]]; then
     ok "wrapping a lane leaves an existing registration alone, refusing only new claims"
 else
     no "wrapping a lane leaves an existing registration alone, refusing only new claims" "$error"

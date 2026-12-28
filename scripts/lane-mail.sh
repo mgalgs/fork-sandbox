@@ -260,8 +260,8 @@
 # always a stale lane-for lookup, and the session should learn the new
 # name, not be redirected to it silently. The refusal names the immediate
 # major and the end of the chain to register instead:
-#   lane-mail: @a was wrapped into @b (<local time>); register @c instead, or run 'lane-mail.sh unwrap a' first
-# `set-lane-for` refuses a wrapped lane the same way ("point it at @c
+#   lane-mail: @a was wrapped into @b (<local time>); register c instead, or run 'lane-mail.sh unwrap a' first
+# `set-lane-for` refuses a wrapped lane the same way ("point it at c
 # instead"), so a directory is never pointed at a retired name. A wrap
 # record that exists but cannot be read refuses both too. Both re-check
 # under the lane metadata lock and hold it through their writes, so a wrap
@@ -515,7 +515,7 @@ refuse_wrapped() {
         echo "lane-mail: @$lane was wrapped into @$wrap_into, and the wrapped records contain a cycle; run 'lane-mail.sh unwrap $lane' first" >&2
         return 1
     }
-    printf "lane-mail: @%s was wrapped into @%s (%(%Y-%m-%d %H:%M)T); %s @%s instead, or run 'lane-mail.sh unwrap %s' first\n" \
+    printf "lane-mail: @%s was wrapped into @%s (%(%Y-%m-%d %H:%M)T); %s %s instead, or run 'lane-mail.sh unwrap %s' first\n" \
         "$lane" "$wrap_into" "$wrap_time" "$advice" "$resolved" "$lane" >&2
     return 1
 }
