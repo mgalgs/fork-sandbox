@@ -192,5 +192,72 @@ else
     no "a mixed chain recorded earlier does not block an unrelated wrap"
 fi
 
+printf '== registering a wrapped lane ==\n'
+mkdir -p "$root/agents/"{old,mid,new}
+printf 'kept\n' > "$root/agents/old/about"
+printf 'mid\t1\n' > "$root/agents/old/wrapped"
+printf 'new\t1\n' > "$root/agents/mid/wrapped"
+export HOME="$scratch/home"
+lanes_json="$HOME/.local/state/fork-sandbox/lanes.json"
+mkdir -p "${lanes_json%/*}"
+printf '{"/proj/old": "old"}' > "$lanes_json"
+cp -- "$lanes_json" "$scratch/lanes.bak"
+reg() { CLAUDE_CODE_SESSION_ID=wrapped-session "$scratch/scripts/lane-mail.sh" register "$@"; }
+unchanged() {
+    [[ ! -e "$reg_dir/wrapped-session" && "$(<"$root/agents/old/about")" == kept &&
+       ! -e "$root/agents/old/world" ]] && cmp -s -- "$lanes_json" "$scratch/lanes.bak"
+}
+want="lane-mail: @old was wrapped into @mid (1969-12-31 16:00); register @new instead, or run 'lane-mail.sh unwrap old' first"
+if error="$(reg old --dir /proj/x --about changed --world north 2>&1)"; then
+    no "register refuses a wrapped lane" "$error"
+elif [[ "$error" == "$want" ]] && unchanged; then
+    ok "register refuses a wrapped lane, naming its major and the chain's end, writing nothing"
+else
+    no "register refuses a wrapped lane, naming its major and the chain's end, writing nothing" "$error"
+fi
+if error="$(reg mid 2>&1)" || [[ "$error" != *"@mid was wrapped into @new"*"register @new instead"* ]] ||
+    [[ -e "$reg_dir/wrapped-session" ]]; then
+    no "register refuses a lane wrapped directly into its major" "$error"
+else
+    ok "register refuses a lane wrapped directly into its major"
+fi
+if error="$(lm set-lane-for /proj/old @old 2>&1)" ||
+    [[ "$error" != *"@old was wrapped into @mid"*"point it at @new instead"*"unwrap old"* ]] || ! unchanged; then
+    no "set-lane-for refuses a wrapped lane with lanes.json unchanged" "$error"
+else
+    ok "set-lane-for refuses a wrapped lane with lanes.json unchanged"
+fi
+if lm set-lane-for /proj/old new && [[ "$(lm lane-for /proj/old)" == new ]]; then
+    ok "set-lane-for accepts the resolved lane"
+else
+    no "set-lane-for accepts the resolved lane"
+fi
+if reg new >/dev/null 2>&1 && [[ "$(<"$reg_dir/wrapped-session")" == new* ]]; then
+    ok "register accepts the resolved lane"
+else
+    no "register accepts the resolved lane"
+fi
+printf 'old\t1\n' > "$root/agents/new/wrapped"
+if error="$(reg mid 2>&1)" || [[ "$error" != *"cycle"* ]]; then
+    no "register refuses a lane on a cyclic chain" "$error"
+else
+    ok "register refuses a lane on a cyclic chain"
+fi
+mkdir -p "$root/agents/newest"
+printf 'newest\t1\n' > "$root/agents/new/wrapped"
+if [[ "$(CLAUDE_CODE_SESSION_ID=wrapped-session lm registration)" == new ]]; then
+    ok "wrapping a lane leaves an existing registration alone"
+else
+    no "wrapping a lane leaves an existing registration alone"
+fi
+lm unwrap old
+lm unwrap new
+if reg old --dir /proj/old >/dev/null 2>&1 && [[ "$(lm lane-for /proj/old)" == old ]] &&
+    lm set-lane-for /proj/other old && [[ "$(lm lane-for /proj/other)" == old ]]; then
+    ok "after unwrap, register and set-lane-for accept the lane"
+else
+    no "after unwrap, register and set-lane-for accept the lane"
+fi
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

@@ -169,11 +169,12 @@
 # same write with no session (an operator re-pointing a directory after a
 # rename), and writes nothing to the session registry. Its lane accepts a
 # leading @, must be a local lane name (`lane:host`, `all` and `noreply`
-# are refused) and need not exist yet; clearing an entry is not supported.
-# Both writers refuse a relative path; all three treat a trailing slash as
-# not part of the key ("/a/b/" and "/a/b" are the same entry; "/" stays
-# "/") and resolve no symlinks. This is the only code that touches that file: callers
-# that want the mapping go through these verbs, never a direct Read/Write
+# are refused, as is a wrapped lane: see `register` below) and need not
+# exist yet; clearing an entry is not supported. Both writers refuse a
+# relative path; all three treat a trailing slash as not part of the key
+# ("/a/b/" and "/a/b" are the same entry; "/" stays "/") and resolve no
+# symlinks. This is the only code that touches that file: callers that
+# want the mapping go through these verbs, never a direct Read/Write
 # of the JSON, so a lock and an atomic rename -- not "last writer wins" --
 # settle two sessions registering a directory at nearly the same moment.
 #
@@ -251,6 +252,16 @@
 # the store's one-way sender (`send` without --from), and no mailbox may
 # answer to it. `register all` (or `@all`) is refused the same way: `@all`
 # is the broadcast address.
+#
+# `register <lane>` (any flags) is refused, before anything is written,
+# when <lane> has a wrap record: a retired name being claimed is almost
+# always a stale lane-for lookup, and the session should learn the new
+# name, not be redirected to it silently. The refusal names the immediate
+# major and the end of the chain to register instead:
+#   lane-mail: @a was wrapped into @b (<local time>); register @c instead, or run 'lane-mail.sh unwrap a' first
+# `set-lane-for` refuses a wrapped lane the same way ("point it at @c
+# instead"), so a directory is never pointed at a retired name. A lane
+# wrapped after it was registered keeps its registration.
 
 set -euo pipefail
 
@@ -473,6 +484,27 @@ wrap_lane() (
         printf 'lane-mail: @%s wrap changed: @%s -> @%s\n' "$lane" "$old_into" "$into" >&2
     fi
 )
+
+# Prints one refusal line and returns 1 when lane $1 has a wrap record,
+# naming its immediate major and the end of its chain; $2 is the verb's
+# advice ("register", "point it at") placed before the resolved lane.
+# Returns 0 when the lane is not wrapped. Reads only.
+refuse_wrapped() {
+    local lane="$1" advice="$2" wrap_into wrap_time resolved
+    local -a wrapped_lanes=()
+    local -A link_into=() link_time=() link_end=()
+    read_wrap "$lane" || return 0
+    load_wraps
+    # A record that vanished between the two reads still names its major.
+    link_into[$lane]="${link_into[$lane]:-$wrap_into}"
+    resolve_wrap "$lane" || {
+        echo "lane-mail: @$lane was wrapped into @$wrap_into, and the wrapped records contain a cycle; run 'lane-mail.sh unwrap $lane' first" >&2
+        return 1
+    }
+    printf "lane-mail: @%s was wrapped into @%s (%(%Y-%m-%d %H:%M)T); %s @%s instead, or run 'lane-mail.sh unwrap %s' first\n" \
+        "$lane" "$wrap_into" "$wrap_time" "$advice" "$resolved" "$lane" >&2
+    return 1
+}
 
 # Sets (or, with an empty $2, clears) the world of existing local lane $1
 # under the metadata lock. See `set-world` in the header.
@@ -986,6 +1018,9 @@ case "$cmd" in
             echo "lane-mail: --dir must be an absolute path (got '$dir')" >&2
             exit 2
         fi
+        # A retired name being claimed is almost always a stale lookup;
+        # the session should learn the new name (see the header).
+        refuse_wrapped "$lane" register || exit 2
         sid="$(lane_mail_session_id)"
         if [[ -z "$sid" ]]; then
             echo "lane-mail: neither CLAUDE_CODE_SESSION_ID nor ANTIGRAVITY_CONVERSATION_ID is set; run from inside a Claude Code or agy session" >&2
@@ -1037,6 +1072,7 @@ case "$cmd" in
             echo "lane-mail: '$lane' is reserved and cannot be a directory's lane" >&2
             exit 2
         fi
+        refuse_wrapped "$lane" "point it at" || exit 2
         lanes_json_set "$dir" "$lane" || exit $?
         ;;
     set-world)
