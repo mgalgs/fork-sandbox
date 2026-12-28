@@ -46,6 +46,8 @@ check "hooks: the record dir is gone after the reap" "0" \
     "$(find "$HK_STATE/hooks/run" -mindepth 1 -maxdepth 1 | wc -l)"
 check "hooks: the log is kept under hooks/logs" "hook says hi" \
     "$(cat "$HK_STATE"/hooks/logs/*-on-target-aaaaaaaa-*.log)"
+check "hooks: a failed hook's log is also kept under hooks/logs/failed" "hook says hi" \
+    "$(cat "$HK_STATE"/hooks/logs/failed/*-on-target-aaaaaaaa-*.log)"
 
 printf '#!/usr/bin/env bash\nsleep 20\n' > "$HK_DIR/on-target"
 out="$(FORK_SANDBOX_HOOK_TIMEOUT=1 hk_call pm_hook_fire on-target "$HK_TID" 2>&1)"
@@ -60,7 +62,10 @@ for hk_f in on-target.b on-target on-target.a; do
 done
 printf '#!/usr/bin/env bash\nexit 0\n' > "$HK_DIR/on-targetx"; chmod +x "$HK_DIR/on-targetx"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$HK_DIR/on-target.off"
+hk_failed_before="$(find "$HK_STATE/hooks/logs/failed" -type f | wc -l)"
 out="$(hk_call pm_hook_fire on-target "$HK_TID" 2>&1)"
+check "hooks: a hook that exits 0 adds nothing to hooks/logs/failed" "$hk_failed_before" \
+    "$(find "$HK_STATE/hooks/logs/failed" -type f | wc -l)"
 check "hooks: on-<event> and on-<event>.* fire in name order, one line each" \
     "pm hook thread=aaaaaaaa hook=on-target file=on-target exit=0
 pm hook thread=aaaaaaaa hook=on-target file=on-target.a exit=0
@@ -102,11 +107,21 @@ check "hooks: a dead pid with no exit is reaped as lost" \
 check "hooks: the lost record's log is kept" "yes" \
     "$([[ -e "$HK_STATE/hooks/logs/1-on-quiescent-aaaaaaaa-1.log" ]] && echo yes || echo no)"
 
-# The log directory keeps the newest 100.
+check "hooks: a lost hook's log is also kept under hooks/logs/failed" "yes" \
+    "$([[ -e "$HK_STATE/hooks/logs/failed/1-on-quiescent-aaaaaaaa-1.log" ]] && echo yes || echo no)"
+
+# The log directory keeps the newest 100; failed/ survives that rotation.
+hk_failed_before="$(find "$HK_STATE/hooks/logs/failed" -type f | wc -l)"
 for (( hk_i = 0; hk_i < 105; hk_i++ )); do : > "$HK_STATE/hooks/logs/old-$hk_i.log"; done
 hk_call pm_hook_reap >/dev/null 2>&1
 check "hooks: hooks/logs keeps the newest 100 files" "100" \
-    "$(find "$HK_STATE/hooks/logs" -type f | wc -l)"
+    "$(find "$HK_STATE/hooks/logs" -maxdepth 1 -type f | wc -l)"
+check "hooks: the main rotation leaves hooks/logs/failed alone" "$hk_failed_before" \
+    "$(find "$HK_STATE/hooks/logs/failed" -type f | wc -l)"
+for (( hk_i = 0; hk_i < 205; hk_i++ )); do : > "$HK_STATE/hooks/logs/failed/old-$hk_i.log"; done
+hk_call pm_hook_reap >/dev/null 2>&1
+check "hooks: hooks/logs/failed keeps the newest 200 files" "200" \
+    "$(find "$HK_STATE/hooks/logs/failed" -type f | wc -l)"
 
 # ============================================================
 printf '\n== hooks: on-target and on-quiescent are detected, once per change ==\n'

@@ -2139,7 +2139,10 @@ the hook finishes, `exit` (the timeout-wrapped exit status). At the start
 of every pass the postmaster reaps records: it emits the event line, moves
 the log to `hooks/logs/<id>.log`, and deletes the record directory. A
 record with no `exit` whose process is gone is reaped as `exit=lost`.
-`hooks/logs/` keeps the newest 100 files. Both live under the router
+`hooks/logs/` keeps the newest 100 files. A hook that did not exit 0
+(any `exit=` other than `0`) also has its log linked into
+`hooks/logs/failed/`, which keeps its own newest 200, so a failure's
+output outlives the main set's rotation. Both live under the router
 state tree (see "Router state").
 
 The event line is `pm hook thread=<short8> hook=<event> file=<basename>
@@ -3070,6 +3073,7 @@ own thread scans never see it:
 | `hook-marks/quiescent/<thread-id>` | `<count> <1|0>`: the message count and flag state the last `on-quiescent` pass saw, written before the hook fires (a count alone is an older marker; see "Hooks") |
 | `hooks/run/<id>/` | one hook launch in flight: `event`, `thread`, `file`, the wrapper pid with its pid-namespace and boot identity, `log`, and `exit` once finished. Reaped at the start of the next pass |
 | `hooks/logs/<id>.log` | a reaped hook's stdout and stderr, and a wake gate's (`<time>-wake-when-<thread>-<agent>-<n>.log`); the newest 100 are kept |
+| `hooks/logs/failed/<id>.log` | a second link to the log of a reaped hook whose `exit=` was not `0`; the newest 200 are kept, apart from the main set's rotation |
 | `wake-threads/<run-id>.message-ids` | the Message-ID of every message in that wake's thread snapshot, one per line, listed just before the render and written only beside a snapshot that was; outside the mounted dir. A pending message on the list is not followed up (rule 4) |
 | `wake-deferred/<thread-id>` | one `<agent> <message-id> <due> <attempt>` line per seat whose spawn its `wake-when` gate deferred: `<due>` is the epoch second its next timed re-gate falls due, `<attempt>` the timed re-gates run so far (a two-field line from before these fields reads as due now, attempt 0); cleared per seat when it spawns or its gate skips (exit 3), kept once its attempts are spent — see rule 5 |
 | `budget-reserved/<thread-id>` | the same shape, for a seat the budget reserve refused — see rule 3 |

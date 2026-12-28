@@ -3775,12 +3775,22 @@ pm_hook_reap() {
         else
             : > "$logs/$id.log"
         fi
+        # A busy postmaster rotates the newest-100 set in minutes, so a
+        # failure's log also goes to failed/, which rotates on its own.
+        if [[ "$rc" != 0 ]] && mkdir -p -- "$logs/failed"; then
+            ln -f -- "$logs/$id.log" "$logs/failed/$id.log" 2>/dev/null \
+                || cp -- "$logs/$id.log" "$logs/failed/$id.log" 2>/dev/null || true
+        fi
         rm -rf -- "$rec"
     done
     [[ -d "$logs" ]] || return 0
     while IFS= read -r f; do
         rm -f -- "${logs:?}/$f"
     done < <(find "$logs" -maxdepth 1 -type f -printf '%T@ %f\n' | sort -rn | tail -n +101 | cut -d' ' -f2-)
+    [[ -d "$logs/failed" ]] || return 0
+    while IFS= read -r f; do
+        rm -f -- "${logs:?}/failed/$f"
+    done < <(find "$logs/failed" -maxdepth 1 -type f -printf '%T@ %f\n' | sort -rn | tail -n +201 | cut -d' ' -f2-)
 }
 
 # ---- handoff generation ----
