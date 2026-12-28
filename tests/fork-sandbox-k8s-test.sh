@@ -10427,14 +10427,26 @@ case " $* " in
                 exit 1 ;;
         esac
         exit 0 ;;
-    *" get job "*"--ignore-not-found -o name"*)
-        # The probe-only Job existence check (k8s_probe_find_job):
-        # K8S_STUB_JOB_GET_RC simulates the API failing this call;
-        # K8S_STUB_JOB_EXISTS=1 answers "still exists", anything else
-        # answers "" (kubectl's own --ignore-not-found behavior for a
-        # missing Job).
+    *" get job "*"--ignore-not-found -o jsonpath="*)
+        # The probe-only Job existence and state check
+        # (k8s_probe_find_job): K8S_STUB_JOB_GET_RC simulates the API
+        # failing this call; K8S_STUB_JOB_EXISTS=1 answers "still exists",
+        # anything else answers "" (kubectl's own --ignore-not-found
+        # behavior for a missing Job). K8S_STUB_JOB_ONLY_NAME, when set,
+        # makes only that Job name exist (safe vs legacy name).
+        # K8S_STUB_JOB_CONDITIONS is the rendered condition list, e.g.
+        # "Failed=True" or "Suspended=False Complete=True", printed as
+        # the jsonpath template would: " <type>=<status>" per condition.
         [[ -n "${K8S_STUB_JOB_GET_RC:-}" ]] && exit "$K8S_STUB_JOB_GET_RC"
-        [[ "${K8S_STUB_JOB_EXISTS:-}" == 1 ]] && printf 'job.batch/stub-job\n'
+        [[ "${K8S_STUB_JOB_EXISTS:-}" == 1 ]] || exit 0
+        stub_job="${*#* get job }"; stub_job="${stub_job%% *}"
+        if [[ -n "${K8S_STUB_JOB_ONLY_NAME:-}" && "$stub_job" != "$K8S_STUB_JOB_ONLY_NAME" ]]; then
+            exit 0
+        fi
+        printf '%s' "$stub_job"
+        for stub_cond in ${K8S_STUB_JOB_CONDITIONS:-}; do
+            printf ' %s' "$stub_cond"
+        done
         exit 0 ;;
     *" get pod "*)
         if [[ " $* " == *" -o json "* ]]; then
@@ -10774,6 +10786,62 @@ fi
 check "an API-confirmed absent pod has a fixed status description" Unavailable \
     "$(jq -r '.pod_reason' "$wait9_rd/terminal-status.json" 2>/dev/null)"
 
+# 9a. --probe: no pod, and the Job has already finished (a Failed or
+# Complete condition with status True) -- its pod was garbage-collected,
+# nothing will run for it again: terminal (exit 2), on the same path as
+# "no Job", for the safe name and for a run submitted under the legacy
+# name. A Job whose only conditions are False, or that has none, is still
+# being replaced or scheduled: exit 1.
+waitstub_probe_finished() {
+    # $1 = label, $2 = expected rc, $3 = branch, $4 = conditions,
+    # $5 = the only Job name that exists ("" = any)
+    local label="$1" want="$2" branch="$3" conds="$4" only="$5"
+    local log out err rd rc=0
+    log="$(newdir)/kubectl.log"; out="$(newdir)/out.txt"; err="$(newdir)/err.txt"
+    rd="$(newdir)"
+    tmpdirs+=("$(dirname "$log")" "$(dirname "$out")" "$(dirname "$err")" "$rd")
+    K8S_STUB_JOB_EXISTS=1 K8S_STUB_JOB_CONDITIONS="$conds" K8S_STUB_JOB_ONLY_NAME="$only" \
+        waitstub_wait_nopod "$log" "$out" "$err" \
+        --branch "$branch" --timeout 5 --probe --run-dir "$rd" || rc=$?
+    if (( want == 2 )); then
+        if (( rc == 2 )) && grep -q 'no pod found for branch' "$err" \
+            && grep -q 'job has already finished' "$err" \
+            && [[ "$(jq -r '.pod_reason' "$rd/terminal-status.json" 2>/dev/null)" == Unavailable ]] \
+            && grep -q -- '--request-timeout=5s' <(grep ' get job ' "$log"); then
+            ok "$label"
+        else
+            no "$label" "rc=$rc err=$(cat "$err") log=$(cat "$log")"
+        fi
+    else
+        if (( rc == 1 )) && [[ ! -s "$err" ]] && [[ ! -e "$rd/terminal-status.json" ]]; then
+            ok "$label"
+        else
+            no "$label" "rc=$rc err=$(cat "$err")"
+        fi
+    fi
+}
+waitstub_probe_finished "--probe: no pod and a Failed=True Job is terminal (exit 2)" \
+    2 fs-k8s-test-wait-probe-job-failed "Failed=True" ""
+waitstub_probe_finished "--probe: no pod and a Complete=True Job is terminal (exit 2)" \
+    2 fs-k8s-test-wait-probe-job-complete "Suspended=False Complete=True" ""
+waitstub_probe_finished "--probe: no pod and a Job with only False conditions exits 1" \
+    1 fs-k8s-test-wait-probe-job-false "Failed=False Complete=False" ""
+waitstub_probe_finished "--probe: no pod and a Job with no conditions exits 1" \
+    1 fs-k8s-test-wait-probe-job-noconds "" ""
+# A branch with a '/' gets a digested safe name, so its legacy name
+# differs: only the legacy Job exists, and the probe still finds it and
+# reads its state.
+wait_legacy_branch="fs-k8s-test/wait-probe-legacy"
+wait_legacy_job="$(k8s_legacy_safe_name fork-sandbox-agent "$wait_legacy_branch")"
+check "the legacy-name probe test's branch really has two names" "true" \
+    "$([[ "$wait_legacy_job" != "$(k8s_safe_name fork-sandbox-agent "$wait_legacy_branch")" ]] && echo true || echo false)"
+waitstub_probe_finished "--probe: no pod and a Failed=True legacy-name Job is terminal (exit 2)" \
+    2 "$wait_legacy_branch" "Failed=True" "$wait_legacy_job"
+waitstub_probe_finished "--probe: no pod and a Complete=True legacy-name Job is terminal (exit 2)" \
+    2 "$wait_legacy_branch" "Complete=True" "$wait_legacy_job"
+waitstub_probe_finished "--probe: no pod and an unfinished legacy-name Job exits 1" \
+    1 "$wait_legacy_branch" "" "$wait_legacy_job"
+
 # 10. --probe: the Job lookup itself cannot reach the cluster -- exit 4,
 # same as the pod lookup failing.
 wait_log10="$(newdir)/kubectl.log"; wait_out10="$(newdir)/out10.txt"; wait_err10="$(newdir)/err10.txt"
@@ -10995,7 +11063,7 @@ case " $* " in
     *" get pod -l job-name="*)
         [[ -n "${K8S_STUB_POD_NAME:-}" ]] && printf '%s\n' "$K8S_STUB_POD_NAME"
         exit 0 ;;
-    *" get job "*"--ignore-not-found -o name"*)
+    *" get job "*"--ignore-not-found -o jsonpath="*)
         exit 0 ;;
     *" get pod "*)
         printf '%s' "${K8S_STUB_POD_PHASE:-Running}"
