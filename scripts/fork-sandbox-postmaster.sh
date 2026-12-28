@@ -4565,13 +4565,13 @@ pm_review_history_refs() {
 # Per-pass state of pm_review_history_refs: the cached list per thread with
 # its key and the shas it found missing, the (thread, ref) pairs already
 # reported missing, and pm_fleet_member's answers.
-declare -gA PM_RH_CACHE_KEY=() PM_RH_CACHE_VAL=() PM_RH_CACHE_MISS=() PM_RH_CACHE_UNPINNED=() PM_RH_MISSING_SENT=() PM_FLEET_MEMBER=()
+declare -gA PM_RH_CACHE_KEY=() PM_RH_CACHE_VAL=() PM_RH_CACHE_MISS=() PM_RH_CACHE_UNPINNED=() PM_RH_MISSING_SENT=() PM_FLEET_MEMBER=() PM_VIA_TO=()
 declare -g PM_FLEET_SET=
 
 # Drops that state; called at the start of every deliver pass, so a pass
 # never reuses an answer (or suppresses an event) from the one before.
 pm_review_history_reset() {
-    PM_RH_CACHE_KEY=() PM_RH_CACHE_VAL=() PM_RH_CACHE_MISS=() PM_RH_CACHE_UNPINNED=() PM_RH_MISSING_SENT=() PM_FLEET_MEMBER=()
+    PM_RH_CACHE_KEY=() PM_RH_CACHE_VAL=() PM_RH_CACHE_MISS=() PM_RH_CACHE_UNPINNED=() PM_RH_MISSING_SENT=() PM_FLEET_MEMBER=() PM_VIA_TO=()
     PM_FLEET_SET=""
 }
 
@@ -5267,15 +5267,27 @@ pm_deliver_live() {
 # routing it: a follow-up wake for a message that was only ever Cc'd
 # correctly still ledgers as cc since the source of truth is the message
 # itself, not the caller's path to it.
+# Sets variable $1. The expanded To: list is cached per message for the
+# pass (PM_VIA_TO, see pm_review_history_reset), so the seats of one
+# message share one fleet expansion; call it directly, not in $(...),
+# or the cache is lost with the subshell.
 pm_wake_via() {
-    local mid="$1" agent="$2" f to name
-    f="$(pm_find_by_id "$mid" || true)"
-    [[ -n "$f" ]] || { printf 'to'; return 0; }
-    to="$(pm_header "$f" To)"
-    while IFS= read -r name; do
-        [[ "$name" == "$agent" ]] && { printf 'to'; return 0; }
-    done < <(pm_expand_to "$to")
-    printf 'cc'
+    local mid="$2" agent="$3" f names
+    if [[ -z "${PM_VIA_TO["$mid"]+set}" ]]; then
+        f="$(pm_find_by_id "$mid" || true)"
+        if [[ -z "$f" ]]; then
+            PM_VIA_TO["$mid"]="*"
+        else
+            names="$(pm_expand_to "$(pm_header "$f" To)")"
+            PM_VIA_TO["$mid"]=$'\n'"$names"$'\n'
+        fi
+    fi
+    names="${PM_VIA_TO["$mid"]}"
+    if [[ "$names" == "*" || "$names" == *$'\n'"$agent"$'\n'* ]]; then
+        printf -v "$1" '%s' to
+    else
+        printf -v "$1" '%s' cc
+    fi
 }
 
 # Runs a handler seat's wake: a deterministic, operator-authored script,
@@ -5319,7 +5331,7 @@ pm_exec_wake() {
 
     local run_id via
     run_id="$(pm_new_uuid)"
-    via="$(pm_wake_via "$mid" "$agent")"
+    pm_wake_via via "$mid" "$agent"
 
     local rendered
     rendered="$(mktemp "$MAIL_ROOT/.postmaster.handler.XXXXXX")"
@@ -6401,7 +6413,7 @@ pm_spawn_wake() {
     pm_rt_lap seq
 
     local via
-    via="$(pm_wake_via "$mid" "$agent")"
+    pm_wake_via via "$mid" "$agent"
     pm_rt_lap via
 
     # A `follow` seat woken on a new version of the series under review
