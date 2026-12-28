@@ -457,21 +457,37 @@ if set_world setw "" && [[ ! -e "$sw_file" && "$(<"$scratch/sw.err")" == *"setw-
 else
     no "set-world \"\" clears the world, and is silent when already clear" "$(<"$scratch/sw.err")"
 fi
-if set_world alpha north-2 && [[ "$(<"$world_file")" == north-2 ]]; then
-    ok "set-world accepts a registered lane"
+# A lane that is registered but has no mailbox directory yet.
+swr_sid="$sid-set-world-reg"; dir_sids+=("$swr_sid")
+CLAUDE_CODE_SESSION_ID="$swr_sid" "$sc" register setw-reg >/dev/null 2>&1
+rm -rf -- "$scratch/root/agents/setw-reg"
+if set_world setw-reg north && [[ "$(<"$scratch/root/agents/setw-reg/world")" == north ]]; then
+    ok "set-world accepts a registered lane with no mailbox, creating its world file"
 else
-    no "set-world accepts a registered lane" "$(<"$scratch/sw.err")"
+    no "set-world accepts a registered lane with no mailbox, creating its world file" "$(<"$scratch/sw.err")"
+fi
+if (( EUID != 0 )); then
+    printf 'south\n' > "$sw_file"
+    chmod 000 "$sw_file"
+    if set_world setw "" && [[ ! -e "$sw_file" && "$(<"$scratch/sw.err")" == *"-> (none)"* ]]; then
+        ok "set-world \"\" removes an unreadable world file"
+    else
+        no "set-world \"\" removes an unreadable world file" "$(<"$scratch/sw.err")"
+    fi
+    rm -f -- "$sw_file"
 fi
 for bad in "setw:host" all @all noreply "Bad" ""; do
-    if set_world "$bad" north || [[ -e "$scratch/root/agents/setw/world" ]]; then
-        no "set-world refuses lane '$bad' without writing"
+    if set_world "$bad" north || [[ -e "$scratch/root/agents/setw/world" ]] ||
+        [[ "$(<"$scratch/sw.err")" != "lane-mail: bad lane name '$bad'"* ]]; then
+        no "set-world refuses lane '$bad' without writing" "$(<"$scratch/sw.err")"
     else
         ok "set-world refuses lane '$bad' without writing"
     fi
 done
 for invalid in North "north east" "$(printf 'a%.0s' {1..33})"; do
-    if set_world setw "$invalid" || [[ -e "$scratch/root/agents/setw/world" ]]; then
-        no "set-world refuses invalid world '$invalid' without writing"
+    if set_world setw "$invalid" || [[ -e "$scratch/root/agents/setw/world" ]] ||
+        [[ "$(<"$scratch/sw.err")" != "lane-mail: invalid world"* ]]; then
+        no "set-world refuses invalid world '$invalid' without writing" "$(<"$scratch/sw.err")"
     else
         ok "set-world refuses invalid world '$invalid' without writing"
     fi
@@ -486,7 +502,11 @@ if [[ ! -e "$sw_reg" ]]; then
 else
     no "set-world writes no session registration"
 fi
-if set_world setw; then no "set-world with one argument is a usage error"; else ok "set-world with one argument is a usage error"; fi
+if set_world setw || [[ "$(<"$scratch/sw.err")" != "Usage: lane-mail.sh set-world"* ]]; then
+    no "set-world with one argument is a usage error" "$(<"$scratch/sw.err")"
+else
+    ok "set-world with one argument is a usage error"
+fi
 
 printf '== lanes.json: register --dir (write path) ==\n'
 
@@ -717,7 +737,13 @@ for args in "relative/path x" "/tmp/lane-mail-test-proj/s3 x:host" "/tmp/lane-ma
             "/tmp/lane-mail-test-proj/s3 @noreply" "/tmp/lane-mail-test-proj/s3 Bad" "/tmp/lane-mail-test-proj/s3"; do
     # shellcheck disable=SC2086  # split the fixture into arguments
     out="$(slf $args 2>&1)"; rc=$?
-    if (( rc == 2 )) && [[ -n "$out" ]] && cmp -s -- "$slf_json" "$slf_json.bak"; then
+    case "$args" in
+        relative*) want="needs an absolute path" ;;
+        *" all"|*" @noreply") want="is reserved" ;;
+        *" "*) want="bad lane name" ;;
+        *) want="Usage: lane-mail.sh set-lane-for" ;;
+    esac
+    if (( rc == 2 )) && [[ "$out" == *"$want"* ]] && cmp -s -- "$slf_json" "$slf_json.bak"; then
         ok "set-lane-for refuses '$args' with lanes.json unchanged"
     else
         no "set-lane-for refuses '$args' with lanes.json unchanged" "rc=$rc: $out"

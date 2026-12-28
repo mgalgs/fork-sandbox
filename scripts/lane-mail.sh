@@ -92,8 +92,10 @@
 # allowed; a cycle, a self-wrap, or a wrap that would put two different
 # recorded worlds on one chain is refused -- every chain through <lane>,
 # from its first lane to its end, is checked, not just the new pair. The
-# check runs at wrap time only: re-registering a chained lane into
-# another world later is not refused. The record is <root>/agents/<lane>/wrapped, with the
+# check runs at wrap time only: re-registering a chain's unwrapped end
+# into another world later is not refused (a wrapped lane cannot be
+# registered; see `register` below), and `set-world` can still change any
+# lane's world, wrapped or not. The record is <root>/agents/<lane>/wrapped, with the
 # major and the wrap time (epoch seconds) separated by a tab. Repeating the
 # same link keeps its time; changing the major records a fresh time and
 # prints a note on stderr. `unwrap <lane>` removes the link if present.
@@ -260,8 +262,11 @@
 # major and the end of the chain to register instead:
 #   lane-mail: @a was wrapped into @b (<local time>); register @c instead, or run 'lane-mail.sh unwrap a' first
 # `set-lane-for` refuses a wrapped lane the same way ("point it at @c
-# instead"), so a directory is never pointed at a retired name. A lane
-# wrapped after it was registered keeps its registration.
+# instead"), so a directory is never pointed at a retired name. A wrap
+# record that exists but cannot be read refuses both too. Both re-check
+# under the lane metadata lock and hold it through their writes, so a wrap
+# made meanwhile is never overwritten by a stale claim. A lane wrapped
+# after it was registered keeps its registration.
 
 set -euo pipefail
 
@@ -488,12 +493,21 @@ wrap_lane() (
 # Prints one refusal line and returns 1 when lane $1 has a wrap record,
 # naming its immediate major and the end of its chain; $2 is the verb's
 # advice ("register", "point it at") placed before the resolved lane.
-# Returns 0 when the lane is not wrapped. Reads only.
+# Returns 0 when the lane is not wrapped; refuses (returns 1) when a
+# record exists but cannot be read. Reads only: a writer acting on the
+# answer holds the metadata lock across this check and its write, since
+# wrap_lane takes that lock too.
 refuse_wrapped() {
     local lane="$1" advice="$2" wrap_into wrap_time resolved
     local -a wrapped_lanes=()
     local -A link_into=() link_time=() link_end=()
-    read_wrap "$lane" || return 0
+    if ! read_wrap "$lane"; then
+        # Absent is not wrapped; a record that exists but cannot be read
+        # or parsed might be a wrap, so refuse rather than guess.
+        [[ -e "$LANE_MAIL_ROOT/agents/$lane/wrapped" || -L "$LANE_MAIL_ROOT/agents/$lane/wrapped" ]] || return 0
+        echo "lane-mail: cannot read @$lane's wrap record ($LANE_MAIL_ROOT/agents/$lane/wrapped), so cannot tell whether it was wrapped; fix or remove it ('lane-mail.sh unwrap $lane') first" >&2
+        return 1
+    fi
     load_wraps
     # A record that vanished between the two reads still names its major.
     link_into[$lane]="${link_into[$lane]:-$wrap_into}"
@@ -516,10 +530,11 @@ set_world_verb() (
         set_world "$lane" "$world"
         return
     fi
-    read_world "$lane"
-    [[ -n "$lane_world" ]] || return 0
-    rm -f -- "$LANE_MAIL_ROOT/agents/$lane/world"
-    printf 'lane-mail: @%s world changed: %s -> (none)\n' "$lane" "$lane_world" >&2
+    # Existence, not the value read: an unreadable file still holds a world.
+    [[ -e "$LANE_MAIL_ROOT/agents/$lane/world" || -L "$LANE_MAIL_ROOT/agents/$lane/world" ]] || return 0
+    read_world "$lane" 2>/dev/null
+    rm -f -- "$LANE_MAIL_ROOT/agents/$lane/world" || die "could not clear @$lane's world"
+    printf 'lane-mail: @%s world changed: %s -> (none)\n' "$lane" "${lane_world:-(unreadable)}" >&2
 )
 
 unwrap_lane() (
@@ -1039,10 +1054,11 @@ case "$cmd" in
         if (( ! have_world )) && [[ -n "${LANE_MAIL_WORLD_CMD:-}" ]]; then world_from_command; fi
         # First of the writes: a malformed lanes.json refuses before the
         # session is registered, so the refusal changes nothing.
+        # Held from here to exit: a wrap (which takes the same lock) cannot
+        # land between the final wrapped check and the writes it permits.
+        lock_lane_metadata || exit $?
+        refuse_wrapped "$lane" register || exit 2
         if (( have_dir )); then lanes_json_set "$dir" "$lane" || exit $?; fi
-        if (( have_about )) || [[ -n "$world" ]]; then
-            lock_lane_metadata || exit $?
-        fi
         mkdir -p "$LANES_DIR"
         lane_mail_reg_write "$LANES_DIR/$sid" "$lane" || die "could not write $LANES_DIR/$sid"
         echo "lane-mail: session ${sid:0:8}... registered as @$lane"
@@ -1072,6 +1088,10 @@ case "$cmd" in
             echo "lane-mail: '$lane' is reserved and cannot be a directory's lane" >&2
             exit 2
         fi
+        # Checked again under the metadata lock, held through the write,
+        # so a concurrent wrap cannot slip in between.
+        refuse_wrapped "$lane" "point it at" || exit 2
+        lock_lane_metadata || exit $?
         refuse_wrapped "$lane" "point it at" || exit 2
         lanes_json_set "$dir" "$lane" || exit $?
         ;;

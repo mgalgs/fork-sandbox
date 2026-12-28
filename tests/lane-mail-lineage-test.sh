@@ -227,15 +227,19 @@ if error="$(lm set-lane-for /proj/old @old 2>&1)" ||
 else
     ok "set-lane-for refuses a wrapped lane with lanes.json unchanged"
 fi
-if lm set-lane-for /proj/old new && [[ "$(lm lane-for /proj/old)" == new ]]; then
-    ok "set-lane-for accepts the resolved lane"
+# Each acceptance is paired with the refusal just before it, so it fails
+# on a script that refuses nothing (or everything).
+if ! lm set-lane-for /proj/old mid 2>/dev/null && unchanged &&
+    lm set-lane-for /proj/old new && [[ "$(lm lane-for /proj/old)" == new ]]; then
+    ok "set-lane-for refuses a mid-chain lane and accepts the resolved one"
 else
-    no "set-lane-for accepts the resolved lane"
+    no "set-lane-for refuses a mid-chain lane and accepts the resolved one"
 fi
-if reg new >/dev/null 2>&1 && [[ "$(<"$reg_dir/wrapped-session")" == new* ]]; then
-    ok "register accepts the resolved lane"
+if ! reg old >/dev/null 2>&1 && [[ ! -e "$reg_dir/wrapped-session" ]] &&
+    reg new >/dev/null 2>&1 && [[ "$(<"$reg_dir/wrapped-session")" == new* ]]; then
+    ok "register refuses the wrapped lane and accepts the resolved one"
 else
-    no "register accepts the resolved lane"
+    no "register refuses the wrapped lane and accepts the resolved one"
 fi
 printf 'old\t1\n' > "$root/agents/new/wrapped"
 if error="$(reg mid 2>&1)" || [[ "$error" != *"cycle"* ]]; then
@@ -245,18 +249,80 @@ else
 fi
 mkdir -p "$root/agents/newest"
 printf 'newest\t1\n' > "$root/agents/new/wrapped"
-if [[ "$(CLAUDE_CODE_SESSION_ID=wrapped-session lm registration)" == new ]]; then
-    ok "wrapping a lane leaves an existing registration alone"
+if [[ "$(CLAUDE_CODE_SESSION_ID=wrapped-session lm registration)" == new ]] &&
+    error="$(CLAUDE_CODE_SESSION_ID=other-session lm register new 2>&1)"; then
+    no "wrapping a lane leaves an existing registration alone, refusing only new claims" "$error"
+elif [[ "$(CLAUDE_CODE_SESSION_ID=wrapped-session lm registration)" == new &&
+        "$error" == *"register @newest instead"* && ! -e "$reg_dir/other-session" ]]; then
+    ok "wrapping a lane leaves an existing registration alone, refusing only new claims"
 else
-    no "wrapping a lane leaves an existing registration alone"
+    no "wrapping a lane leaves an existing registration alone, refusing only new claims" "$error"
 fi
-lm unwrap old
 lm unwrap new
-if reg old --dir /proj/old >/dev/null 2>&1 && [[ "$(lm lane-for /proj/old)" == old ]] &&
+if ! reg old --dir /proj/old >/dev/null 2>&1 && [[ "$(lm lane-for /proj/old)" == new ]] &&
+    ! lm set-lane-for /proj/other old 2>/dev/null && lm unwrap old &&
+    reg old --dir /proj/old >/dev/null 2>&1 && [[ "$(lm lane-for /proj/old)" == old ]] &&
     lm set-lane-for /proj/other old && [[ "$(lm lane-for /proj/other)" == old ]]; then
-    ok "after unwrap, register and set-lane-for accept the lane"
+    ok "register and set-lane-for refuse a wrapped lane until unwrap, then accept it"
 else
-    no "after unwrap, register and set-lane-for accept the lane"
+    no "register and set-lane-for refuse a wrapped lane until unwrap, then accept it"
+fi
+
+printf '== a wrap racing a claim, and an unreadable wrap record ==\n'
+# Hold the metadata lock, start a claim of @racer (not yet wrapped, so it
+# passes any early check), wait until it blocks on the lock, wrap @racer,
+# then release: the claim must see the wrap and write nothing.
+mkdir -p "$root/agents/"{racer,winner}
+rm -f -- "$reg_dir/race-session"
+printf '{"/proj/race": "winner"}' > "$lanes_json"
+cp -- "$lanes_json" "$scratch/lanes.bak"
+race_claim() {
+    local label="$1" lock_fd pid i error
+    shift
+    exec {lock_fd}>>"$root/.lane-metadata.lock"
+    flock -x "$lock_fd"
+    CLAUDE_CODE_SESSION_ID=race-session "$scratch/scripts/lane-mail.sh" "$@" \
+        >/dev/null 2>"$scratch/race.err" {lock_fd}>&- &
+    pid=$!
+    for (( i = 0; i < 100; i++ )); do
+        pgrep -x -P "$pid" flock >/dev/null && break
+        sleep 0.05
+    done
+    printf 'winner\t1\n' > "$root/agents/racer/wrapped"
+    exec {lock_fd}>&-
+    if wait "$pid"; then
+        no "$label" "the claim succeeded"
+    else
+        error="$(<"$scratch/race.err")"
+        if [[ "$error" == *"@racer was wrapped into @winner"* && ! -e "$reg_dir/race-session" &&
+              ! -e "$root/agents/racer/about" && ! -e "$root/agents/racer/world" ]] &&
+            cmp -s -- "$lanes_json" "$scratch/lanes.bak"; then
+            ok "$label"
+        else
+            no "$label" "$error"
+        fi
+    fi
+    rm -f -- "$root/agents/racer/wrapped"
+}
+race_claim "register re-checks under the metadata lock, writing nothing after a racing wrap" \
+    register racer --dir /proj/race --about stale --world north
+race_claim "set-lane-for re-checks under the metadata lock, leaving lanes.json alone" \
+    set-lane-for /proj/race racer
+
+if (( EUID != 0 )); then
+    printf 'winner\t1\n' > "$root/agents/racer/wrapped"
+    chmod 000 "$root/agents/racer/wrapped"
+    if ! reg racer --dir /proj/race 2>"$scratch/race.err" >/dev/null &&
+        [[ "$(<"$scratch/race.err")" == *"cannot read @racer's wrap record"* ]] &&
+        [[ "$(CLAUDE_CODE_SESSION_ID=wrapped-session lm registration)" == old ]] &&
+        ! lm set-lane-for /proj/race racer 2>/dev/null &&
+        cmp -s -- "$lanes_json" "$scratch/lanes.bak"; then
+        ok "an unreadable wrap record refuses register and set-lane-for"
+    else
+        no "an unreadable wrap record refuses register and set-lane-for" "$(<"$scratch/race.err")"
+    fi
+    chmod 600 "$root/agents/racer/wrapped"
+    rm -f -- "$root/agents/racer/wrapped"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
