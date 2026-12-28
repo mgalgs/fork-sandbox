@@ -10439,7 +10439,7 @@ case " $* " in
         # the jsonpath template would: " <type>=<status>" per condition.
         [[ -n "${K8S_STUB_JOB_GET_RC:-}" ]] && exit "$K8S_STUB_JOB_GET_RC"
         [[ "${K8S_STUB_JOB_EXISTS:-}" == 1 ]] || exit 0
-        stub_job="${*#* get job }"; stub_job="${stub_job%% *}"
+        stub_job="$*"; stub_job="${stub_job#* get job }"; stub_job="${stub_job%% *}"
         if [[ -n "${K8S_STUB_JOB_ONLY_NAME:-}" && "$stub_job" != "$K8S_STUB_JOB_ONLY_NAME" ]]; then
             exit 0
         fi
