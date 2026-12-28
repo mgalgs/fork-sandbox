@@ -6,6 +6,8 @@
 #        lane-mail.sh registration
 #        lane-mail.sh unregister
 #        lane-mail.sh lane-for <abs-path>           (the directory->lane table)
+#        lane-mail.sh set-lane-for <abs-path> <lane>
+#        lane-mail.sh set-world <lane> <world>      ("" clears)
 #        lane-mail.sh send|reply|show|tree|list|inbox|seen [args...]
 #        lane-mail.sh send --to @lane:host ...     (another host, over ssh)
 #        lane-mail.sh send --to @all ...           (every lane on this host)
@@ -77,6 +79,12 @@
 # with neither source, registration leaves it alone silently. Changing a
 # recorded world prints the old and new values on stderr. `lanes --world
 # <w>` lists only lanes with that exact world. Worlds are per-host.
+# `set-world <lane> <world>` sets a lane's world with no session, as
+# `describe` sets a description: same validation, same note on a change,
+# silent when unchanged; "" clears it (a note names the world removed).
+# <lane> accepts a leading @; `lane:host`, `all` and `noreply` are refused,
+# and the lane must already be registered or have a mailbox here, so a
+# typo cannot create a mailbox nobody owns. It writes no registration.
 #
 # `wrap <lane> --into <major>` records that an existing local lane was
 # folded into another. Both names accept a leading @ and must name a
@@ -157,10 +165,15 @@
 # to a lane name. `register <lane> --dir <abs-path>` records that mapping
 # (the directory is given by the caller, since neither this script nor $PWD
 # reliably knows a session's primary working directory); `lane-for
-# <abs-path>` reads it back. Both treat a trailing slash as not part of the
-# key ("/a/b/" and "/a/b" are the same entry; "/" stays "/"), and neither
-# resolves symlinks. This is the only code that touches that file: callers
-# that want the mapping go through these two verbs, never a direct Read/Write
+# <abs-path>` reads it back. `set-lane-for <abs-path> <lane>` makes the
+# same write with no session (an operator re-pointing a directory after a
+# rename), and writes nothing to the session registry. Its lane accepts a
+# leading @, must be a local lane name (`lane:host`, `all` and `noreply`
+# are refused) and need not exist yet; clearing an entry is not supported.
+# Both writers refuse a relative path; all three treat a trailing slash as
+# not part of the key ("/a/b/" and "/a/b" are the same entry; "/" stays
+# "/") and resolve no symlinks. This is the only code that touches that file: callers
+# that want the mapping go through these verbs, never a direct Read/Write
 # of the JSON, so a lock and an atomic rename -- not "last writer wins" --
 # settle two sessions registering a directory at nearly the same moment.
 #
@@ -459,6 +472,22 @@ wrap_lane() (
     if [[ -n "$old_into" ]]; then
         printf 'lane-mail: @%s wrap changed: @%s -> @%s\n' "$lane" "$old_into" "$into" >&2
     fi
+)
+
+# Sets (or, with an empty $2, clears) the world of existing local lane $1
+# under the metadata lock. See `set-world` in the header.
+set_world_verb() (
+    local lane="$1" world="$2" lane_world
+    lock_lane_metadata || return
+    lane_exists "$lane" || die "@$lane is not a lane on this host"
+    if [[ -n "$world" ]]; then
+        set_world "$lane" "$world"
+        return
+    fi
+    read_world "$lane"
+    [[ -n "$lane_world" ]] || return 0
+    rm -f -- "$LANE_MAIL_ROOT/agents/$lane/world"
+    printf 'lane-mail: @%s world changed: %s -> (none)\n' "$lane" "$lane_world" >&2
 )
 
 unwrap_lane() (
@@ -992,6 +1021,33 @@ case "$cmd" in
     lane-for)
         (( $# == 2 )) || { echo 'Usage: lane-mail.sh lane-for <abs-path>' >&2; exit 2; }
         lanes_json_get "$2"
+        ;;
+    set-lane-for)
+        (( $# == 3 )) || { echo 'Usage: lane-mail.sh set-lane-for <abs-path> <lane>' >&2; exit 2; }
+        dir="$2" lane="${3#@}"
+        if [[ "$dir" != /* ]]; then
+            echo "lane-mail: set-lane-for needs an absolute path (got '$dir')" >&2
+            exit 2
+        fi
+        if [[ ! "$lane" =~ $LANE_MAIL_LANE_RE ]]; then
+            echo "lane-mail: bad lane name '$3' (want $LANE_MAIL_LANE_RE; only a local lane)" >&2
+            exit 2
+        fi
+        if [[ "$lane" == all || "$lane" == noreply ]]; then
+            echo "lane-mail: '$lane' is reserved and cannot be a directory's lane" >&2
+            exit 2
+        fi
+        lanes_json_set "$dir" "$lane" || exit $?
+        ;;
+    set-world)
+        (( $# == 3 )) || { echo 'Usage: lane-mail.sh set-world <lane> <world>   ("" clears)' >&2; exit 2; }
+        lane="${2#@}"
+        if ! valid_wrap_lane "$lane"; then
+            echo "lane-mail: bad lane name '$2' (want $LANE_MAIL_LANE_RE; only a local lane, not all or noreply)" >&2
+            exit 2
+        fi
+        if [[ -n "$3" ]]; then validate_world "$3" || exit $?; fi
+        set_world_verb "$lane" "$3"
         ;;
     registration)
         sid="$(lane_mail_session_id)"

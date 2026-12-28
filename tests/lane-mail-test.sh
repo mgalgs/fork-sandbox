@@ -421,6 +421,73 @@ else
     no "lanes --world retains only rows with the exact recorded world"
 fi
 
+printf '== set-world (no session) ==\n'
+
+sw_sid="$sid-set-world"; dir_sids+=("$sw_sid")
+sw_reg="/tmp/claude-$(id -u)/lane-mail-lanes/$sw_sid"
+sw_file="$scratch/root/agents/setw/world"
+set_world() { CLAUDE_CODE_SESSION_ID="$sw_sid" "$sc" set-world "$@" >"$scratch/sw.out" 2>"$scratch/sw.err"; }
+mkdir -p "$scratch/root/agents/setw"
+if set_world @setw north && [[ "$(<"$sw_file")" == north && ! -s "$scratch/sw.err" && ! -s "$scratch/sw.out" ]]; then
+    ok "set-world sets a mailbox lane's world silently, accepting a leading @"
+else
+    no "set-world sets a mailbox lane's world silently, accepting a leading @" "$(<"$scratch/sw.err")"
+fi
+if set_world setw north && [[ "$(<"$sw_file")" == north && ! -s "$scratch/sw.err" ]]; then
+    ok "set-world to the same world is silent"
+else
+    no "set-world to the same world is silent" "$(<"$scratch/sw.err")"
+fi
+if set_world setw setw-west && [[ "$(<"$sw_file")" == setw-west && "$(<"$scratch/sw.err")" == *"north -> setw-west"* ]] &&
+    [[ $(wc -l < "$scratch/sw.err") == 1 ]]; then
+    ok "set-world notes a changed world once"
+else
+    no "set-world notes a changed world once" "$(<"$scratch/sw.err")"
+fi
+if [[ "$(world_lanes --world setw-west | cut -f2)" == setw ]] &&
+    world_lanes | awk -F '\t' '$2 == "setw" && $5 == "setw-west" { f = 1 } END { exit !f }'; then
+    ok "a world set by set-world shows in lanes and lanes --world"
+else
+    no "a world set by set-world shows in lanes and lanes --world"
+fi
+if set_world setw "" && [[ ! -e "$sw_file" && "$(<"$scratch/sw.err")" == *"setw-west -> (none)"* ]] &&
+    set_world setw "" && [[ ! -s "$scratch/sw.err" ]] &&
+    [[ -z "$(world_lanes --world setw-west)" ]]; then
+    ok "set-world \"\" clears the world, and is silent when already clear"
+else
+    no "set-world \"\" clears the world, and is silent when already clear" "$(<"$scratch/sw.err")"
+fi
+if set_world alpha north-2 && [[ "$(<"$world_file")" == north-2 ]]; then
+    ok "set-world accepts a registered lane"
+else
+    no "set-world accepts a registered lane" "$(<"$scratch/sw.err")"
+fi
+for bad in "setw:host" all @all noreply "Bad" ""; do
+    if set_world "$bad" north || [[ -e "$scratch/root/agents/setw/world" ]]; then
+        no "set-world refuses lane '$bad' without writing"
+    else
+        ok "set-world refuses lane '$bad' without writing"
+    fi
+done
+for invalid in North "north east" "$(printf 'a%.0s' {1..33})"; do
+    if set_world setw "$invalid" || [[ -e "$scratch/root/agents/setw/world" ]]; then
+        no "set-world refuses invalid world '$invalid' without writing"
+    else
+        ok "set-world refuses invalid world '$invalid' without writing"
+    fi
+done
+if set_world typo-lane north || [[ -e "$scratch/root/agents/typo-lane" || "$(<"$scratch/sw.err")" != *"not a lane"* ]]; then
+    no "set-world refuses a lane that does not exist, creating no mailbox"
+else
+    ok "set-world refuses a lane that does not exist, creating no mailbox"
+fi
+if [[ ! -e "$sw_reg" ]]; then
+    ok "set-world writes no session registration"
+else
+    no "set-world writes no session registration"
+fi
+if set_world setw; then no "set-world with one argument is a usage error"; else ok "set-world with one argument is a usage error"; fi
+
 printf '== lanes.json: register --dir (write path) ==\n'
 
 lanes_home="$(mktemp -d)"
@@ -613,6 +680,59 @@ if (( rc != 0 )) && [[ -n "$out" ]]; then
     ok "lane-for on a malformed lanes.json is an error on stderr, non-zero"
 else
     no "lane-for on a malformed lanes.json is an error on stderr, non-zero" "rc=$rc: $out"
+fi
+
+printf '== lanes.json: set-lane-for (no session) ==\n'
+
+slf_home="$(mktemp -d)"
+dir_homes+=("$slf_home")
+slf_json="$slf_home/.local/state/fork-sandbox/lanes.json"
+slf_sid="$sid-set-lane-for"; dir_sids+=("$slf_sid")
+slf() { HOME="$slf_home" CLAUDE_CODE_SESSION_ID="$slf_sid" "$sc" set-lane-for "$@"; }
+out="$(slf /tmp/lane-mail-test-proj/s1 @not-yet-a-lane 2>&1)"; rc=$?
+if (( rc == 0 )) && [[ "$(json_value "$slf_json" /tmp/lane-mail-test-proj/s1)" == not-yet-a-lane ]]; then
+    ok "set-lane-for records a lane that does not exist yet, leading @ dropped"
+else
+    no "set-lane-for records a lane that does not exist yet, leading @ dropped" "rc=$rc: $out"
+fi
+slf /tmp/lane-mail-test-proj/s2/ second >/dev/null 2>&1
+got1="$(HOME="$slf_home" "$sc" lane-for /tmp/lane-mail-test-proj/s1 2>&1)"
+got2="$(HOME="$slf_home" "$sc" lane-for /tmp/lane-mail-test-proj/s2 2>&1)"
+got3="$(HOME="$slf_home" "$sc" lane-for /tmp/lane-mail-test-proj/s2/ 2>&1)"
+if [[ "$got1" == not-yet-a-lane && "$got2" == second && "$got3" == second ]] &&
+    ! grep -q '/s2/"' "$slf_json"; then
+    ok "set-lane-for round-trips through lane-for, trailing slash included, other entries intact"
+else
+    no "set-lane-for round-trips through lane-for, trailing slash included, other entries intact" "$got1 $got2 $got3"
+fi
+slf /tmp/lane-mail-test-proj/s1 renamed >/dev/null 2>&1
+if [[ "$(HOME="$slf_home" "$sc" lane-for /tmp/lane-mail-test-proj/s1)" == renamed &&
+      "$(HOME="$slf_home" "$sc" lane-for /tmp/lane-mail-test-proj/s2)" == second ]]; then
+    ok "set-lane-for re-points an existing directory"
+else
+    no "set-lane-for re-points an existing directory"
+fi
+cp -- "$slf_json" "$slf_json.bak"
+for args in "relative/path x" "/tmp/lane-mail-test-proj/s3 x:host" "/tmp/lane-mail-test-proj/s3 all" \
+            "/tmp/lane-mail-test-proj/s3 @noreply" "/tmp/lane-mail-test-proj/s3 Bad" "/tmp/lane-mail-test-proj/s3"; do
+    # shellcheck disable=SC2086  # split the fixture into arguments
+    out="$(slf $args 2>&1)"; rc=$?
+    if (( rc == 2 )) && [[ -n "$out" ]] && cmp -s -- "$slf_json" "$slf_json.bak"; then
+        ok "set-lane-for refuses '$args' with lanes.json unchanged"
+    else
+        no "set-lane-for refuses '$args' with lanes.json unchanged" "rc=$rc: $out"
+    fi
+done
+out="$(HOME="$malformed_home" "$sc" set-lane-for /tmp/lane-mail-test-proj/e x 2>&1)"; rc=$?
+if (( rc != 0 )) && cmp -s -- "$malformed_json" "$malformed_json.bak" && [[ "$out" == *lanes.json* ]]; then
+    ok "set-lane-for leaves a malformed lanes.json byte-identical"
+else
+    no "set-lane-for leaves a malformed lanes.json byte-identical" "rc=$rc: $out"
+fi
+if [[ ! -e "/tmp/claude-$(id -u)/lane-mail-lanes/$slf_sid" && ! -e "$scratch/root/agents/not-yet-a-lane" ]]; then
+    ok "set-lane-for writes no session registration and no mailbox"
+else
+    no "set-lane-for writes no session registration and no mailbox"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
