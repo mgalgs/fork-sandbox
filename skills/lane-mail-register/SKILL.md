@@ -34,6 +34,11 @@ has drifted to.
    It replaces any lane this session already held, and records `<lane>`
    as the one this directory uses next time.
 
+   If it refuses because the lane was wrapped (retired into another lane),
+   the refusal names the lane to register instead. Register that one, and
+   tell the user the old name was retired. If the user asked for the old
+   name, ask them before you run `unwrap`.
+
    If the lane has no description yet (the third column of
    `lane-mail.sh lanes`), ask the user what it owns, or infer it from
    context, and add `--about "<one line>"` (or run
