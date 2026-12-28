@@ -10437,14 +10437,24 @@ case " $* " in
         # K8S_STUB_JOB_CONDITIONS is the rendered condition list, e.g.
         # "Failed=True" or "Suspended=False Complete=True", printed as
         # the jsonpath template would: " <type>=<status>" per condition.
+        # K8S_STUB_JOB_OTHER_NAME names one Job answered differently from
+        # the rest: K8S_STUB_JOB_OTHER_RC fails the call for it alone,
+        # otherwise it exists with K8S_STUB_JOB_OTHER_CONDITIONS -- a
+        # legacy name that is another branch's live Job.
         [[ -n "${K8S_STUB_JOB_GET_RC:-}" ]] && exit "$K8S_STUB_JOB_GET_RC"
-        [[ "${K8S_STUB_JOB_EXISTS:-}" == 1 ]] || exit 0
         stub_job="$*"; stub_job="${stub_job#* get job }"; stub_job="${stub_job%% *}"
-        if [[ -n "${K8S_STUB_JOB_ONLY_NAME:-}" && "$stub_job" != "$K8S_STUB_JOB_ONLY_NAME" ]]; then
-            exit 0
+        stub_conds="${K8S_STUB_JOB_CONDITIONS:-}"
+        if [[ -n "${K8S_STUB_JOB_OTHER_NAME:-}" && "$stub_job" == "$K8S_STUB_JOB_OTHER_NAME" ]]; then
+            [[ -n "${K8S_STUB_JOB_OTHER_RC:-}" ]] && exit "$K8S_STUB_JOB_OTHER_RC"
+            stub_conds="${K8S_STUB_JOB_OTHER_CONDITIONS:-}"
+        else
+            [[ "${K8S_STUB_JOB_EXISTS:-}" == 1 ]] || exit 0
+            if [[ -n "${K8S_STUB_JOB_ONLY_NAME:-}" && "$stub_job" != "$K8S_STUB_JOB_ONLY_NAME" ]]; then
+                exit 0
+            fi
         fi
         printf '%s' "$stub_job"
-        for stub_cond in ${K8S_STUB_JOB_CONDITIONS:-}; do
+        for stub_cond in $stub_conds; do
             printf ' %s' "$stub_cond"
         done
         exit 0 ;;
@@ -10794,9 +10804,11 @@ check "an API-confirmed absent pod has a fixed status description" Unavailable \
 # being replaced or scheduled: exit 1.
 waitstub_probe_finished() {
     # $1 = label, $2 = expected rc, $3 = branch, $4 = conditions,
-    # $5 = the only Job name that exists ("" = any)
-    local label="$1" want="$2" branch="$3" conds="$4" only="$5"
+    # $5 = the only Job name that exists ("" = any), $6 = the Job name an
+    # exit-2 diagnostic must name (default: the branch's safe name)
+    local label="$1" want="$2" branch="$3" conds="$4" only="$5" named="${6-}"
     local log out err rd rc=0
+    [[ -n "$named" ]] || named="$(k8s_safe_name fork-sandbox-agent "$branch")"
     log="$(newdir)/kubectl.log"; out="$(newdir)/out.txt"; err="$(newdir)/err.txt"
     rd="$(newdir)"
     tmpdirs+=("$(dirname "$log")" "$(dirname "$out")" "$(dirname "$err")" "$rd")
@@ -10806,6 +10818,7 @@ waitstub_probe_finished() {
     if (( want == 2 )); then
         if (( rc == 2 )) && grep -q 'no pod found for branch' "$err" \
             && grep -q 'job has already finished' "$err" \
+            && grep -qF "(job $named)" "$err" \
             && [[ "$(jq -r '.pod_reason' "$rd/terminal-status.json" 2>/dev/null)" == Unavailable ]] \
             && grep -q -- '--request-timeout=5s' <(grep ' get job ' "$log"); then
             ok "$label"
@@ -10835,12 +10848,51 @@ wait_legacy_branch="fs-k8s-test/wait-probe-legacy"
 wait_legacy_job="$(k8s_legacy_safe_name fork-sandbox-agent "$wait_legacy_branch")"
 check "the legacy-name probe test's branch really has two names" "true" \
     "$([[ "$wait_legacy_job" != "$(k8s_safe_name fork-sandbox-agent "$wait_legacy_branch")" ]] && echo true || echo false)"
-waitstub_probe_finished "--probe: no pod and a Failed=True legacy-name Job is terminal (exit 2)" \
-    2 "$wait_legacy_branch" "Failed=True" "$wait_legacy_job"
-waitstub_probe_finished "--probe: no pod and a Complete=True legacy-name Job is terminal (exit 2)" \
-    2 "$wait_legacy_branch" "Complete=True" "$wait_legacy_job"
+waitstub_probe_finished "--probe: no pod and a Failed=True legacy-name Job is terminal (exit 2), naming the legacy Job" \
+    2 "$wait_legacy_branch" "Failed=True" "$wait_legacy_job" "$wait_legacy_job"
+waitstub_probe_finished "--probe: no pod and a Complete=True legacy-name Job is terminal (exit 2), naming the legacy Job" \
+    2 "$wait_legacy_branch" "Complete=True" "$wait_legacy_job" "$wait_legacy_job"
 waitstub_probe_finished "--probe: no pod and an unfinished legacy-name Job exits 1" \
     1 "$wait_legacy_branch" "" "$wait_legacy_job"
+waitstub_probe_finished "--probe: no pod, a finished safe-name Job and no legacy-name Job is terminal (exit 2)" \
+    2 "$wait_legacy_branch" "Failed=True" "$(k8s_safe_name fork-sandbox-agent "$wait_legacy_branch")"
+
+# 9b. --probe: the safe-name Job has finished, but the legacy name -- a
+# plain truncation -- is also the name of some other branch's Job. The
+# legacy name is checked before answering terminal, because a terminal
+# answer lets the retention sweep run rm, which deletes the legacy name
+# too: an unfinished Job there keeps the probe at exit 1, a failed lookup
+# of it is exit 4, and a finished one is still terminal.
+wait_collide_branch="fs-k8s-test-wait-probe-collide-$(printf 'x%.0s' {1..40})"
+wait_collide_legacy="$(k8s_legacy_safe_name fork-sandbox-agent "$wait_collide_branch")"
+check "the collision probe test's branch really has two names" "true" \
+    "$([[ "$wait_collide_legacy" != "$(k8s_safe_name fork-sandbox-agent "$wait_collide_branch")" ]] && echo true || echo false)"
+waitstub_probe_collide() {
+    # $1 = label, $2 = expected rc, $3 = the legacy-name Job's conditions,
+    # $4 = the legacy-name lookup's exit code ("" = it answers)
+    local label="$1" want="$2" other_conds="$3" other_rc="$4" log out err rc=0
+    log="$(newdir)/kubectl.log"; out="$(newdir)/out.txt"; err="$(newdir)/err.txt"
+    tmpdirs+=("$(dirname "$log")" "$(dirname "$out")" "$(dirname "$err")")
+    K8S_STUB_JOB_EXISTS=1 K8S_STUB_JOB_CONDITIONS="Failed=True" \
+    K8S_STUB_JOB_OTHER_NAME="$wait_collide_legacy" \
+    K8S_STUB_JOB_OTHER_CONDITIONS="$other_conds" K8S_STUB_JOB_OTHER_RC="$other_rc" \
+        waitstub_wait_nopod "$log" "$out" "$err" \
+        --branch "$wait_collide_branch" --timeout 5 --probe || rc=$?
+    if (( rc == want )) \
+        && grep -q -- "get job $wait_collide_legacy .*--request-timeout=5s" "$log"; then
+        ok "$label"
+    else
+        no "$label" "rc=$rc err=$(cat "$err") log=$(cat "$log")"
+    fi
+}
+waitstub_probe_collide "--probe: a finished Job whose legacy name is an unfinished Job exits 1" \
+    1 "" ""
+waitstub_probe_collide "--probe: a finished Job whose legacy name is a False-only Job exits 1" \
+    1 "Complete=False" ""
+waitstub_probe_collide "--probe: a finished Job whose legacy-name lookup fails exits 4" \
+    4 "" 1
+waitstub_probe_collide "--probe: a finished Job whose legacy name is also finished exits 2" \
+    2 "Complete=True" ""
 
 # 10. --probe: the Job lookup itself cannot reach the cluster -- exit 4,
 # same as the pod lookup failing.

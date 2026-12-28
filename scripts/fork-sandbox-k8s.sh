@@ -2997,31 +2997,57 @@ k8s_probe_find_pod() {
 # --probe-only Job existence and state check, safe name then legacy, one
 # kubectl call per name: prints "" when kubectl answered "no such Job"
 # (--ignore-not-found suppresses the NotFound error rather than failing the
-# call), "finished" when the Job exists and carries a Failed or Complete
-# condition with status True, or "active" when it exists without one, and
+# call), "finished <job-name>" when the Job exists and carries a Failed or
+# Complete condition with status True (<job-name> is the name that
+# matched, safe or legacy), or "active" when it exists without one, and
 # returns 0 -- or prints nothing and returns 1 on any kubectl failure. Used
 # by cmd_wait --probe to tell "the pod is simply gone (evicted, not yet
 # scheduled)" -- Job still active, not terminal -- apart from "the run is
 # over" -- the Job finished and its pod was garbage-collected, or no Job
 # either, both terminal.
 #
+# A finished safe-name Job does not end the search: the legacy name is a
+# plain truncation, so it can be the current name of a DIFFERENT, longer
+# or shorter branch's live Job, and a terminal answer here lets a caller
+# such as the retention sweep run "rm", which deletes the legacy name too.
+# So when the safe-name Job has finished and the legacy name differs, the
+# legacy name is looked up as well (the same second call an absent
+# safe-name Job already makes) and an unfinished Job there keeps the
+# answer "active".
+#
 # The jsonpath prints the object name (so a found Job is never an empty
 # answer, even with no status yet) followed by one " <type>=<status>" per
 # condition; the classification is done here rather than with a jsonpath
 # filter so a Job with no conditions still renders cleanly.
 k8s_probe_find_job() {
-    local safe_name="$1" legacy_name="$2" req_timeout="$3" job_state
+    local safe_name="$1" legacy_name="$2" req_timeout="$3" job_state legacy_state=""
     local jsonpath='{.metadata.name}{range .status.conditions[*]}{" "}{.type}={.status}{end}'
     job_state="$(kubectl get job "$safe_name" --ignore-not-found -o jsonpath="$jsonpath" \
         --request-timeout="${req_timeout}s" 2>/dev/null)" || return 1
-    if [[ -z "$job_state" && "$legacy_name" != "$safe_name" ]]; then
-        job_state="$(kubectl get job "$legacy_name" --ignore-not-found -o jsonpath="$jsonpath" \
+    if [[ "$legacy_name" != "$safe_name" ]] \
+        && { [[ -z "$job_state" ]] || k8s_probe_job_finished "$job_state"; }; then
+        legacy_state="$(kubectl get job "$legacy_name" --ignore-not-found -o jsonpath="$jsonpath" \
             --request-timeout="${req_timeout}s" 2>/dev/null)" || return 1
     fi
+    if [[ -z "$job_state" ]]; then
+        job_state="$legacy_state"
+    elif [[ -n "$legacy_state" ]] && ! k8s_probe_job_finished "$legacy_state"; then
+        job_state="$legacy_state"
+    fi
     [[ -n "$job_state" ]] || return 0
-    case " $job_state " in
-        *" Failed=True "*|*" Complete=True "*) printf 'finished' ;;
-        *) printf 'active' ;;
+    if k8s_probe_job_finished "$job_state"; then
+        printf 'finished %s' "${job_state%% *}"
+    else
+        printf 'active'
+    fi
+}
+
+# True when $1, one rendering of k8s_probe_find_job's jsonpath, carries a
+# Failed or Complete condition with status True.
+k8s_probe_job_finished() {
+    case " $1 " in
+        *" Failed=True "*|*" Complete=True "*) return 0 ;;
+        *) return 1 ;;
     esac
 }
 
@@ -11395,8 +11421,8 @@ cmd_wait() {
             # Terminal: no Job at all, or a Job that already finished
             # (Failed or Complete) whose pod has since been
             # garbage-collected -- nothing will ever run for it again.
-            if [[ "$job_state" == finished ]]; then
-                echo "Error: no pod found for branch '$branch' (job $safe_name), and the" >&2
+            if [[ "$job_state" == finished\ * ]]; then
+                echo "Error: no pod found for branch '$branch' (job ${job_state#finished }), and the" >&2
                 echo "job has already finished. Its pod has been garbage-collected." >&2
             else
                 echo "Error: no pod found for branch '$branch' (job $safe_name). It may" >&2
