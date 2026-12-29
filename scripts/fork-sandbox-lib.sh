@@ -1952,7 +1952,9 @@ fs_agy_cost() {
 # for the two shapes host-verified to be transient rather than the run's own
 # doing: a revoked/expired OAuth token (401, alongside a word naming the
 # cause -- a bare "401" is not enough, since a 429 usage-limit response also
-# carries a 4xx code this must never match) and a provider-side 5xx/overload.
+# carries a 4xx code this must never match, or claude's status-free "OAuth
+# session expired and could not be refreshed") and a provider-side
+# 5xx/overload.
 # A 429 is deliberately excluded: it is a usage cap, waiting a couple of
 # minutes does not lift it, and claude already retries it internally. Case-
 # insensitive throughout, since the provider's own casing is not a contract.
@@ -1979,6 +1981,13 @@ fs_leg_error_retryable() {
             *revoked*|*expired*|*oauth*|*authentication*|*"failed to authenticate"*)
                 return 0 ;;
         esac
+    fi
+    # claude's own wording when its 401 handler's refresh fails, with no
+    # status code in it: what a sandbox sees when the host refreshes the
+    # shared credential and the old access token dies before the sync
+    # loop has the new one.
+    if [[ "$low" == *"oauth session expired and could not be refreshed"* ]]; then
+        return 0
     fi
     if [[ "$low" =~ api\ error:\ 5[0-9][0-9] ]] \
         || [[ "$low" == *"internal server error"* ]] \
