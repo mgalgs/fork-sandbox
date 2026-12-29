@@ -9005,19 +9005,38 @@ pm_k8s_retention_pass() {
     local -a cands=() markers=() due_rids=() due_branches=()
     local -A leftover=()
     local -A harvested_mtime=()
-    # Every harvested record, not just live ones: no index covers these. The
-    # per-record work is fork-free; the harvest markers of every unreaped
-    # k8s run (each one younger than the retention window until it is due)
-    # are then stat'd together, a few processes per sweep, not one per run.
-    for f in "$RUNS"/*.env; do
-        [[ -e "$f" ]] || continue
-        rid="${f##*/}"; rid="${rid%.env}"
-        [[ "$rid" =~ $PM_WAKE_EXIT_ID_RE ]] || continue
-        [[ -e "$HARVESTED/$rid" && ! -e "$reaped/$rid" ]] || continue
-        fs_pm_env_read backend "$f" BACKEND
-        [[ "$backend" == k8s ]] || continue
-        cands+=("$f")
-        markers+=("$HARVESTED/$rid")
+    # Every harvested record, not just live ones: no index covers these.
+    # The store holds tens of thousands of records, nearly all reaped, so
+    # the unreaped ones come from one set difference of the two marker
+    # directories rather than a loop over every record. Their BACKEND (a
+    # few thousand, each re-read every sweep until it is due) and then the
+    # harvest markers of the k8s ones are read in batches, a few processes
+    # per sweep, not one bash read loop per record.
+    local -a unreaped=()
+    while IFS= read -r rid; do
+        [[ "$rid" =~ $PM_WAKE_EXIT_ID_RE && -e "$RUNS/$rid.env" ]] || continue
+        unreaped+=("$RUNS/$rid.env")
+    done < <(LC_ALL=C comm -23 \
+        <(find "$HARVESTED" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | LC_ALL=C sort) \
+        <(find "$reaped" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | LC_ALL=C sort))
+    # Prints each file whose LAST BACKEND= line says k8s, as fs_pm_env_read
+    # (last match wins) would read it. getline, not awk's own file loop:
+    # mawk and gawk both abort the whole chunk on one file that vanished
+    # mid-sweep, where getline just returns -1 for that file.
+    for (( i = 0; i < ${#unreaped[@]}; i += 500 )); do
+        while IFS= read -r f; do
+            rid="${f##*/}"; rid="${rid%.env}"
+            cands+=("$f")
+            markers+=("$HARVESTED/$rid")
+        done < <(awk 'BEGIN {
+            for (i = 1; i < ARGC; i++) {
+                v = ""
+                while ((getline l < ARGV[i]) > 0)
+                    if (index(l, "BACKEND=") == 1) v = substr(l, 9)
+                close(ARGV[i])
+                if (v == "k8s") print ARGV[i]
+            }
+        }' "${unreaped[@]:i:500}" 2>/dev/null || true)
     done
     # In chunks, so no argument list nears ARG_MAX. A marker that is gone or
     # unreadable prints nothing and is skipped, as its own stat failing was.
