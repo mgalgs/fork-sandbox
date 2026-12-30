@@ -24120,6 +24120,31 @@ else
         "$(cat "$ct_run_dir/summary.txt" 2>/dev/null)"
 fi
 
+# 1b. Re-collecting the same run dir: the pod's summary.txt is not copied
+# back over the host's, so the rewrite runs on its own earlier output and
+# must replace, not add to, the container lines.
+ct_oom_json="{$ct_spec,\"status\":{\"containerStatuses\":[{\"name\":\"leg\",\"state\":{\"terminated\":{\"reason\":\"OOMKilled\",\"exitCode\":137,\"finishedAt\":\"2026-01-01T00:00:00Z\"}}}]}}"
+ct_clean_json="{$ct_spec,\"status\":{\"containerStatuses\":[{\"name\":\"leg\",\"state\":{\"running\":{}}}]}}"
+ct_recollect() {
+    local pod_json="$1" pod_dir log
+    pod_dir="$(newdir)"; tmpdirs+=("$pod_dir")
+    log="$(newdir)/kubectl.log"; tmpdirs+=("$(dirname "$log")")
+    printf '== fork-sandbox summary ==\nbranch:    fs-k8s-test-ct-oom\nexit:      1\nfetched:   NO -- the work is in the clone only\n' \
+        > "$pod_dir/summary.txt"
+    K8S_STUB_POD_NAME="$ct_pod" K8S_STUB_RUN_COMPLETE=0 K8S_STUB_POD_SPEC="$pod_json" \
+        K8S_STUB_RUN_DIR_PULL_PATH="$ct_run_dir" K8S_STUB_RUN_DIR_PULL_SRC="$pod_dir" \
+        collectstub_collect "$log" "$ct_out" \
+        --branch fs-k8s-test-ct-oom --run-dir "$ct_run_dir" "$proj_dir" || true
+}
+ct_recollect "$ct_oom_json"
+check "a re-collect of the same run dir leaves one container line in summary.txt, not two" \
+    1 "$(grep -c '^container: leg ended OOMKilled' "$ct_run_dir/summary.txt" 2>/dev/null)"
+ct_recollect "$ct_clean_json"
+check "...and a re-collect that finds the pod clean drops the stale container line" \
+    0 "$(grep -c '^container:' "$ct_run_dir/summary.txt" 2>/dev/null)"
+check "...matching that collect's empty container_terminations" \
+    "[]" "$(jq -c .container_terminations "$ct_run_dir/summary.json" 2>/dev/null)"
+
 # 2. Only lastState.terminated (the current state is waiting), legacy shape.
 ct_collect last "{$ct_spec,\"status\":{\"containerStatuses\":[{\"name\":\"leg\",\"state\":{\"waiting\":{\"reason\":\"ContainerCreating\"}},\"lastState\":{\"terminated\":{\"reason\":\"OOMKilled\",\"exitCode\":137,\"finishedAt\":\"2026-01-01T00:00:00Z\"}}}]}}" 0
 if grep -qxF "$ct_oom_line" "$ct_out"; then

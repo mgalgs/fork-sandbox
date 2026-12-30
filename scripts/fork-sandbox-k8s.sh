@@ -13275,7 +13275,10 @@ cmd_collect() {
             fi
             # One `container:` line per abnormal container end, right
             # after `exit:`; none (the file unchanged there) when nothing
-            # ended abnormally or the pod JSON was never read. Handed to
+            # ended abnormally or the pod JSON was never read. Any earlier
+            # `container:` lines are dropped first: a re-collect rewrites
+            # the host copy it wrote last time (the pull never clobbers
+            # it), so the lines must always be this collect's. Handed to
             # awk through the environment, which, unlike -v, applies no
             # escape processing to the text.
             local summary_txt_containers=""
@@ -13291,6 +13294,7 @@ cmd_collect() {
                 -v run_dir="$run_dir" '
                 BEGIN { skip_next = 0; containers = ENVIRON["FS_SUMMARY_CONTAINERS"] }
                 skip_next { skip_next = 0; next }
+                /^container:/ { next }
                 /^exit:/ { print; if (containers != "") print containers; next }
                 /^clone:/ { print "run dir:   " run_dir; next }
                 /^fetched:/ { print fetched_line; next }
