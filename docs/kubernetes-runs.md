@@ -1911,6 +1911,23 @@ As long as it keeps advancing the loop is alive, no matter how long the
 CURRENT leg has legitimately been running -- legs may still run for
 hours; nothing here caps that.
 
+**A dead leg container shows up as "heartbeat stale"; collect names the
+reason.** An OOM kill ends every process in the `leg` container, the
+loop included, and with `restartPolicy: Never` nothing restarts it, so the
+walker sees only the heartbeat stop (or never start). `collect` reads how
+each container in the pod ended from the same pod JSON it lists the
+containers from, and for every container whose last end is not
+`Completed` with exit 0 it prints a line such as
+`container 'leg' of pod <pod> ended OOMKilled (exit 137, memory limit 2Gi)`,
+writes the entries to `evidence/container-terminations.json` (`[]` when
+nothing ended abnormally; the file is absent only when the pod could not
+be read), adds them to `summary.json` as `container_terminations`, and,
+on a composed run, adds a `container:` line to `summary.txt`. The leg
+container's memory comes from `--agent-resources memory=QTY`, else
+`K8S_AGENT_REQUESTS_MEMORY` / `K8S_AGENT_LIMITS_MEMORY` in k8s.env; with
+those unset it falls back to the namespace `LimitRange`'s default limit,
+and an `OOMKilled` line comes with a hint saying so.
+
 **The agent container's own read of a leg's verdict
 (`.git/<idx>-verdict.md`) is bounded, the same way a leg's hand-off files
 already are.** The clone is leg-writable, so a leg controls this file's
