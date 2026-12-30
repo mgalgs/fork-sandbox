@@ -297,6 +297,7 @@ fs_run_leg_split() {
                 if (( now >= hb_grace_deadline )); then
                     printf 'fork-sandbox: leg container never started answering (%ss); request %s failed\n' \
                         "${FORK_SANDBOX_LEG_LOOP_HEARTBEAT_GRACE:-300}" "$n" >&2
+                    printf 'fork-sandbox: the leg container exited or wedged; an OOM kill is the usual cause, and collect records its end state in evidence/container-terminations.json\n' >&2
                     exit 1
                 fi
             # A heartbeat already seen once that then stops advancing --
@@ -307,6 +308,7 @@ fs_run_leg_split() {
             elif (( now - hb_last_seen_at >= hb_timeout )); then
                 printf 'fork-sandbox: leg container heartbeat stale %ss; request %s failed\n' \
                     "$hb_timeout" "$n" >&2
+                printf 'fork-sandbox: the leg container exited or wedged; an OOM kill is the usual cause, and collect records its end state in evidence/container-terminations.json\n' >&2
                 exit 1
             fi
             sleep 1

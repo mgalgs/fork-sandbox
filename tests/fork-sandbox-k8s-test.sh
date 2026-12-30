@@ -27749,6 +27749,12 @@ if grep -q 'heartbeat stale' <<<"$FSHB_OUT"; then
 else
     no "...reported as the loop going silent, not a generic timeout" "$FSHB_OUT"
 fi
+if grep -q '^fork-sandbox: leg container heartbeat stale 2s; request 1 failed' <<<"$FSHB_OUT" \
+    && grep -q 'OOM kill.*evidence/container-terminations.json' <<<"$FSHB_OUT"; then
+    ok "...keeping its text as the prefix, with a hint pointing at evidence/container-terminations.json"
+else
+    no "...keeping its text as the prefix, with a hint pointing at evidence/container-terminations.json" "$FSHB_OUT"
+fi
 
 fshng_run_dir="$(newdir)"; tmpdirs+=("$fshng_run_dir")
 fshng_handoff_dir="$(newdir)"; tmpdirs+=("$fshng_handoff_dir")
@@ -27773,6 +27779,12 @@ if grep -q 'never started answering' <<<"$FSHNG_OUT"; then
     ok "...reported as never starting to answer, not a generic timeout"
 else
     no "...reported as never starting to answer, not a generic timeout" "$FSHNG_OUT"
+fi
+if grep -q '^fork-sandbox: leg container never started answering (2s); request 1 failed' <<<"$FSHNG_OUT" \
+    && grep -q 'OOM kill.*evidence/container-terminations.json' <<<"$FSHNG_OUT"; then
+    ok "...keeping its text as the prefix, with the same container-terminations hint"
+else
+    no "...keeping its text as the prefix, with the same container-terminations hint" "$FSHNG_OUT"
 fi
 
 # The heartbeat file lives in the leg-writable hand-off volume, same as
