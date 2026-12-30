@@ -5890,7 +5890,7 @@ pm_finalize_context_stage() {
     local ws="$PM_WORKSPACES/$tid/$agent" mark="$FINALIZE_CONTEXT/$tid/.ref.$agent"
     PM_FCTX_FILE="" PM_FCTX_REF=""
     if [[ -f "$mark" ]]; then
-        git -C "$ws" update-ref -d "refs/heads/$PM_FCTX_REF_NAME" >/dev/null 2>&1 || true
+        git -c core.hooksPath=/dev/null -C "$ws" update-ref -d "refs/heads/$PM_FCTX_REF_NAME" >/dev/null 2>&1 || true
         rm -f -- "$mark"
     fi
     [[ "$is_retry" != cover && -f "$FINALIZE_CONTEXT/$tid/$agent" ]] || return 0
@@ -5909,7 +5909,7 @@ pm_finalize_context_stage() {
             "refs/fork-sandbox/finalize-refused/$tid/$agent" >/dev/null 2>&1 || true
         git -C "$ws" cat-file -e "$head^{commit}" 2>/dev/null || return 0
     fi
-    git -C "$ws" update-ref "refs/heads/$PM_FCTX_REF_NAME" "$head" >/dev/null 2>&1 || return 0
+    git -c core.hooksPath=/dev/null -C "$ws" update-ref "refs/heads/$PM_FCTX_REF_NAME" "$head" >/dev/null 2>&1 || return 0
     printf '%s\n' "$head" > "$mark" || true
     PM_FCTX_REF="$head"
 }
