@@ -24112,6 +24112,13 @@ check "...summary.json's container_terminations matches it" \
     "$ct_oom_entry" "$(jq -c .container_terminations "$ct_run_dir/summary.json" 2>/dev/null)"
 check "...and the pod's own summary.json keys still merge in beside it" \
     "0.5" "$(jq -r .total_cost_usd "$ct_run_dir/summary.json" 2>/dev/null)"
+if [[ "$(grep -A1 '^exit:' "$ct_run_dir/summary.txt" 2>/dev/null | tail -n 1)" \
+    == 'container: leg ended OOMKilled (exit 137, memory limit 2Gi)' ]]; then
+    ok "...and summary.txt carries a container line right after its exit: line"
+else
+    no "...and summary.txt carries a container line right after its exit: line" \
+        "$(cat "$ct_run_dir/summary.txt" 2>/dev/null)"
+fi
 
 # 2. Only lastState.terminated (the current state is waiting), legacy shape.
 ct_collect last "{$ct_spec,\"status\":{\"containerStatuses\":[{\"name\":\"leg\",\"state\":{\"waiting\":{\"reason\":\"ContainerCreating\"}},\"lastState\":{\"terminated\":{\"reason\":\"OOMKilled\",\"exitCode\":137,\"finishedAt\":\"2026-01-01T00:00:00Z\"}}}]}}" 0

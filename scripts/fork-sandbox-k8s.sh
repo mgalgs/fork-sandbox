@@ -6951,14 +6951,19 @@ k8s_container_terminations() {
     printf '%s\n' "$out"
 }
 
+# The "ended OOMKilled (exit 137, memory limit 2Gi)" wording of one
+# k8s_container_terminations entry, shared by the stderr line and
+# summary.txt's `container:` line.
+# shellcheck disable=SC2016  # jq source, not shell
+K8S_TERMINATION_ENDED_JQ='def ended: "ended \(.reason // "abnormally") (exit \(.exit_code // "unknown")"
+    + (if .memory_limit != null then ", memory limit \(.memory_limit)" else "" end) + ")";'
+
 # One stderr line per entry of a k8s_container_terminations array ($2) for
 # pod $1, and a single hint after them when any entry is an OOM kill.
 k8s_report_container_terminations() {
     local pod="$1" terminations="$2"
-    jq -r --arg pod "$pod" '
-        .[] | "fork-sandbox-k8s: container \u0027\(.container)\u0027 of pod \($pod) ended \(.reason // "abnormally")"
-            + " (exit \(.exit_code // "unknown")"
-            + (if .memory_limit != null then ", memory limit \(.memory_limit)" else "" end) + ")"
+    jq -r --arg pod "$pod" "$K8S_TERMINATION_ENDED_JQ"'
+        .[] | "fork-sandbox-k8s: container \u0027\(.container)\u0027 of pod \($pod) \(ended)"
     ' <<< "$terminations" >&2 2>/dev/null || true
     if jq -e 'any(.[]; .reason == "OOMKilled")' <<< "$terminations" >/dev/null 2>&1; then
         echo "fork-sandbox-k8s: hint: give it more memory with --agent-resources memory=<qty> for one run, or K8S_AGENT_REQUESTS_MEMORY / K8S_AGENT_LIMITS_MEMORY in k8s.env; with those unset, the namespace LimitRange's default limit applies." >&2
@@ -13268,12 +13273,25 @@ cmd_collect() {
                 summary_txt_landed_1="Review the branch before you build it. It is agent-written code,"
                 summary_txt_landed_2="and a Makefile or package.json script in it runs on the host."
             fi
-            if awk -v fetched_line="$summary_txt_fetched_line" \
+            # One `container:` line per abnormal container end, right
+            # after `exit:`; none (the file unchanged there) when nothing
+            # ended abnormally or the pod JSON was never read. Handed to
+            # awk through the environment, which, unlike -v, applies no
+            # escape processing to the text.
+            local summary_txt_containers=""
+            if [[ -n "$container_terminations" ]]; then
+                summary_txt_containers="$(jq -r "$K8S_TERMINATION_ENDED_JQ"'
+                    .[] | "container: \(.container) \(ended)"
+                ' <<< "$container_terminations" 2>/dev/null)" || summary_txt_containers=""
+            fi
+            if FS_SUMMARY_CONTAINERS="$summary_txt_containers" \
+                awk -v fetched_line="$summary_txt_fetched_line" \
                 -v para1="$summary_txt_landed_1" \
                 -v para2="$summary_txt_landed_2" \
                 -v run_dir="$run_dir" '
-                BEGIN { skip_next = 0 }
+                BEGIN { skip_next = 0; containers = ENVIRON["FS_SUMMARY_CONTAINERS"] }
                 skip_next { skip_next = 0; next }
+                /^exit:/ { print; if (containers != "") print containers; next }
                 /^clone:/ { print "run dir:   " run_dir; next }
                 /^fetched:/ { print fetched_line; next }
                 /^Nothing landed in / {
