@@ -6910,6 +6910,62 @@ k8s_save_terminal_status() {
     return 0
 }
 
+# The containers of a pod that ended abnormally, as a JSON array, from the
+# pod JSON ($1) collect already read. For every container and init
+# container status: its current terminated state, else its last one; one
+# entry when the reason is anything but Completed or the exit code is
+# nonzero. A running container, or one that ended Completed with exit 0,
+# is not listed. memory_limit is the spec's limits.memory as written (a
+# LimitRange default is in the live spec too), null when unset. Any shape
+# the filter does not expect -- no status, non-object entries, not JSON at
+# all -- yields `[]`, never an error: this is a diagnostic, and collect
+# runs under `set -euo pipefail`.
+k8s_container_terminations() {
+    local out
+    out="$(jq -c '
+        def obj: if type == "object" then . else {} end;
+        def arr: if type == "array" then . else [] end;
+        def text: if type == "string" then gsub("[[:cntrl:]]"; "")[:128]
+                  elif type == "number" then tostring else null end;
+        def num: if type == "number" then . else null end;
+        obj as $p
+        | ([(($p.spec | obj) as $s | ($s.containers | arr) + ($s.initContainers | arr))[]
+            | obj | select(.name | type == "string")
+            | {key: .name, value: (.resources | obj | .limits | obj | .memory | text)}]
+           | from_entries) as $limits
+        | [(($p.status | obj) as $st
+            | ($st.containerStatuses | arr) + ($st.initContainerStatuses | arr))[]
+           | obj | select(.name | type == "string")
+           | .name as $n
+           | ((.state | obj | .terminated) as $cur
+              | if ($cur | type) == "object" then $cur
+                else (.lastState | obj | .terminated | obj) end) as $t
+           | select($t != {})
+           | {container: ($n | text), reason: ($t.reason | text),
+              exit_code: ($t.exitCode | num), signal: ($t.signal | num),
+              finished_at: ($t.finishedAt | text),
+              memory_limit: ($limits[$n] // null)}
+           | select(.reason != "Completed" or (.exit_code != null and .exit_code != 0))]
+    ' <<< "$1" 2>/dev/null)" || out=""
+    [[ "$out" == \[* ]] || out="[]"
+    printf '%s\n' "$out"
+}
+
+# One stderr line per entry of a k8s_container_terminations array ($2) for
+# pod $1, and a single hint after them when any entry is an OOM kill.
+k8s_report_container_terminations() {
+    local pod="$1" terminations="$2"
+    jq -r --arg pod "$pod" '
+        .[] | "fork-sandbox-k8s: container \u0027\(.container)\u0027 of pod \($pod) ended \(.reason // "abnormally")"
+            + " (exit \(.exit_code // "unknown")"
+            + (if .memory_limit != null then ", memory limit \(.memory_limit)" else "" end) + ")"
+    ' <<< "$terminations" >&2 2>/dev/null || true
+    if jq -e 'any(.[]; .reason == "OOMKilled")' <<< "$terminations" >/dev/null 2>&1; then
+        echo "fork-sandbox-k8s: hint: give it more memory with --agent-resources memory=<qty> for one run, or K8S_AGENT_REQUESTS_MEMORY / K8S_AGENT_LIMITS_MEMORY in k8s.env; with those unset, the namespace LimitRange's default limit applies." >&2
+    fi
+    return 0
+}
+
 # An extra terminal read must never hold up harvesting a known-dead wake.
 k8s_capture_terminal_pod() {
     local run_dir="$1" pod_name="$2" pod_json
@@ -12146,6 +12202,9 @@ cmd_collect() {
     local evidence_dir
     evidence_dir="$(dirname -- "$outbox_dest")/evidence"
     local evidence_ok=true
+    # How the pod's containers ended (k8s_container_terminations), a JSON
+    # array; empty only when the pod JSON could not be read at all.
+    local container_terminations=""
     # An earlier collect's refresh.json must not stand in for this pod's:
     # summary.json reads it below, and a pod with no record (or a failed
     # capture) has to leave the refresh keys absent, not inherit old ones.
@@ -12205,9 +12264,11 @@ cmd_collect() {
         echo "fork-sandbox-k8s: warning: could not create $evidence_dir; pod logs not captured." >&2
         evidence_ok=false
     else
-        local pod_json pod_json_err containers c
+        local pod_json="" pod_json_err containers c pod_json_rc=0
         pod_json_err="$(mktemp)"
-        if ! pod_json="$(kubectl get pod "$pod_name" -o json --request-timeout=60s 2> "$pod_json_err")"; then
+        pod_json="$(kubectl get pod "$pod_name" -o json --request-timeout=60s 2> "$pod_json_err")" \
+            || pod_json_rc=$?
+        if (( pod_json_rc != 0 )); then
             echo "fork-sandbox-k8s: warning: could not read pod $pod_name's spec; pod logs not captured." >&2
             fs_report_captured_stderr "kubectl get pod $pod_name (spec read)" "$pod_json_err"
             evidence_ok=false
@@ -12232,6 +12293,23 @@ cmd_collect() {
             done <<< "$containers"
         fi
         rm -f -- "$pod_json_err"
+        # The same pod JSON, read once above, also says how each container
+        # ended: a leg container killed for memory otherwise shows up only
+        # as the walker's "heartbeat stale". Always written once the pod
+        # was read, `[]` when nothing ended abnormally, so a missing file
+        # means "not captured" and never stands in for this collect's
+        # answer from an earlier one's.
+        if (( pod_json_rc == 0 )); then
+            container_terminations="$(k8s_container_terminations "$pod_json")"
+            k8s_report_container_terminations "$pod_name" "$container_terminations"
+            if ! printf '%s\n' "$container_terminations" > "$evidence_dir/container-terminations.json"; then
+                echo "fork-sandbox-k8s: warning: could not write $evidence_dir/container-terminations.json; evidence not captured in full." >&2
+                evidence_ok=false
+            fi
+        elif ! rm -f -- "$evidence_dir/container-terminations.json"; then
+            echo "fork-sandbox-k8s: warning: could not remove the previous container-terminations.json from $evidence_dir; evidence not captured in full." >&2
+            evidence_ok=false
+        fi
     fi
 
     # Pull /work/session-store back into the host's --session-state store,
@@ -13063,6 +13141,15 @@ cmd_collect() {
                 '{started_at: $started_at, ended_at: $ended_at,
                   duration_seconds: ($ended_at - $started_at)}')"
         fi
+        # container_terminations: how the pod's containers ended, from
+        # the evidence block above; absent only when the pod JSON could
+        # not be read there.
+        local run_log_terminations_block='{}'
+        if [[ -n "$container_terminations" ]]; then
+            run_log_terminations_block="$(jq -c '{container_terminations: .}' \
+                <<< "$container_terminations" 2>/dev/null)" || run_log_terminations_block='{}'
+            [[ -n "$run_log_terminations_block" ]] || run_log_terminations_block='{}'
+        fi
         if jq -n \
             --arg mode "run" \
             --arg harness "$run_log_harness" \
@@ -13089,6 +13176,7 @@ cmd_collect() {
             --argjson legacy_accounting "$run_log_accounting" \
             --argjson tidy_has_maintain_step "$run_log_tidy_has_maintain" \
             --argjson tidy "$run_log_tidy_json" \
+            --argjson terminations_block "$run_log_terminations_block" \
             '{
                 mode: $mode,
                 harness: $harness,
@@ -13120,6 +13208,7 @@ cmd_collect() {
             + (if $tidy_has_maintain_step then {tidy: $tidy} else {} end)
             + $legacy_accounting
             + $refresh_block
+            + $terminations_block
             + $duration_block' > "$run_dir/summary.json.part" 2>/dev/null; then
             mv -f -- "$run_dir/summary.json.part" "$run_dir/summary.json"
         else

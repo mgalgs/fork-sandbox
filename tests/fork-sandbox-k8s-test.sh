@@ -24059,6 +24059,102 @@ else
         "$(cat "$legacy_pi_rd/summary.json" 2>/dev/null)"
 fi
 
+printf '\n== fork-sandbox-k8s.sh collect: container terminations named from the pod JSON ==\n'
+# A leg container killed for memory leaves the walker only "heartbeat
+# stale"; collect reads the reason from the same `get pod -o json` it
+# already makes for the pod logs. Invented pod/container names throughout.
+# $1 = case name, $2 = pod JSON for the stub, $3 = 1 for a RUNNER=1 run
+# directory (with a pod summary.txt to rewrite), 0 for a legacy one. Sets
+# ct_run_dir, ct_out and ct_rc.
+ct_collect() {
+    local name="$1" pod_json="$2" runner="$3" pod_dir log
+    ct_run_dir="$(mktemp -d /var/tmp/claude-scratch/forks/claude-fork-sandbox.fs-k8s-test-ct.XXXXXX)"
+    tmpdirs+=("$ct_run_dir")
+    pod_dir="$(newdir)"; tmpdirs+=("$pod_dir")
+    log="$(newdir)/kubectl.log"; ct_out="$(newdir)/ct-out.txt"
+    tmpdirs+=("$(dirname "$log")" "$(dirname "$ct_out")")
+    if [[ "$runner" == 1 ]]; then
+        printf 'version=1\nRUNNER=1\nharness=claude\nmodel=sonnet\nPROJECT=%s\n' "$proj_dir" > "$ct_run_dir/run.env"
+        printf '{"total_cost_usd":0.5}' > "$pod_dir/summary.json"
+        printf '== fork-sandbox summary ==\nbranch:    fs-k8s-test-ct-%s\nexit:      1\nfetched:   NO -- the work is in the clone only\n' \
+            "$name" > "$pod_dir/summary.txt"
+    else
+        printf 'version=1\nharness=pi\nmodel=stub-model\n' > "$ct_run_dir/run.env"
+    fi
+    ct_rc=0
+    K8S_STUB_POD_NAME="$ct_pod" K8S_STUB_RUN_COMPLETE=0 K8S_STUB_POD_SPEC="$pod_json" \
+        K8S_STUB_RUN_DIR_PULL_PATH="$ct_run_dir" K8S_STUB_RUN_DIR_PULL_SRC="$pod_dir" \
+        collectstub_collect "$log" "$ct_out" \
+        --branch "fs-k8s-test-ct-$name" --run-dir "$ct_run_dir" "$proj_dir" || ct_rc=$?
+}
+ct_pod='fork-sandbox-agent-sbx-example-abc12'
+ct_spec='"spec":{"containers":[{"name":"agent"},{"name":"leg","resources":{"limits":{"cpu":"2","memory":"2Gi"}}}],"initContainers":[{"name":"egress-gate"}]}'
+ct_oom_entry='[{"container":"leg","reason":"OOMKilled","exit_code":137,"signal":null,"finished_at":"2026-01-01T00:00:00Z","memory_limit":"2Gi"}]'
+ct_oom_line="fork-sandbox-k8s: container 'leg' of pod $ct_pod ended OOMKilled (exit 137, memory limit 2Gi)"
+
+# 1. Current state OOMKilled, runner mode.
+ct_collect oom "{$ct_spec,\"status\":{\"containerStatuses\":[{\"name\":\"agent\",\"state\":{\"running\":{}}},{\"name\":\"leg\",\"restartCount\":0,\"state\":{\"terminated\":{\"reason\":\"OOMKilled\",\"exitCode\":137,\"finishedAt\":\"2026-01-01T00:00:00Z\"}}}],\"initContainerStatuses\":[{\"name\":\"egress-gate\",\"state\":{\"terminated\":{\"reason\":\"Completed\",\"exitCode\":0}}}]}}" 1
+if grep -qxF "$ct_oom_line" "$ct_out"; then
+    ok "collect names an OOM-killed leg container, its exit code and its memory limit"
+else
+    no "collect names an OOM-killed leg container, its exit code and its memory limit" "$(cat "$ct_out")"
+fi
+if grep -q 'hint: .*--agent-resources memory=<qty>.*K8S_AGENT_REQUESTS_MEMORY / K8S_AGENT_LIMITS_MEMORY.*LimitRange' "$ct_out"; then
+    ok "...with one hint naming --agent-resources, the k8s.env memory keys and the LimitRange default"
+else
+    no "...with one hint naming --agent-resources, the k8s.env memory keys and the LimitRange default" "$(cat "$ct_out")"
+fi
+check "...and only the leg is reported, not the running agent or the Completed init container" \
+    1 "$(grep -c 'fork-sandbox-k8s: container ' "$ct_out")"
+check "...evidence/container-terminations.json holds exactly that entry" \
+    "$ct_oom_entry" "$(jq -c . "$ct_run_dir/evidence/container-terminations.json" 2>/dev/null)"
+check "...summary.json's container_terminations matches it" \
+    "$ct_oom_entry" "$(jq -c .container_terminations "$ct_run_dir/summary.json" 2>/dev/null)"
+check "...and the pod's own summary.json keys still merge in beside it" \
+    "0.5" "$(jq -r .total_cost_usd "$ct_run_dir/summary.json" 2>/dev/null)"
+
+# 2. Only lastState.terminated (the current state is waiting), legacy shape.
+ct_collect last "{$ct_spec,\"status\":{\"containerStatuses\":[{\"name\":\"leg\",\"state\":{\"waiting\":{\"reason\":\"ContainerCreating\"}},\"lastState\":{\"terminated\":{\"reason\":\"OOMKilled\",\"exitCode\":137,\"finishedAt\":\"2026-01-01T00:00:00Z\"}}}]}}" 0
+if grep -qxF "$ct_oom_line" "$ct_out"; then
+    ok "collect reads lastState.terminated when there is no current terminated state"
+else
+    no "collect reads lastState.terminated when there is no current terminated state" "$(cat "$ct_out")"
+fi
+check "...evidence/container-terminations.json holds that entry" \
+    "$ct_oom_entry" "$(jq -c . "$ct_run_dir/evidence/container-terminations.json" 2>/dev/null)"
+check "...and a legacy run's summary.json carries it too" \
+    "$ct_oom_entry" "$(jq -c .container_terminations "$ct_run_dir/summary.json" 2>/dev/null)"
+
+# 3. A clean pod: running, or Completed with exit 0.
+ct_collect clean "{$ct_spec,\"status\":{\"containerStatuses\":[{\"name\":\"agent\",\"state\":{\"running\":{}}},{\"name\":\"leg\",\"state\":{\"terminated\":{\"reason\":\"Completed\",\"exitCode\":0}}}],\"initContainerStatuses\":[{\"name\":\"egress-gate\",\"state\":{\"terminated\":{\"reason\":\"Completed\",\"exitCode\":0}}}]}}" 1
+if ! grep -q 'fork-sandbox-k8s: container \|LimitRange' "$ct_out"; then
+    ok "a clean pod gets no container-termination line or hint"
+else
+    no "a clean pod gets no container-termination line or hint" "$(cat "$ct_out")"
+fi
+check "...evidence/container-terminations.json is an empty array" \
+    "[]" "$(jq -c . "$ct_run_dir/evidence/container-terminations.json" 2>/dev/null)"
+check "...and so is summary.json's container_terminations" \
+    "[]" "$(jq -c .container_terminations "$ct_run_dir/summary.json" 2>/dev/null)"
+if ! grep -q '^container:' "$ct_run_dir/summary.txt" 2>/dev/null \
+    && grep -q '^exit:      1$' "$ct_run_dir/summary.txt" 2>/dev/null; then
+    ok "...and summary.txt gains no container line"
+else
+    no "...and summary.txt gains no container line" "$(cat "$ct_run_dir/summary.txt" 2>/dev/null)"
+fi
+
+# 4. A pod JSON with no status at all.
+ct_clean_rc="$ct_rc"
+ct_collect nostatus "{$ct_spec}" 1
+if [[ "$ct_rc" == "$ct_clean_rc" ]] && [[ -s "$ct_run_dir/summary.json" ]] \
+    && ! grep -q 'fork-sandbox-k8s: container \|jq: error' "$ct_out"; then
+    ok "a pod JSON with no status still collects, with no container line and no jq error"
+else
+    no "a pod JSON with no status still collects, with no container line and no jq error" "rc=$ct_rc (clean: $ct_clean_rc) out=$(cat "$ct_out")"
+fi
+check "...and records an empty array" \
+    "[]" "$(jq -c . "$ct_run_dir/evidence/container-terminations.json" 2>/dev/null)"
+
 printf '\n== fork-sandbox-k8s.sh collect: RUNNER=1 run-directory pull-back and summary merge ==\n'
 # cmd_collect's own RUNNER=1 branch (added this session, right after the
 # session-store pull): pull the pod's whole run directory into a staging
