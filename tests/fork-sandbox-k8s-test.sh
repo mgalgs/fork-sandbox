@@ -24099,7 +24099,7 @@ if grep -qxF "$ct_oom_line" "$ct_out"; then
 else
     no "collect names an OOM-killed leg container, its exit code and its memory limit" "$(cat "$ct_out")"
 fi
-if grep -q 'hint: .*--agent-resources memory=<qty>.*K8S_AGENT_REQUESTS_MEMORY / K8S_AGENT_LIMITS_MEMORY.*LimitRange' "$ct_out"; then
+if grep -q 'hint: .*--agent-resources memory=<qty>.*or K8S_AGENT_LIMITS_MEMORY in k8s.env.*LimitRange' "$ct_out"; then
     ok "...with one hint naming --agent-resources, the k8s.env memory keys and the LimitRange default"
 else
     no "...with one hint naming --agent-resources, the k8s.env memory keys and the LimitRange default" "$(cat "$ct_out")"

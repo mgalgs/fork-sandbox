@@ -6966,7 +6966,7 @@ k8s_report_container_terminations() {
         .[] | "fork-sandbox-k8s: container \u0027\(.container)\u0027 of pod \($pod) \(ended)"
     ' <<< "$terminations" >&2 2>/dev/null || true
     if jq -e 'any(.[]; .reason == "OOMKilled")' <<< "$terminations" >/dev/null 2>&1; then
-        echo "fork-sandbox-k8s: hint: give it more memory with --agent-resources memory=<qty> for one run, or K8S_AGENT_REQUESTS_MEMORY / K8S_AGENT_LIMITS_MEMORY in k8s.env; with those unset, the namespace LimitRange's default limit applies." >&2
+        echo "fork-sandbox-k8s: hint: give it more memory with --agent-resources memory=<qty> for one run, or K8S_AGENT_LIMITS_MEMORY in k8s.env (any K8S_AGENT_REQUESTS_MEMORY at or below it); with no limit set, the namespace LimitRange's default limit applies." >&2
     fi
     return 0
 }

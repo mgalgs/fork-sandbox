@@ -1923,10 +1923,11 @@ writes the entries to `evidence/container-terminations.json` (`[]` when
 nothing ended abnormally; the file is absent only when the pod could not
 be read), adds them to `summary.json` as `container_terminations`, and,
 on a composed run, adds a `container:` line to `summary.txt`. The leg
-container's memory comes from `--agent-resources memory=QTY`, else
-`K8S_AGENT_REQUESTS_MEMORY` / `K8S_AGENT_LIMITS_MEMORY` in k8s.env; with
-those unset it falls back to the namespace `LimitRange`'s default limit,
-and an `OOMKilled` line comes with a hint saying so.
+container's memory limit comes from `--agent-resources memory=QTY`, else
+`K8S_AGENT_LIMITS_MEMORY` in k8s.env (`K8S_AGENT_REQUESTS_MEMORY` sets only
+the request, never the cap); with no limit set it falls back to the
+namespace `LimitRange`'s default limit, and an `OOMKilled` line comes with
+a hint saying so.
 
 **The agent container's own read of a leg's verdict
 (`.git/<idx>-verdict.md`) is bounded, the same way a leg's hand-off files
