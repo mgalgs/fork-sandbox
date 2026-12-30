@@ -51,10 +51,13 @@ fi
 fx_base="$(git -C "$PROJECT_DIR" rev-parse HEAD)"
 fx_head="$(git -C "$PROJECT_DIR" -c user.email=test@example.com -c user.name=test \
     commit-tree -p "$fx_base" -m 'refused work' "$(git -C "$PROJECT_DIR" rev-parse "$fx_base^{tree}")")"
+# fx_sum [head] [exit|null]: a summary whose finalize failed so; exit null
+# is a runner refusal, whose detail the script never printed.
 fx_sum() {
-    jq -cn --arg base "$fx_base" --arg head "${1:-$fx_head}" \
-        '{base_sha: $base, finalize: {ended: "failed", exit: 1, head_before: $head,
-          detail: "the script exited 1", stderr_line: "series-check: commit lacks a trailer"}}'
+    jq -cn --arg base "$fx_base" --arg head "${1:-$fx_head}" --argjson exit "${2:-1}" \
+        '{base_sha: $base, finalize: {ended: "failed", exit: $exit, head_before: $head,
+          detail: (if $exit == null then "tree differs from the script'"'"'s head" else "the script exited \($exit)" end),
+          stderr_line: "series-check: commit lacks a trailer"}}'
 }
 # A finalize.log: the reason, one line per commit, an ANSI colour, a
 # backtick fence that must not close the handoff's, control characters,
@@ -80,7 +83,7 @@ fx_handoff() { cat "$(last_call | tail -n 1)" 2>/dev/null; }
 fx_ctx() { printf '%s/finalize-context/%s/%s' "$PM_STATE_DIR" "$1" "$2"; }
 fx_events() { grep -F 'pm finalize-context ' "$work/once.out" || true; }
 fx_extra_refs() { last_call | awk 'p{print; p=0} $0=="--extra-ref"{p=1}'; }
-# fx_local_hold [log|nolog|norundir]: a fresh store; one wake of fxp,
+# fx_local_hold [log|nolog] [exit|null]: a fresh store; one wake of fxp,
 # refused at finalize and held. Sets fx_tid, fx_mid, fx_rid, fx_rd.
 fx_local_hold() {
     fx_new_store
@@ -95,7 +98,7 @@ fx_local_hold() {
     printf '\nFolded.\n' > "$fx_rd/outbox/mail-1.md"
     [[ "${1:-log}" != log ]] || fx_log > "$fx_rd/finalize.log"
     printf '1\n' > "$fx_rd/exit-code"
-    fx_sum > "$fx_rd/summary.json"
+    fx_sum "$fx_head" "${2:-1}" > "$fx_rd/summary.json"
     once
 }
 # The seat's workspace, as an earlier local wake would have left it.
@@ -290,6 +293,71 @@ fx_sum "$(printf '%040d' 7)" > "$fx_rd/summary.json"
 once
 check "absent sha: no head recorded, no pin" "|" \
     "$(env_val "$(fx_ctx "$fx_tid" fxp)" HEAD)|$(git -C "$PROJECT_DIR" rev-parse --verify --quiet "refs/fork-sandbox/finalize-refused/$fx_tid/fxp" || true)"
+
+# ============================================================
+printf '\n== finalize context: a runner refusal ==\n'
+# ============================================================
+
+# The runner's reason (exit -) is in no log; the script's chatter is.
+fx_local_hold nolog null
+printf 'Successfully rebased and updated refs/heads/x.\n' > "$fx_rd/finalize.log"
+"$postmaster" unflag "$fx_tid" >/dev/null 2>&1
+once
+fx_rec="$(fx_ctx "$fx_tid" fxp)"
+fx_text="$(env_val "$fx_rec" REFUSAL_B64 | base64 -d)"
+check "runner refusal: the hold's REASON comes first" "tree differs from the script's head" \
+    "$(head -n 1 <<< "$fx_text")"
+check "runner refusal: ... then the log" "Successfully rebased and updated refs/heads/x.|2" \
+    "$(sed -n 2p <<< "$fx_text")|$(env_val "$fx_rec" LINES)"
+fx_local_hold log null
+"$postmaster" unflag "$fx_tid" >/dev/null 2>&1
+once
+check "runner refusal: still capped at 40 lines" "40|tree differs from the script's head" \
+    "$(env_val "$(fx_ctx "$fx_tid" fxp)" LINES)|$(env_val "$(fx_ctx "$fx_tid" fxp)" REFUSAL_B64 | base64 -d | head -n 1)"
+
+# ============================================================
+printf '\n== finalize context: the refused run is no longer the latest ==\n'
+# ============================================================
+
+# New mail spawns a wake in the pass right after the unflag, before the
+# dropped hold is retired: that wake, not the held run, is the latest.
+fx_local_hold
+"$postmaster" unflag "$fx_tid" >/dev/null 2>&1
+reply_msg '@carol' "$fx_mid" 'fxp, after the drop' --to '@fxp' >/dev/null
+: > "$work/once.out"
+once
+check "newer wake: fxp wakes on the new mail" "yes" "$([[ -n "$(live_env_for_agent fxp || true)" ]] && echo yes)"
+finish_run fxp 0
+: > "$work/once.out"
+once
+once
+check "newer wake: no record once it ran" "no" \
+    "$([[ -e "$(fx_ctx "$fx_tid" fxp)" ]] && echo yes || echo no)"
+reply_msg '@carol' "$fx_mid" 'fxp, and again' --to '@fxp' >/dev/null
+: > "$STUB_ARGV_LOG"
+once
+check "newer wake: the wake after it runs" 1 "$(fx_calls)"
+not_contains "newer wake: ... without the section" "$(fx_handoff)" "refused at finalize"
+
+# An exit-2 hold dropped while its cover retry runs, which then releases.
+fx_local_hold log 2
+fx_retry_env="$(live_env_for_agent fxp || true)"
+check "cover: the retry is live" "cover $fx_rid" \
+    "$(env_val "$fx_retry_env" RETRY_KIND) $(env_val "$fx_retry_env" RETRY_OF)"
+"$postmaster" unflag "$fx_tid" >/dev/null 2>&1
+fx_retry_rd="$(env_val "$fx_retry_env" RUN_DIR)"
+mkdir -p -- "$fx_retry_rd/outbox"
+printf '\nRewritten cover.\n' > "$fx_retry_rd/outbox/mail-1.md"
+printf '0\n' > "$fx_retry_rd/exit-code"
+printf '{"base_sha":"%s","finalize":{"ended":"ran","exit":0}}\n' "$fx_base" > "$fx_retry_rd/summary.json"
+once
+fx_out="$(cat "$work/once.out")"
+once
+fx_out+="$(cat "$work/once.out")"
+contains "cover: the retry released" "$fx_out" "outcome=released held=$fx_rid"
+contains "cover: ... and the dropped hold retires" "$fx_out" "outcome=dropped held=$fx_rid"
+check "cover: no record after a release" "no" \
+    "$([[ -e "$(fx_ctx "$fx_tid" fxp)" ]] && echo yes || echo no)"
 
 # ============================================================
 printf '\n== finalize context: k8s ==\n'

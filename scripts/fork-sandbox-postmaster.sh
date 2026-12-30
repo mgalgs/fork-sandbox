@@ -846,7 +846,11 @@
 # at refs/fork-sandbox/finalize-refused/<tid>/<agent>) and the refusal: the
 # first 40 lines of the refused run's finalize.log (the k8s run dir's on
 # k8s), each cut to 200 characters, ANSI and control characters stripped,
-# or the hold's REASON when that log is gone. The next spawn of that seat
+# or the hold's REASON when that log is gone (a runner refusal, exit `-`,
+# whose detail never reaches the log, puts the REASON line first). No
+# record is written when the refused run is no longer the seat's latest
+# word: a newer wake of the seat ran first, or the hold's cover retry
+# posted. The next spawn of that seat
 # on that thread, whatever starts it (a cover-only retry excepted, which
 # carries its own refusal), gets a handoff section "Your previous wake was
 # refused at finalize" with the refusal fenced as tool output, and the
@@ -5728,20 +5732,31 @@ pm_finalize_held_pass() {
         done
         for marker in "$tid_dir".dropped.*; do
             [[ -f "$marker" ]] || continue
-            local agent held retry pending last dreason
+            local agent held retry pending last dreason dexit retry_replies
             agent="${marker##*/.dropped.}"
             fs_pm_find_live_run "$agent" "$tid" >/dev/null && continue
             held="$(fs_pm_env_get "$marker" HELD_RUN)"
             dreason="$(fs_pm_env_get "$marker" REASON)"
+            dexit="$(fs_pm_env_get "$marker" EXIT)"
             retry="$(fs_pm_env_get "$marker" RETRY_RUN)"
             pending="$(fs_pm_env_get "$marker" PENDING)"
             rm -f -- "$marker"
             rmdir -- "$tid_dir" 2>/dev/null || true
             pm_event "finalize thread=${tid:0:8} agent=$agent run=- outcome=dropped held=${held:--}"
-            [[ -z "$held" ]] || pm_finalize_context_write "$project" "$tid" "$agent" "$held" "$dreason" \
-                || true
-            [[ -n "$pending" ]] || continue
             last="$(pm_seat_last_run "$tid" "$agent")"
+            # The refusal context only while the refused run is still the
+            # seat's latest word: not once a newer wake ran (it, not the
+            # held run, is "your previous wake"), nor once the cover retry
+            # posted (its finalize ran and released; nothing was refused).
+            retry_replies=""
+            [[ -z "$retry" || "$retry" == - || "$last" != "$retry" ]] \
+                || retry_replies="$(fs_pm_env_get "$RUNS/$retry.env" REPLIES)"
+            if [[ -n "$held" ]] && { [[ -z "$last" || "$last" == "$held" ]] \
+                || { [[ -n "$retry" && "$retry" != - && "$last" == "$retry" ]] \
+                    && ! { [[ "$retry_replies" =~ ^[0-9]+$ ]] && (( 10#$retry_replies > 0 )); }; }; }; then
+                pm_finalize_context_write "$project" "$tid" "$agent" "$held" "$dreason" "$dexit" || true
+            fi
+            [[ -n "$pending" ]] || continue
             if [[ "$last" == "$held" || ( -n "$retry" && "$retry" != - && "$last" == "$retry" ) ]]; then
                 pm_followup_wake "$project" "$agent" "$tid" "${pending##*,}" || true
             fi
@@ -5751,8 +5766,9 @@ pm_finalize_held_pass() {
 
 # ---- refusal context (a dropped finalize hold's next wake) ----
 #
-# When pm_finalize_held_pass retires a dropped hold it writes
-# $FINALIZE_CONTEXT/<tid>/<agent>: what the seat's NEXT wake on the thread
+# When pm_finalize_held_pass retires a dropped hold whose refused run is
+# still the seat's latest (no newer wake ran, and no cover retry posted)
+# it writes $FINALIZE_CONTEXT/<tid>/<agent>: what the seat's NEXT wake on the thread
 # needs to build on the refused run instead of redoing it, copied now so it
 # does not depend on the run dir outliving retention. HELD_RUN, BRANCH (the
 # refused run's), HEAD (summary.json's finalize.head_before, as the cover
@@ -5807,13 +5823,16 @@ sys.stdout.write("\n".join(out) + "\n")
 ' "$1" 2>/dev/null
 }
 
-# pm_finalize_context_write <project> <tid> <agent> <held-run> <hold-reason>:
-# the record above, for the dropped hold of <held-run>. The text is the
-# refused run's finalize.log (the k8s run dir's for a k8s wake), else the
-# hold's REASON. Never fails the pass: a run record or run dir that is gone
+# pm_finalize_context_write <project> <tid> <agent> <held-run> <hold-reason>
+# [<hold-exit>]: the record above, for the dropped hold of <held-run>. The
+# text is the refused run's finalize.log (the k8s run dir's for a k8s
+# wake), else the hold's REASON. A runner refusal (<hold-exit> `-`: tree
+# differs, head off the floor, a timeout) never reaches finalize.log, so
+# there the REASON line comes first and the log head after it, all within
+# the 40 lines. Never fails the pass: a run record or run dir that is gone
 # leaves the fields it would have given empty.
 pm_finalize_context_write() {
-    local project="$1" tid="$2" agent="$3" held="$4" hreason="${5:-}"
+    local project="$1" tid="$2" agent="$3" held="$4" hreason="${5:-}" hexit="${6:-}"
     local rec="$RUNS/$held.env" run_dir="" backend="" branch="" head="" log="" text=""
     if [[ -f "$rec" ]]; then
         run_dir="$(fs_pm_env_get "$rec" RUN_DIR)"
@@ -5831,6 +5850,9 @@ pm_finalize_context_write() {
         fi
     fi
     [[ -z "$log" ]] || text="$(pm_finalize_context_text "$log" || true)"
+    if [[ -n "$text" && "$hexit" == - && -n "$hreason" ]]; then
+        text="$(printf '%s\n%s\n' "$hreason" "$text" | pm_finalize_context_text - || true)"
+    fi
     if [[ -z "$text" ]]; then
         text="$(printf '%s\n' "$hreason" | pm_finalize_context_text - || true)"
         [[ -n "$text" ]] || text=unknown
