@@ -1582,6 +1582,49 @@ EOF
 printf '%s\n' "$saved_riffler_persona" > "$FORK_SANDBOX_PERSONAS_DIR/riffler.md"
 printf '%s\n' "$saved_fleet_for_on_silence" > "$FORK_SANDBOX_FLEET_FILE"
 
+printf '\n== retry-backoff ==\n'
+
+saved_fleet_for_retry_backoff="$(cat "$FORK_SANDBOX_FLEET_FILE")"
+cat > "$FORK_SANDBOX_FLEET_FILE" <<'EOF'
+agents:
+  riffler:
+    retry-backoff: "300,600,1200,1200"
+  drummer:
+    persona: tuner.md
+    retry-backoff: 900
+  hooky:
+    handler: exec
+    command: real-handler
+    retry-backoff: "0"
+  tuner: {}
+EOF
+check "retry-backoff: lists, a bare integer and a handler seat pass check" "" \
+    "$(FORK_SANDBOX_HANDLERS_DIR="$HANDLERS_TEST_DIR" "$fleet" check 2>&1 >/dev/null)"
+check "retry-backoff: a list resolves" 300,600,1200,1200 "$("$fleet" resolve-retry-backoff riffler)"
+check "retry-backoff: a bare integer resolves" 900 "$("$fleet" resolve-retry-backoff drummer)"
+check "retry-backoff: a handler seat's resolves" 0 "$("$fleet" resolve-retry-backoff hooky)"
+check "retry-backoff: unset resolves empty" "" "$("$fleet" resolve-retry-backoff tuner)"
+check "retry-backoff: resolve keeps its twenty-three lines" 23 "$("$fleet" resolve riffler | wc -l)"
+refuses_rc=0
+"$fleet" resolve-retry-backoff no-such-seat >/dev/null 2>&1 || refuses_rc=$?
+check "retry-backoff: an unknown agent is refused" 1 "$refuses_rc"
+bad "retry-backoff: a trailing comma is refused" "agents.riffler.retry-backoff: expected comma-separated non-negative integers (seconds), not '300,'" <<'EOF'
+agents:
+  riffler:
+    retry-backoff: "300,"
+EOF
+bad "retry-backoff: a negative entry is refused" "agents.riffler.retry-backoff: expected comma-separated" <<'EOF'
+agents:
+  riffler:
+    retry-backoff: "-5"
+EOF
+bad "retry-backoff: a list value is refused" "agents.riffler.retry-backoff" <<'EOF'
+agents:
+  riffler:
+    retry-backoff: [300, 600]
+EOF
+printf '%s\n' "$saved_fleet_for_retry_backoff" > "$FORK_SANDBOX_FLEET_FILE"
+
 printf '\n== on-failure ==\n'
 
 saved_fleet_for_on_failure="$(cat "$FORK_SANDBOX_FLEET_FILE")"
@@ -2361,7 +2404,7 @@ check "pipelines: resolve line 23 is the finalize script's path" \
     "$pl_personas/strummer-finalize.sh" "$r_finalize"
 check "pipelines: resolve still prints twenty-three lines" "23" \
     "$("$fleet" resolve strummer | wc -l)"
-check "pipelines: dump carries 24 field lines per agent" "24" \
+check "pipelines: dump carries 25 field lines per agent" "25" \
     "$(python3 "$parse" dump "$pl_fleet" x | grep -c $'^agent\tstrummer\t')"
 
 cat > "$pl_fleet" <<'EOF'

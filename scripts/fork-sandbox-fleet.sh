@@ -200,6 +200,11 @@
 #                  unknown agent exactly as `resolve` does. A verb of its
 #                  own rather than a `resolve` line: callers that only
 #                  need this one value need not read `resolve`'s shape.
+#   resolve-retry-backoff <name>
+#                  Print one line for one agent: its fleet.yaml
+#                  `retry-backoff` list (e.g. `300,600,1200`), or an empty
+#                  line when unset (the postmaster-wide schedule applies).
+#                  Same refusal and same reason for a verb of its own.
 #   resolve-triage Print exactly two lines for the wake classifier's own
 #                  sandbox seat: harness, model. Reads only the fleet
 #                  file's top-level `triage` block (no persona fallback --
@@ -667,6 +672,7 @@ fleet_read_agent() {
     fleet_review_target="" fleet_wake_when="" fleet_services=""
     fleet_on_silence="" fleet_protocol="" fleet_on_failure=""
     fleet_pipelines="" fleet_review_brief="" fleet_finalize=""
+    fleet_retry_backoff=""
     agent_declared=0
     [[ -n "$dump" ]] || return 0
     while IFS=$'\t' read -r kind aname field value; do
@@ -694,6 +700,7 @@ fleet_read_agent() {
             on-silence) fleet_on_silence="$value" ;;
             protocol) fleet_protocol="$value" ;;
             on-failure) fleet_on_failure="$value" ;;
+            retry-backoff) fleet_retry_backoff="$value" ;;
             pipelines) fleet_pipelines="$value" ;;
             review-brief) fleet_review_brief="$value" ;;
             finalize) fleet_finalize="$value" ;;
@@ -837,6 +844,13 @@ cmd_resolve_on_failure() {
     local dump; dump="$(fleet_dump)"
     resolve_with_dump "$dump" "$name" >/dev/null || return 1
     printf '%s\n' "${fleet_on_failure:-flag}"
+}
+
+cmd_resolve_retry_backoff() {
+    local name="${1:?Usage: fork-sandbox-fleet.sh resolve-retry-backoff <name>}"
+    local dump; dump="$(fleet_dump)"
+    resolve_with_dump "$dump" "$name" >/dev/null || return 1
+    printf '%s\n' "$fleet_retry_backoff"
 }
 
 # Populates triage_<field> globals (harness/model) for the wake
@@ -1243,6 +1257,7 @@ case "${1-}" in
     check) shift; cmd_check "$@" ;;
     resolve) shift; cmd_resolve "$@" ;;
     resolve-on-failure) shift; cmd_resolve_on_failure "$@" ;;
+    resolve-retry-backoff) shift; cmd_resolve_retry_backoff "$@" ;;
     resolve-triage) shift; cmd_resolve_triage "$@" ;;
     resolve-budget-reserve) shift; cmd_resolve_budget_reserve "$@" ;;
     expand) shift; cmd_expand "$@" ;;

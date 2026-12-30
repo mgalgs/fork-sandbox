@@ -115,6 +115,12 @@ instead of flagging the thread needs-operator. Unlike `on-silence` it is
 legal on a handler seat: a handler can fail on a thread just as an LLM
 seat can.
 
+`retry-backoff` is fleet.yaml-only: the seat's own crash-retry schedule,
+replacing $FORK_SANDBOX_POSTMASTER_RETRY_BACKOFF for that seat alone. Same
+grammar (one or more non-negative integers of seconds, comma-joined, e.g.
+"300,600,1200,1200"); its length is the seat's retry cap. Unset means the
+postmaster-wide schedule. Legal on a handler seat.
+
 `review-target` is fleet.yaml-only too, same reason as `backend`: a seat
 must not know it is the one moving a review thread's shared target.
 Value is the literal string `sets` or `follow` (see docs/agent-mail.md
@@ -184,6 +190,7 @@ routine instead of two.
     agent\t<name>\ton-silence\t<value>
     agent\t<name>\tprotocol\t<value>
     agent\t<name>\ton-failure\t<value>
+    agent\t<name>\tretry-backoff\t<value>
     agent\t<name>\tpipelines\t<value>      (`key=spec` pairs, space-joined,
     agent\t<name>\treview-brief\t<value>    file order)
     agent\t<name>\tfinalize\t<value>
@@ -251,7 +258,8 @@ FIELDS = ("persona", "harness", "model", "network", "thinking",
           "description", "wake-on-cc", "refresh-at", "triage", "preset",
           "handler", "command", "backend", "endpoint", "grant",
           "review-target", "wake-when", "services", "on-silence",
-          "protocol", "on-failure", "pipelines", "review-brief", "finalize")
+          "protocol", "on-failure", "pipelines", "review-brief", "finalize",
+          "retry-backoff")
 # handler/command are deliberately absent here -- see the module
 # docstring's "handler: exec" paragraph: a handler seat is host config,
 # fleet.yaml-only, and refused as an unknown key in persona frontmatter.
@@ -737,6 +745,19 @@ def check_on_failure(value, path, errors):
     return value
 
 
+RETRY_BACKOFF_RE = re.compile(r"^[0-9]+(,[0-9]+)*$")
+
+
+def check_retry_backoff(value, path, errors):
+    """The grammar $FORK_SANDBOX_POSTMASTER_RETRY_BACKOFF takes
+    (pm_parse_retry_backoff), minus the empty list."""
+    if not RETRY_BACKOFF_RE.match(value):
+        errors.append(f"{path}: expected comma-separated non-negative "
+                      f"integers (seconds), not '{value}'")
+        return ""
+    return value
+
+
 def check_backend_fields_pair(backend, endpoint, grant, path, errors):
     """endpoint/grant only mean anything to the k8s spawn path; on any
     other backend they would silently do nothing, so refuse the
@@ -880,6 +901,10 @@ def load_and_validate(fleet_file, label, errors):
                 v = scalar(value, path, errors)
                 if v is not None:
                     agent["on-failure"] = check_on_failure(v, path, errors)
+            elif prop == "retry-backoff":
+                v = scalar(value, path, errors)
+                if v is not None:
+                    agent["retry-backoff"] = check_retry_backoff(v, path, errors)
             elif prop == "protocol":
                 v = scalar(value, path, errors)
                 if v is not None:
