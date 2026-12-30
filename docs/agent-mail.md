@@ -2897,6 +2897,9 @@ postmaster reads the ordered `seq/` runs and their `wake-exits/` records;
 it stops after the initial attempt plus the configured retries and marks
 the seat exhausted with a distinct infrastructure-failure flag. A clean
 wake or operator/external mail resets this actionable streak.
+A seat's fleet.yaml `retry-backoff` (same grammar, empty not allowed)
+replaces this list for that seat alone, cap and delays both, for its
+crash retries and its Kubernetes failure streak.
 
 A wake resumed for a retry is told so in its handoff (a "This is a retry"
 section, right after the triggering message is named): if it already sent

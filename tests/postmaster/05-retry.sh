@@ -533,4 +533,45 @@ contains "failed-for-good: alice's clean wake recovered her record" \
 not_contains "failed-for-good: a recovered seat is not named" "$fg_bob3" "$fg_heading"
 finish_run bob 0; once
 
+# ============================================================
+printf '\n== retry: a seat'"'"'s fleet.yaml retry-backoff replaces the global schedule ==\n'
+# ============================================================
+
+# Global stays 0,0 (cap 2); alice's own "0" caps her at one retry.
+sed -i 's/^  alice: {}$/  alice:\n    retry-backoff: "0"/' "$FORK_SANDBOX_FLEET_FILE"
+check "seat backoff: the fixture now carries alice's retry-backoff" 0 \
+    "$(grep -qF 'retry-backoff: "0"' "$FORK_SANDBOX_FLEET_FILE"; echo $?)"
+new_scratch_root FORK_SANDBOX_MAIL_ROOT
+export FORK_SANDBOX_MAIL_ROOT
+PM_STATE_DIR="$FORK_SANDBOX_MAIL_ROOT/.postmaster"
+
+sb_mid="$(send_msg '@carol' '@alice' 'seat backoff' 'first' 8)"
+sb_tid="$(thread_of "$sb_mid")"
+once
+finish_run alice 1
+once
+contains "seat backoff: the pending record carries the seat's cap" \
+    "$(cat "$PM_STATE_DIR/retries/$sb_tid/alice" 2>/dev/null)" "MAX=1"
+: > "$work/once.out"
+once
+contains "seat backoff: the one retry fires" "$(cat "$work/once.out")" \
+    "pm retry thread=${sb_tid:0:8} agent=alice trigger=${sb_mid:0:8} attempt=1"
+finish_run alice 1
+: > "$STUB_ARGV_LOG"
+once
+check "seat backoff: a second failure is not retried (seat cap 1, global 2)" 0 \
+    "$(grep -c -- '----CALL----' "$STUB_ARGV_LOG")"
+contains "seat backoff: exhaustion names the seat's cap" \
+    "$(cat "$PM_STATE_DIR/needs-operator/$sb_tid" 2>/dev/null)" \
+    "wake for alice failed after 1 retries (trigger ${sb_mid:0:8})"
+
+# bob has no retry-backoff: the global 0,0 still gives him two.
+sb_mid2="$(send_msg '@carol' '@bob' 'global backoff' 'first' 8)"
+sb_tid2="$(thread_of "$sb_mid2")"
+once
+finish_run bob 1
+once
+contains "seat backoff: a seat without one keeps the global cap" \
+    "$(cat "$PM_STATE_DIR/retries/$sb_tid2/bob" 2>/dev/null)" "MAX=2"
+
 finish_suite

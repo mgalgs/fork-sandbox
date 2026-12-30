@@ -4030,6 +4030,19 @@ pm_parse_retry_backoff() {
     return 0
 }
 
+# Sets PM_SEAT_RETRY_BACKOFF to seat $1's schedule: its fleet.yaml
+# `retry-backoff` when set (`fleet check` already held it to the grammar
+# above), else PM_RETRY_BACKOFF. Its length is that seat's retry cap.
+pm_seat_retry_backoff() {
+    local raw
+    raw="$("$FLEET" resolve-retry-backoff "$1" 2>/dev/null)" || raw=""
+    if [[ "$raw" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+        IFS=',' read -ra PM_SEAT_RETRY_BACKOFF <<< "$raw"
+    else
+        PM_SEAT_RETRY_BACKOFF=("${PM_RETRY_BACKOFF[@]}")
+    fi
+}
+
 # Startup gate, same posture as pm_require_kit/pm_require_fleet_check/
 # pm_require_routing_source above: refuse loudly, once, before the lock,
 # rather than let a malformed backoff mis-schedule (or silently never
@@ -8393,14 +8406,15 @@ pm_retry_schedule() {
     attempt=""
     [[ "$on_file_trigger" == "$trigger" ]] && attempt="$(fs_pm_env_get "$RETRIES/$tid/$agent" ATTEMPT)"
     [[ "$attempt" =~ ^[0-9]+$ ]] || attempt=0
-    cap="${#PM_RETRY_BACKOFF[@]}"
+    pm_seat_retry_backoff "$agent"
+    cap="${#PM_SEAT_RETRY_BACKOFF[@]}"
     if (( attempt >= cap )); then
         pm_retry_raw_write "$tid" "$agent" "$fails" "$trigger" "$attempt" "" exhausted "$cap" "$rid" ""
         pm_seat_flag "$tid" "$agent" "wake for $agent failed after $cap retries (trigger ${trigger:0:8})" "" "" "$rid"
         return 0
     fi
     local not_before
-    not_before=$(( $(date +%s) + PM_RETRY_BACKOFF[attempt] ))
+    not_before=$(( $(date +%s) + PM_SEAT_RETRY_BACKOFF[attempt] ))
     pm_retry_raw_write "$tid" "$agent" "$fails" "$trigger" "$attempt" "$not_before" \
         pending "$cap" "$rid" ""
 }
@@ -8425,8 +8439,12 @@ pm_k8s_failure_streak() {
 }
 
 pm_k8s_streak_exhausted() {
-    local tid="$1" agent="$2" trigger="$3" cap="${#PM_RETRY_BACKOFF[@]}" count rid
+    local tid="$1" agent="$2" trigger="$3" cap count rid
     count="$(pm_k8s_failure_streak "$tid" "$agent")"
+    # Every k8s spawn asks; the cap costs a fleet lookup, so only a streak does.
+    (( count > 0 )) || return 1
+    pm_seat_retry_backoff "$agent"
+    cap="${#PM_SEAT_RETRY_BACKOFF[@]}"
     (( count > cap )) || return 1
     local retry_file="$RETRIES/$tid/$agent" on_trigger attempt fails last
     on_trigger="$(fs_pm_env_get "$retry_file" TRIGGER)"
