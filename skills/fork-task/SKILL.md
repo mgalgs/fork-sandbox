@@ -57,6 +57,7 @@ immediate fork:
      - **Details:** Specific files, APIs, interfaces, or contracts involved
      - **Remaining work:** Concrete next steps for the receiving agent
      - **Acceptance criteria:** How to know the task is done (e.g., tests pass, specific export exists)
+     - **Lane** (when this session has a lane-mail lane and the fork takes a lane of its own to do one piece of this session's work, a *fan-out*): the fork's lane name, the parent lane (this session's), and what to do when the work has landed: mail the parent what landed, then run `lane-mail.sh wrap <its-lane> --into <parent>` without asking the user first. Naming the parent here is what makes the fan-out's wrap unambiguous; a fork that is not a fan-out (a handoff of this session's whole lane, a fork into another lane's project) gets no such line.
    - Be thorough — the receiving agent has no conversation context from this session.
    - For same-project handoffs, emphasize **Current state** and **Remaining work** — the new session needs to know exactly where things left off, including any debugging observations or hypotheses.
 
