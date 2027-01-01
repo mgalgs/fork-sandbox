@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # lane-mail-serve -- Receive lane mail from a peer host: an ssh forced command
 #
-# Usage: lane-mail-serve --peer <name>     (as a forced command; see below)
+# Usage: lane-mail-serve --peer <name> [--allow-to <lane>[,<lane>...]]
+#                                          (as a forced command; see below)
 #        lane-mail-serve --help
 #
 # The receiving half of cross-host lane mail (`@lane:host`; docs/agent-mail.md,
@@ -38,6 +39,26 @@
 #   ping      reads nothing, writes nothing, and prints `pong <this host's
 #             peer name>`. `lane-mail-peer add` uses it to prove a wired
 #             direction works end to end.
+#
+# A restricted peer. For a peer that should reach only some lanes here --
+# a host in a separate world (another person's sessions) whose only need is
+# one lane -- pin it to them as well:
+#
+#   command="lane-mail-serve --peer beta --allow-to helper",restrict <key>
+#
+# Then `deliver` stores a message (plain or bundle) only if EVERY To and Cc
+# address, after the qualification below, is one of the listed lanes on THIS
+# host (on the wire `@helper:<this host>`; a bare `@helper` is in the
+# sender's frame and names its lane, not ours). Any other recipient --
+# another local lane, @all, any remote lane -- and any X-Lane-Broadcast
+# header refuses the whole message (exit 1, one line naming the first
+# refused address), so an accepted message can appear in no other lane's
+# inbox: reaching another lane would break the isolation between the two
+# worlds even though From is already forced. The list is bare local lane
+# names, comma-separated, each optionally with a leading @; `all`,
+# `noreply`, an empty or malformed list and a second --allow-to are refused
+# as a request (exit 2). `ping` is unaffected. `lane-mail-peer add` never
+# writes this option (it wires trusted peers); write such a line by hand.
 #
 # There is no verb that reads an inbox, lists, shows, marks seen, or runs
 # anything else, and no shell: any other request, an empty one (an
@@ -85,6 +106,12 @@ refuse() {
 }
 
 peer=""
+allow_to="" allow_to_given=0
+set_allow_to() {
+    (( ! allow_to_given )) || refuse "--allow-to may be given only once"
+    allow_to_given=1
+    allow_to="$1"
+}
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
@@ -94,12 +121,38 @@ while (( $# )); do
             shift 2
             ;;
         --peer=*) peer="${1#--peer=}"; shift ;;
+        --allow-to)
+            (( $# >= 2 )) || refuse "--allow-to needs a lane list"
+            set_allow_to "$2"
+            shift 2
+            ;;
+        --allow-to=*) set_allow_to "${1#--allow-to=}"; shift ;;
         *) refuse "unknown argument '$1'" ;;
     esac
 done
 
 [[ -n "$peer" ]] || refuse "missing --peer (this must run as an authorized_keys forced command: command=\"lane-mail-serve --peer <name>\")"
 [[ "$peer" =~ $LANE_MAIL_HOST_RE ]] || refuse "--peer '$peer' is not a valid peer name"
+
+# --allow-to: normalised to bare names, comma-joined, for ingest. Every
+# element must be a local lane name; an empty element (a stray comma), a
+# host-qualified name, @all and @noreply are refused rather than ignored,
+# so a typo in authorized_keys can never widen what the key reaches.
+allow_list=""
+if (( allow_to_given )); then
+    [[ -n "$allow_to" ]] || refuse "--allow-to needs a lane list"
+    IFS=',' read -ra allow_parts <<< "$allow_to"
+    [[ "$allow_to" != *, ]] || refuse "--allow-to '$allow_to' has an empty lane name"
+    for lane in "${allow_parts[@]}"; do
+        lane="${lane#@}"
+        [[ -n "$lane" ]] || refuse "--allow-to '$allow_to' has an empty lane name"
+        [[ "$lane" =~ $LANE_MAIL_LANE_RE ]] || refuse "--allow-to lane '$lane' is not a valid local lane name"
+        case "$lane" in
+            all|noreply) refuse "--allow-to may not name @$lane" ;;
+        esac
+        allow_list="${allow_list:+$allow_list,}$lane"
+    done
+fi
 
 request="${SSH_ORIGINAL_COMMAND:-}"
 [[ -n "$request" ]] || refuse "no request; this key may only deliver mail, not open a shell"
@@ -117,7 +170,9 @@ case "$request" in
 esac
 
 export FORK_SANDBOX_MAIL_ROOT="$LANE_MAIL_ROOT"
-if ! out="$("$script_dir/fork-sandbox-mail.sh" ingest --peer "$peer" 2>&1)"; then
+ingest_args=(ingest --peer "$peer")
+[[ -z "$allow_list" ]] || ingest_args+=(--allow-to "$allow_list")
+if ! out="$("$script_dir/fork-sandbox-mail.sh" "${ingest_args[@]}" 2>&1)"; then
     msg="${out//$'\n'/ }"
     msg="${msg#Error: }"
     printf 'lane-mail-serve: %s\n' "$(oneline "$msg")" >&2

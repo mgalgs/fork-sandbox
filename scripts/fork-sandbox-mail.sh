@@ -21,7 +21,7 @@
 #                              [--upstream-head <branch>:<sha>]
 #                              [--upstream-state closed|open]
 #        fork-sandbox-mail.sh send|reply --emit ...   (print, do not store)
-#        fork-sandbox-mail.sh ingest [--peer <name>] < message
+#        fork-sandbox-mail.sh ingest [--peer <name> [--allow-to <lanes>]] < message
 #        fork-sandbox-mail.sh show <message-id>
 #        fork-sandbox-mail.sh tree <thread-id>
 #        fork-sandbox-mail.sh export <thread-id> --json
@@ -92,6 +92,13 @@
 # ours, or the mail was not for us, and no inbox or watcher would ever see
 # it. This is the receiving half of lane-mail-serve; the peer name comes from
 # its forced command, never from the message.
+# `--allow-to <lane>[,<lane>...]` (needs --peer; bare local lane names)
+# further refuses the whole message unless EVERY To/Cc address, after that
+# normalisation, is one of those lanes on this host -- another local lane,
+# @all or any remote address is refused, naming the first one -- and it
+# refuses an X-Lane-Broadcast header outright, so nothing the inbox reads
+# can put the message in an unlisted lane's inbox. lane-mail-serve passes it
+# from its own --allow-to, to pin a restricted peer to those lanes.
 #
 # `export <thread-id> --json` prints one thread as a JSON object (every
 # header line, the verbatim body, attachment sizes, per-sender counts) for
@@ -1734,6 +1741,11 @@ mail_ingest_fail() {
     return 1
 }
 
+# ingest --allow-to: comma-separated bare lane names this delivery may
+# reach, or empty for no restriction. Set once by cmd_ingest and read by
+# mail_ingest_message (which both the plain and the bundle path call).
+mail_ingest_allow_to=""
+
 # Undoes a partial attachment placement from mail_ingest_message: removes
 # the basenames named in nameref array $5 from directory $1, removes $1
 # itself if $2 says this call created it, and removes thread dir $3 if $4
@@ -1799,6 +1811,10 @@ mail_ingest_message() {
         fi
         name="${BASH_REMATCH[1]}"
         val="${BASH_REMATCH[3]}"
+        if [[ -n "$mail_ingest_allow_to" && "${name^^}" == "X-LANE-BROADCAST" ]]; then
+            mail_ingest_fail "header '$name' is refused from a peer restricted by --allow-to."
+            return 1
+        fi
         if [[ "${name^^}" == "X-ATTACHMENT" ]]; then
             seen_attach+=("$val")
             continue
@@ -1893,6 +1909,22 @@ mail_ingest_message() {
     to="$(mail_validate_addr_list "$to")" || return 1
     [[ -n "$to" ]] || { mail_ingest_fail "To is empty."; return 1; }
     [[ -z "$cc" ]] || { cc="$(mail_validate_addr_list "$cc")" || return 1; }
+    # --allow-to: every recipient must be a listed lane on this host. After
+    # the normalisation above a local lane is exactly a bare `@lane`; a
+    # qualified address names another host and is never listed.
+    if [[ -n "$mail_ingest_allow_to" ]]; then
+        local -a recips=()
+        local r
+        IFS=',' read -ra recips <<< "$to${cc:+,$cc}"
+        for r in "${recips[@]}"; do
+            r="$(mail_trim "$r")"
+            if [[ "$r" == *:* || ",$mail_ingest_allow_to," != *",${r#@},"* ]]; then
+                mail_ingest_fail "recipient '$r' is not a lane this peer may write to (allowed: $mail_ingest_allow_to)."
+                return 1
+            fi
+        done
+    fi
+
     # A delivery from a peer must be for someone here: after normalisation at
     # least one To/Cc address is a bare lane. Otherwise the sender's name for
     # this host differs from ours, or the mail was never meant for us, and
@@ -2154,10 +2186,13 @@ mail_ingest_bundle() {
 # form. Without --peer it is a local write (the sender's own copy of a
 # message, or bundle, it just delivered).
 cmd_ingest() {
-    local peer=""
+    local peer="" allow_to=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --peer) peer="${2:?--peer requires a peer name}"; shift 2 ;;
+            --allow-to)
+                [[ -z "$allow_to" ]] || { mail_ingest_fail "--allow-to may be given only once."; return 1; }
+                allow_to="${2:?--allow-to requires a lane list}"; shift 2 ;;
             -h|--help) usage; exit 0 ;;
             *) echo "Error: ingest: unknown option '$1'." >&2; return 1 ;;
         esac
@@ -2165,6 +2200,20 @@ cmd_ingest() {
     if [[ -n "$peer" && ! "$peer" =~ $LANE_MAIL_HOST_RE ]]; then
         mail_ingest_fail "--peer '$peer' is not a valid peer name."
         return 1
+    fi
+    if [[ -n "$allow_to" ]]; then
+        [[ -n "$peer" ]] || { mail_ingest_fail "--allow-to needs --peer."; return 1; }
+        local -a lanes=()
+        local lane
+        IFS=',' read -ra lanes <<< "$allow_to"
+        [[ "$allow_to" != *, ]] || { mail_ingest_fail "--allow-to '$allow_to' has an empty lane name."; return 1; }
+        for lane in "${lanes[@]}"; do
+            if [[ ! "$lane" =~ $LANE_MAIL_LANE_RE || "$lane" == all || "$lane" == noreply ]]; then
+                mail_ingest_fail "--allow-to lane '$lane' is not an allowed local lane name."
+                return 1
+            fi
+        done
+        mail_ingest_allow_to="$allow_to"
     fi
     local workdir rc=0 size raw marker=$'LANE-MAIL-BUNDLE 1\n' cap is_bundle=0
     workdir="$(mktemp -d "$MAIL_ROOT/.mail.ingest.XXXXXX")"

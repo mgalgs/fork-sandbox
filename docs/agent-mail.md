@@ -700,7 +700,32 @@ unless `--one-way`.
 
 A peer holding a key can fill the receiver's lane-mail store with mail under
 its own host name; the forced command bounds that to the lane-mail root, and
-adding the key is the decision to trust that peer. The fleet store and its
+adding the key is the decision to trust that peer. A peer you do not trust
+that far is pinned to a list of lanes instead (below).
+
+**A restricted peer: `--allow-to`.** The forced command can also name the
+only local lanes the peer may write to:
+
+```
+command="lane-mail-serve --peer beta --allow-to helper",restrict ssh-ed25519 AAAA... lane-mail@beta
+```
+
+With it, a delivered message (plain or bundle) is stored only if every `To`
+and `Cc` address is one of the listed lanes on this host, after the usual
+qualification (so `@helper:<this host>` on the wire; a bare `@helper` is in
+the sender's frame and names *its* lane). Any other recipient -- another
+local lane, `@all`, a lane on any other host -- refuses the whole message
+(nothing stored, exit 1, one stderr line naming the first refused address),
+and an `X-Lane-Broadcast` header is refused outright, so nothing the inbox
+reads can surface the message in an unlisted lane. This is for a host in a
+separate world, such as another person's sessions, whose only legitimate
+need is one lane here: reaching any other lane would break the isolation
+between the two worlds even though `From` is already forced to the peer.
+The value is a comma-separated list of bare lane names (a leading `@` is
+allowed); `all`, `noreply`, a malformed list or a second `--allow-to` is
+refused as a request (exit 2). `ping` is unaffected. `lane-mail-peer add`
+does not write this option -- it is for trusted peers -- so write a
+restricted peer's line by hand. The fleet store and its
 postmaster are untouched: they never route `@lane:host`, and a thread
 addressing one is treated like any name the postmaster cannot resolve.
 

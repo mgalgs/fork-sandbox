@@ -417,6 +417,116 @@ check "the server wrote nothing outside its root" \
 check "no scratch files are left in the root" "" \
     "$(find "$scratch/beta/root" -maxdepth 1 -name '.*' ! -name . | grep -E 'ingest|body|xhost' | head -2)"
 
+echo "== lane-mail-serve --allow-to: a peer pinned to listed lanes =="
+# mkmsg <n> <To> [Cc] [extra header line]: a portable message from @fe:alpha
+# with its own ids (one hex digit repeated), as beta's serve receives it.
+mkmsg() {
+    local n="$1" to="$2" cc="${3:-}" extra="${4:-}" id
+    id="$(printf '%s%s%s%s%s%s%s%s-%s%s%s%s-4%s%s%s-8%s%s%s-%s' "$n" "$n" "$n" "$n" "$n" "$n" "$n" "$n" \
+        "$n" "$n" "$n" "$n" "$n" "$n" "$n" "$n" "$n" "$n" "$n$n$n$n$n$n$n$n$n$n$n$n")"
+    awk -v id="$id" -v to="$to" -v cc="$cc" -v extra="$extra" '
+        !done && /^Message-ID: / { print "Message-ID: " id; next }
+        !done && /^Thread-ID: / { print "Thread-ID: " id; next }
+        !done && /^To: / { print "To: " to; if (cc != "") print "Cc: " cc; if (extra != "") print extra; next }
+        !done && /^$/ { done = 1 }
+        { print }' "$portable" > "$scratch/allow-$n.msg"
+    printf '%s' "$id"
+}
+inbox_ids() { hb inbox "$1" --all | cut -f1 | sort | tr '\n' ' '; }
+# sorted_ids <space-separated id lists...>: one list in inbox_ids' form.
+sorted_ids() { printf '%s\n' "$@" | tr ' ' '\n' | sed '/^$/d' | sort | tr '\n' ' '; }
+allowed() {
+    # allowed <label> <msg file> [serve args...]: stored, acknowledged.
+    local label="$1" f="$2" id out rc; shift 2
+    id="$(sed -n 's/^Message-ID: //p' "$f")"
+    out="$(serve deliver "$f" "$@" 2>"$scratch/serve.err")"; rc=$?
+    check "$label" "0 ok $id" "$rc $out"
+}
+rejected() {
+    # rejected <label> <msg file> <address the error must name> [serve args...]
+    local label="$1" f="$2" want="$3" before rc; shift 3
+    before="$(msgs beta)"
+    serve deliver "$f" "$@" >"$scratch/serve.out" 2>"$scratch/serve.err"; rc=$?
+    if [[ "$rc" == 1 && "$(msgs beta)" == "$before" ]] && one_line "$scratch/serve.err" &&
+        [[ ! -s "$scratch/serve.out" ]] && grep -qF "'$want'" "$scratch/serve.err"; then
+        ok "$label"
+    else
+        no "$label" "rc=$rc stored=$before->$(msgs beta) err=$(cat "$scratch/serve.err")"
+    fi
+}
+helper_before="$(inbox_ids helper)"; other_before="$(inbox_ids other)"; x_before="$(inbox_ids x)"
+a1="$(mkmsg a '@helper:beta')"
+allowed "a message to @helper:<this host> is stored" "$scratch/allow-a.msg" --peer alpha --allow-to helper
+contains "and lands in helper's inbox" "$(inbox_ids helper)" "$a1"
+a2="$(mkmsg b '@helper:beta' '@helper:beta')"
+allowed "To and Cc both naming the listed lane is stored" "$scratch/allow-b.msg" --peer alpha --allow-to @helper
+a3="$(mkmsg c '@other:beta')"
+allowed "a multi-lane list admits each listed lane" "$scratch/allow-c.msg" --peer alpha --allow-to helper,other
+contains "and it lands in that lane's inbox" "$(inbox_ids other)" "$a3"
+a4="$(mkmsg d '@helper:beta')"
+allowed "--allow-to=<list> is accepted too" "$scratch/allow-d.msg" --peer alpha --allow-to=helper
+
+mkmsg 1 '@other:beta' >/dev/null
+rejected "another local lane is refused" "$scratch/allow-1.msg" '@other' --peer alpha --allow-to helper
+mkmsg 2 '@helper:beta, @other:beta' >/dev/null
+rejected "a mix of allowed and not in To is refused" "$scratch/allow-2.msg" '@other' --peer alpha --allow-to helper
+mkmsg 3 '@helper:beta' '@other:beta' >/dev/null
+rejected "an unlisted Cc is refused" "$scratch/allow-3.msg" '@other' --peer alpha --allow-to helper
+mkmsg 4 '@all:beta' >/dev/null
+rejected "@all is refused" "$scratch/allow-4.msg" '@all' --peer alpha --allow-to helper
+mkmsg 5 '@helper:beta' '@all:beta' >/dev/null
+rejected "@all in Cc beside the listed lane is refused" "$scratch/allow-5.msg" '@all' --peer alpha --allow-to helper
+mkmsg 6 '@helper:gamma, @helper:beta' >/dev/null
+rejected "the listed lane on another host is refused" "$scratch/allow-6.msg" '@helper:gamma' --peer alpha --allow-to helper
+mkmsg 7 '@helper' >/dev/null
+rejected "a bare @helper (the sender's lane) is refused" "$scratch/allow-7.msg" '@helper:alpha' --peer alpha --allow-to helper
+mkmsg 8 '@helper:beta' '' 'X-Lane-Broadcast: @other' >/dev/null
+serve deliver "$scratch/allow-8.msg" --peer alpha --allow-to helper >/dev/null 2>"$scratch/serve.err"; rc=$?
+check "an X-Lane-Broadcast header is refused, one line" "1 1" "$rc $(wc -l < "$scratch/serve.err" | tr -d ' ')"
+contains "the broadcast refusal names the header" "$(cat "$scratch/serve.err")" "X-Lane-Broadcast"
+mkmsg 9 '@x:beta, @other:beta' >/dev/null
+allowed "without --allow-to the same multi-lane message is stored as before" "$scratch/allow-9.msg" --peer alpha
+
+a9="$(sed -n 's/^Message-ID: //p' "$scratch/allow-9.msg")"
+check "nothing accepted under --allow-to helper reached @other" \
+    "$(sorted_ids "$other_before" "$a3" "$a9")" "$(inbox_ids other)"
+check "nor @x" "$(sorted_ids "$x_before" "$a9")" "$(inbox_ids x)"
+check "helper holds exactly the accepted messages" "$(sorted_ids "$helper_before" "$a1" "$a2" "$a4")" "$(inbox_ids helper)"
+
+# A bundle follows the same rule: emit one from alpha for each recipient.
+mkbundle() {
+    FORK_SANDBOX_MAIL_ROOT="$scratch/emit-root" FORK_SANDBOX_CONFIG_DIR="$scratch/alpha/cfg" \
+        bash -c 'printf "bundled\n" | "$0" send --emit --from @fe --to "$1" --subject bundle --body - --attach "$2"' \
+        "$scripts/fork-sandbox-mail.sh" "$1" "$scratch/att.txt" > "$2" 2>/dev/null
+}
+mkbundle @helper:beta "$scratch/bundle-ok"
+mkbundle '@helper:beta, @other:beta' "$scratch/bundle-bad"
+check "the bundle fixtures are bundles" "LANE-MAIL-BUNDLE 1 LANE-MAIL-BUNDLE 1" \
+    "$(head -n1 "$scratch/bundle-ok") $(head -n1 "$scratch/bundle-bad")"
+bad_tid="$(sed -n 's/^Thread-ID: //p' "$scratch/bundle-bad" | head -n1)"
+rejected "a bundle with an unlisted recipient is refused" "$scratch/bundle-bad" '@other' --peer alpha --allow-to helper
+check "and leaves no thread or attachment behind" "no" "$([[ -e "$scratch/beta/root/threads/$bad_tid" ]] && echo yes || echo no)"
+bid="$(sed -n 's/^Message-ID: //p' "$scratch/bundle-ok" | head -n1)"
+out="$(serve deliver "$scratch/bundle-ok" --peer alpha --allow-to helper 2>"$scratch/serve.err")"; rc=$?
+check "a bundle to the listed lane is stored" "0 ok $bid" "$rc $out"
+contains "and lands in helper's inbox" "$(inbox_ids helper)" "$bid"
+lacks "but not @other's" "$(inbox_ids other)" "$bid"
+
+before_b="$(msgs beta)"
+for bad in '' all @all noreply @noreply 'helper,' ',helper' 'helper,,other' @ 'Bad' 'helper:beta' '@@helper' 'helper other'; do
+    refused "--allow-to '$bad' is refused as a request" deliver 2 --peer alpha --allow-to "$bad"
+done
+refused "--allow-to=all is refused as a request" deliver 2 --peer alpha --allow-to=all
+refused "--allow-to with no value is refused" deliver 2 --peer alpha --allow-to
+refused "a second --allow-to is refused" deliver 2 --peer alpha --allow-to helper --allow-to other
+refused "a second --allow-to is refused even when identical" deliver 2 --peer alpha --allow-to helper --allow-to=helper
+refused "--allow-to still needs --peer" deliver 2 --allow-to helper
+check "bad --allow-to requests stored nothing" "$before_b" "$(msgs beta)"
+out="$(serve ping /dev/null --peer alpha --allow-to helper 2>/dev/null)"
+check "ping is unaffected by --allow-to" "pong beta" "$out"
+contains "--help documents --allow-to" "$(PATH="$scratch/beta/bin:$PATH" "$scratch/beta/bin/lane-mail-serve" --help)" \
+    'command="lane-mail-serve --peer beta --allow-to helper",restrict'
+
 check "lane-mail.sh works with no scripts dir on PATH (non-interactive ssh)" "$id1" \
     "$(env PATH=/usr/bin:/bin FORK_SANDBOX_CONFIG_DIR="$scratch/beta/cfg" "$scratch/beta/bin/lane-mail.sh" inbox x --all | cut -f1 | grep -Fx "$id1")"
 
