@@ -141,6 +141,9 @@ done
 allow_list=""
 if (( allow_to_given )); then
     [[ -n "$allow_to" ]] || refuse "--allow-to needs a lane list"
+    # Before splitting: `read` stops at a newline, so a list with one could
+    # parse to nothing and silently drop the restriction.
+    [[ "$allow_to" =~ ^[@a-z0-9,-]+$ ]] || refuse "--allow-to '$(oneline "$allow_to")' has a character no lane name can contain"
     IFS=',' read -ra allow_parts <<< "$allow_to"
     [[ "$allow_to" != *, ]] || refuse "--allow-to '$allow_to' has an empty lane name"
     for lane in "${allow_parts[@]}"; do
@@ -152,6 +155,7 @@ if (( allow_to_given )); then
         esac
         allow_list="${allow_list:+$allow_list,}$lane"
     done
+    [[ -n "$allow_list" ]] || refuse "--allow-to needs a lane list"
 fi
 
 request="${SSH_ORIGINAL_COMMAND:-}"

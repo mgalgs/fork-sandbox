@@ -513,13 +513,20 @@ contains "and lands in helper's inbox" "$(inbox_ids helper)" "$bid"
 lacks "but not @other's" "$(inbox_ids other)" "$bid"
 
 before_b="$(msgs beta)"
-for bad in '' all @all noreply @noreply 'helper,' ',helper' 'helper,,other' @ 'Bad' 'helper:beta' '@@helper' 'helper other'; do
-    refused "--allow-to '$bad' is refused as a request" deliver 2 --peer alpha --allow-to "$bad"
+# Each must be refused by the --allow-to checks, not by a parser that does
+# not know the option ("unknown argument").
+allow_to_refused() {
+    refused "$@"
+    lacks "$1 (by --allow-to's own check)" "$(<"$scratch/serve.err")" "unknown argument"
+}
+for bad in '' all @all noreply @noreply 'helper,' ',helper' 'helper,,other' @ 'Bad' 'helper:beta' '@@helper' 'helper other' \
+    $'\nhelper' $'helper\nother' $'helper\t'; do
+    allow_to_refused "--allow-to '${bad//$'\n'/\\n}' is refused as a request" deliver 2 --peer alpha --allow-to "$bad"
 done
-refused "--allow-to=all is refused as a request" deliver 2 --peer alpha --allow-to=all
-refused "--allow-to with no value is refused" deliver 2 --peer alpha --allow-to
-refused "a second --allow-to is refused" deliver 2 --peer alpha --allow-to helper --allow-to other
-refused "a second --allow-to is refused even when identical" deliver 2 --peer alpha --allow-to helper --allow-to=helper
+allow_to_refused "--allow-to=all is refused as a request" deliver 2 --peer alpha --allow-to=all
+allow_to_refused "--allow-to with no value is refused" deliver 2 --peer alpha --allow-to
+allow_to_refused "a second --allow-to is refused" deliver 2 --peer alpha --allow-to helper --allow-to other
+allow_to_refused "a second --allow-to is refused even when identical" deliver 2 --peer alpha --allow-to helper --allow-to=helper
 refused "--allow-to still needs --peer" deliver 2 --allow-to helper
 check "bad --allow-to requests stored nothing" "$before_b" "$(msgs beta)"
 out="$(serve ping /dev/null --peer alpha --allow-to helper 2>/dev/null)"

@@ -2205,7 +2205,10 @@ cmd_ingest() {
         [[ -n "$peer" ]] || { mail_ingest_fail "--allow-to needs --peer."; return 1; }
         local -a lanes=()
         local lane
+        # `read` stops at a newline: reject one before it can empty the list.
+        [[ "$allow_to" =~ ^[a-z0-9,-]+$ ]] || { mail_ingest_fail "--allow-to has a character no lane name can contain."; return 1; }
         IFS=',' read -ra lanes <<< "$allow_to"
+        (( ${#lanes[@]} )) || { mail_ingest_fail "--allow-to names no lane."; return 1; }
         [[ "$allow_to" != *, ]] || { mail_ingest_fail "--allow-to '$allow_to' has an empty lane name."; return 1; }
         for lane in "${lanes[@]}"; do
             if [[ ! "$lane" =~ $LANE_MAIL_LANE_RE || "$lane" == all || "$lane" == noreply ]]; then
