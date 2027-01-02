@@ -5,6 +5,8 @@
 # Usage:
 #   tmux-reap.sh                          reap $TMUX_PANE, then sweep
 #   tmux-reap.sh --delay SECS             same, after waiting SECS
+#   tmux-reap.sh --after-pid PID [--after-pid PID ...] [--delay SECS]
+#                                         same, once every PID has exited
 #   tmux-reap.sh --sweep [--grace SECS]   sweep only
 #   tmux-reap.sh -h | --help
 #
@@ -13,6 +15,10 @@
 #                     last words stay readable meanwhile. The caller's own
 #                     running-command timer is the countdown; interrupting
 #                     the command cancels the reap.
+#   --after-pid PID   wait until process PID has exited before the delay
+#                     and the reap; repeatable, the reap waits for all of
+#                     them. Each PID must exist at start (else exit 1,
+#                     nothing reaped).
 #   --grace SECS      for --sweep: close panes reaped at least SECS ago
 #                     (default 10800, 3h).
 #   --term-wait SECS  for --sweep: how long to wait after SIGTERM before
@@ -37,6 +43,17 @@
 # saved continuously, so a signal loses nothing already shown.
 #
 # It never sends keys into any pane.
+#
+# --after-pid arms a reap at handoff time for a session whose own work (a
+# long test run, say) is still going: run it as a background command and
+# the pane is retired once that work ends, without the session having to
+# remember. Each PID's start time (/proc/<pid>/stat field 22) is recorded
+# at launch, and a PID counts as exited once /proc/<pid> is gone, its
+# start time changed (the PID was reused), or it is a zombie. It polls
+# every 2 seconds and never signals the named processes. A PID that does not exist at launch
+# is refused rather than ignored: a typo would otherwise reap a pane whose
+# real work is still running, and the later sweep would SIGTERM that work.
+# Interrupting the command cancels the reap, as with --delay.
 
 set -euo pipefail
 
@@ -46,6 +63,7 @@ grace_set=
 term_wait=30
 mode=reap
 delay=0
+after_pids=()
 
 usage() { sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//; /^$/d'; }
 
@@ -63,6 +81,12 @@ while (( $# )); do
         --grace) num --grace "${2:-}"; grace="$2"; grace_set=1; shift 2 ;;
         --term-wait) num --term-wait "${2:-}"; term_wait="$2"; shift 2 ;;
         --delay) num --delay "${2:-}"; delay="$2"; shift 2 ;;
+        --after-pid)
+            if [[ ! "${2:-}" =~ ^[1-9][0-9]{0,9}$ ]]; then
+                echo "Error: --after-pid needs a positive process id" >&2
+                exit 1
+            fi
+            after_pids+=("$2"); shift 2 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
@@ -77,6 +101,24 @@ if [[ "$mode" == sweep && "$delay" != 0 ]]; then
     echo "Error: --delay applies to a reap, not --sweep" >&2
     exit 1
 fi
+if [[ "$mode" == sweep && ${#after_pids[@]} -gt 0 ]]; then
+    echo "Error: --after-pid applies to a reap, not --sweep" >&2
+    exit 1
+fi
+
+# Start time (field 22 of /proc/<pid>/stat) of pid $1, followed by " Z"
+# when it is a zombie (its work is over, only its parent has not collected
+# it yet); fails when there is no such process. The command name (field 2)
+# may hold spaces and parens, so fields are counted from after its paren.
+proc_start() {
+    local s
+    local -a f
+    { IFS= read -r s < "/proc/$1/stat"; } 2>/dev/null || return 1
+    read -ra f <<<"${s##*) }"
+    [[ -n "${f[19]:-}" ]] || return 1
+    printf '%s' "${f[19]}"
+    [[ "${f[0]}" != Z ]] || printf ' Z'
+}
 
 # Session name of a pane id, empty if the pane is gone. (display-message -t
 # on a vanished id falls back to some current pane, so look the id up.)
@@ -129,6 +171,29 @@ sweep() {
     done < <(tmux list-panes -s -t "=$session" -F '#{pane_id} #{pane_pid} #{@reaped_at}' 2>/dev/null)
     (( closed > 0 )) || echo "Nothing to close in session $session."
 }
+
+if [[ "$mode" == reap && ${#after_pids[@]} -gt 0 ]]; then
+    : "${TMUX_PANE:?TMUX_PANE must be set: this reaps the calling pane}"
+    declare -A after_start=()
+    for p in "${after_pids[@]}"; do
+        if ! after_start[$p]=$(proc_start "$p"); then
+            echo "Error: --after-pid $p: no such process; nothing reaped" >&2
+            exit 1
+        fi
+        after_start[$p]="${after_start[$p]% Z}"
+    done
+    while :; do
+        waiting=0
+        for p in "${!after_start[@]}"; do
+            if [[ "$(proc_start "$p" || true)" == "${after_start[$p]}" ]]; then
+                waiting=1
+                break
+            fi
+        done
+        (( waiting )) || break
+        sleep 2
+    done
+fi
 
 if [[ "$mode" == reap && "$delay" != 0 ]]; then
     : "${TMUX_PANE:?TMUX_PANE must be set: this reaps the calling pane}"

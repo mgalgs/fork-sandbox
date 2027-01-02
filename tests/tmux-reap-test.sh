@@ -45,7 +45,7 @@ exists() { [[ "$(tmux display-message -p -t "$1" '#{pane_id}' 2>/dev/null)" == "
 
 printf '== tmux-reap.sh ==\n'
 
-"$reap" --help | grep -q 'Usage:' && ok "--help prints usage" || no "--help prints usage"
+grep -q "Usage:" <<<"$("$reap" --help)" && ok "--help prints usage" || no "--help prints usage"
 
 # A pane that will be reaped, and an innocent bystander in `main`.
 victim="$(tmux new-window -d -t main: -P -F '#{pane_id}' "sleep 601")"
@@ -152,6 +152,86 @@ sleep 5
     && ok "killing the wait cancels the reap" || no "killing the wait cancels the reap"
 [[ -z "$(tmux display-message -p -t "$kept" '#{@reaped_at}')" ]] \
     && ok "a cancelled reap stamps nothing" || no "a cancelled reap stamps nothing"
+
+printf '== --after-pid ==\n'
+
+session_of() { tmux display-message -p -t "$1" '#{session_name}' 2>/dev/null; }
+
+# The reap waits for every named process, not just the first to exit.
+sleep 3 & w1=$!
+sleep 7 & w2=$!
+after="$(tmux new-window -d -t main: -P -F '#{pane_id}' "sleep 612")"
+TMUX_PANE="$after" "$reap" --after-pid "$w1" --after-pid "$w2" >"$tmp/after.out" 2>&1 &
+bg=$!
+sleep 1
+[[ "$(session_of "$after")" == main ]] \
+    && ok "--after-pid: no reap while both processes run" || no "--after-pid: no reap while both processes run"
+wait "$w1"
+sleep 3
+[[ "$(session_of "$after")" == main ]] \
+    && ok "--after-pid: no reap after only one process exited" || no "--after-pid: no reap after only one process exited" "$(cat "$tmp/after.out")"
+wait "$w2"
+wait "$bg"; rc=$?
+[[ $rc == 0 && "$(session_of "$after")" == reaped ]] \
+    && ok "--after-pid: reaped once every process exited" || no "--after-pid: reaped once every process exited" "rc=$rc $(cat "$tmp/after.out")"
+[[ "$(tmux display-message -p -t "$after" '#{@reaped_at}')" =~ ^[0-9]+$ ]] \
+    && ok "--after-pid: the reap stamps @reaped_at" || no "--after-pid: the reap stamps @reaped_at"
+
+# An exited process its parent has not collected yet (a zombie) is done.
+# (bash collects its own children at once, so a non-waiting parent makes one.)
+zfifo="$tmp/zombie"
+mkfifo "$zfifo"
+python3 -c 'import os, sys, time
+p = os.fork()
+if p == 0:
+    time.sleep(1)
+    os._exit(0)
+print(p, flush=True)
+time.sleep(30)' >"$zfifo" &
+zparent=$!
+read -r zpid <"$zfifo"
+zomb="$(tmux new-window -d -t main: -P -F '#{pane_id}' "sleep 613")"
+TMUX_PANE="$zomb" timeout 20 "$reap" --after-pid "$zpid" >/dev/null 2>&1; rc=$?
+[[ "$(awk '{print $3}' "/proc/$zpid/stat" 2>/dev/null)" == Z ]] \
+    && ok "--after-pid: the zombie test made a zombie" || no "--after-pid: the zombie test made a zombie"
+kill "$zparent" 2>/dev/null; wait "$zparent" 2>/dev/null
+[[ $rc == 0 && "$(session_of "$zomb")" == reaped ]] \
+    && ok "--after-pid: a zombie counts as exited" || no "--after-pid: a zombie counts as exited" "rc=$rc"
+
+# A pid that does not exist at start is refused, naming it; nothing reaped.
+sleep 0 & gone=$!
+wait "$gone"
+alive_w=""; sleep 30 & alive_w=$!
+typo="$(tmux new-window -d -t main: -P -F '#{pane_id}' "sleep 614")"
+out="$(TMUX_PANE="$typo" timeout 20 "$reap" --after-pid "$alive_w" --after-pid "$gone" 2>&1)"; rc=$?
+[[ $rc != 0 && $rc != 124 ]] && ok "--after-pid: a missing pid is refused" || no "--after-pid: a missing pid is refused" "rc=$rc"
+[[ "$out" == *"$gone"* ]] && ok "--after-pid: the refusal names the pid" || no "--after-pid: the refusal names the pid" "$out"
+[[ "$(session_of "$typo")" == main && -z "$(tmux display-message -p -t "$typo" '#{@reaped_at}')" ]] \
+    && ok "--after-pid: a refused reap reaps nothing" || no "--after-pid: a refused reap reaps nothing"
+kill "$alive_w" 2>/dev/null; wait "$alive_w" 2>/dev/null
+
+TMUX_PANE="$typo" timeout 20 "$reap" --sweep --after-pid "$$" >/dev/null 2>&1; rc=$?
+[[ $rc != 0 && $rc != 124 ]] && ok "--after-pid with --sweep refused" || no "--after-pid with --sweep refused" "rc=$rc"
+for bad in 0 -5 abc ""; do
+    TMUX_PANE="$typo" timeout 20 "$reap" --after-pid "$bad" >/dev/null 2>&1; rc=$?
+    [[ $rc != 0 && $rc != 124 ]] && ok "--after-pid '$bad' refused" || no "--after-pid '$bad' refused" "rc=$rc"
+done
+[[ "$(session_of "$typo")" == main ]] \
+    && ok "--after-pid: bad arguments reap nothing" || no "--after-pid: bad arguments reap nothing"
+
+# Killing the waiting command cancels the reap; the watched process lives on.
+sleep 60 & w3=$!
+kept2="$(tmux new-window -d -t main: -P -F '#{pane_id}' "sleep 615")"
+TMUX_PANE="$kept2" "$reap" --after-pid "$w3" >/dev/null 2>&1 &
+bg=$!
+sleep 1
+kill -TERM "$bg"
+wait "$bg" 2>/dev/null
+kill -0 "$w3" 2>/dev/null && ok "--after-pid never signals the watched process" || no "--after-pid never signals the watched process"
+kill "$w3" 2>/dev/null; wait "$w3" 2>/dev/null
+sleep 3
+[[ "$(session_of "$kept2")" == main ]] \
+    && ok "--after-pid: killing the wait cancels the reap" || no "--after-pid: killing the wait cancels the reap"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))
