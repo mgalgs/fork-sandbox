@@ -3,9 +3,9 @@
 #
 # Usage: source "$script_dir/lane-mail-lib.sh"   (not run directly)
 #
-# Sourced by lane-mail.sh, lane-mail-serve and fork-sandbox-mail.sh, so the
-# three agree on where lane mail lives, what a host name looks like, and
-# which host this is. Defines no commands of its own.
+# Sourced by lane-mail.sh, lane-mail-serve, fork-sandbox-mail.sh and
+# lane-mail-watch.sh, so they agree on where lane mail lives, what a host
+# name looks like, and which host this is. Defines no commands of its own.
 #
 # LANE_MAIL_ROOT is the fixed lane-mail store (see lane-mail.sh's header for
 # why it is a constant and never a parameter). It lives here, once, so the

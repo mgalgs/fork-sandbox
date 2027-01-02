@@ -359,7 +359,7 @@ PLUMBING=(
     fork-sandbox-runner.sh
     fork-sandbox-stop-guard.sh
     lane-mail-kv.py           # run by lane-mail.sh kv
-    lane-mail-lib.sh          # sourced by lane-mail.sh, lane-mail-serve and fork-sandbox-mail.sh
+    lane-mail-lib.sh          # sourced by lane-mail.sh, lane-mail-serve, fork-sandbox-mail.sh and lane-mail-watch.sh
     sandbox-backend-bwrap
     sandbox-backend-container
 )
