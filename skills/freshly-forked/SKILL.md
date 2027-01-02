@@ -124,7 +124,10 @@ writing a detailed handoff so nothing gets dropped.
    AFTER launching the continuation, run `lane-mail.sh unregister` in
    THIS session: an outgoing session still registered gets stop-blocked
    on -- and may mark seen, i.e. steal -- mail that belongs to its
-   successor.
+   successor. This session's own watcher then exits 3 on its own within
+   a poll or two; exit 3 means do not relaunch it. If it wakes you with
+   mail instead and says the mail is for the successor, leave that mail
+   unread and do not relaunch.
 
 5. **Confirm** to the user that the handoff is ready and the new session
    is running in the split beside this one.
@@ -137,8 +140,9 @@ writing a detailed handoff so nothing gets dropped.
    lane-mail watcher and the ack wait are the exceptions.
    - If there are any, name them in the handoff's In Progress section as
      owned by the old session. Have the continuation adopt whatever it
-     can relaunch cleanly. Keep watching the rest here, and make the
-     **last line** of your final message, on its own, exactly:
+     can relaunch cleanly. Keep watching the rest here. Unless the reap
+     is armed (see "something remains" below), make the **last line** of
+     your final message, on its own, exactly:
 
      **Don't close this session until its ongoing tasks complete. I'll
      tell you when it's safe to close.**
@@ -162,6 +166,20 @@ writing a detailed handoff so nothing gets dropped.
      `reaped`, and a later reap closes it with SIGTERM once it is 3
      hours old, keeping the transcript. To keep it after that, move its
      window out of `reaped` before the 3 hours are up.
-   - **Exit 0, but something remains:** stay. When the last of it is
-     done and reported, give the retiring line with the time as above,
-     and run `tmux-reap.sh --delay 120` then.
+   - **Exit 0, but something remains:** stay, and arm the reap now so
+     it does not depend on remembering later. Find the PIDs of the work
+     still running (`ps -o pid,etime,args --ppid <claude pid>`, taking
+     the commands you launched, not the lane-mail watcher, the ack wait
+     or MCP servers), then run
+     `tmux-reap.sh --after-pid <pid> [--after-pid <pid> ...] --delay 120`
+     as a background Bash command (`run_in_background: true`). It reaps
+     this pane two minutes after the last of those processes exits. It
+     never signals them, and stopping that background task cancels the
+     reap. In your final message, say the pane will retire itself once
+     those finish, in place of the "Don't close this session" line.
+     When a task's completion wakes you, report its result (to the
+     successor's lane if it now owns the follow-up) within those two
+     minutes. If something remains that has no PID to wait on (a
+     question awaiting the user's answer), skip the armed reap; once it
+     is settled, give the retiring line with the time as above and run
+     `tmux-reap.sh --delay 120`.
