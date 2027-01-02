@@ -114,6 +114,13 @@ lane_mail_peer_dest() {
 # mtime: the registration time, refreshed by the lane-mail hook on every turn
 # of the session (lane-mail-hook.sh). Linux-only: liveness reads /proc.
 
+# Prints the per-user registry directory: one registration file per
+# session, named by the session id. lane-mail.sh and lane-mail-hook.sh set
+# their LANES_DIR to this same path.
+lane_mail_lanes_dir() {
+    printf '/tmp/claude-%s/lane-mail-lanes' "$(id -u)"
+}
+
 # Prints the calling session's id (empty when neither variable is set).
 lane_mail_session_id() {
     printf '%s' "${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"

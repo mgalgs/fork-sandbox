@@ -37,8 +37,30 @@
 # on the 5th failure in a row it prints the error line and exits 1, so a
 # broken store wakes the session instead of hanging it silently. --wait
 # combined with --once is refused (exit 2).
+#
+# A --wait watcher started by a session registered to <lane> (see "Session
+# registrations" in lane-mail-lib.sh) is owned by that session: it also
+# exits when the session gives the lane up, so a session that unregistered
+# at handoff is not woken for mail that now belongs to its successor. On
+# each poll it re-reads the session's registration; once it is gone, or
+# names another lane, on two polls in a row, the watcher prints one line
+# saying so and exits 3. Exit 3 means: do NOT relaunch the watcher. Unread
+# mail on the same poll wins (printed, exit 0). A registration that cannot
+# be read, or a registry directory that cannot be searched, never counts
+# as gone -- a false exit would leave a live lane deaf -- and the watcher
+# keeps waiting. Without a session id, or when the session is not
+# registered to <lane> at startup (an operator's terminal, a test, a
+# dashboard), the watcher never exits 3. Streaming mode and --once do not
+# look at registrations.
+#
+# Exit codes (--wait): 0 mail printed; 1 the scan failed 5 times in a row;
+# 2 usage error; 3 this session no longer holds <lane>, do not relaunch.
 
 set -euo pipefail
+
+script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck disable=SC1091  # plain shellcheck cannot follow it; use -x
+source "$script_dir/lane-mail-lib.sh"
 
 lane="${1:?Usage: lane-mail-watch.sh <lane> [--interval SECS] [--once|--wait]}"
 shift
@@ -88,8 +110,40 @@ scan_inbox() {
     return 1
 }
 
+# Prints the registration file of the calling session when that session is
+# registered to $lane right now; prints nothing otherwise.
+owned_reg_file() {
+    local sid file
+    sid="$(lane_mail_session_id)"
+    [[ -n "$sid" && "$sid" != */* && "$sid" != .* ]] || return 0
+    file="$(lane_mail_lanes_dir)/$sid"
+    [[ -f "$file" ]] && lane_mail_reg_read "$file" || return 0
+    # shellcheck disable=SC2154  # set by lane_mail_reg_read (lane-mail-lib.sh)
+    [[ "$lm_reg_lane" == "$lane" ]] || return 0
+    printf '%s' "$file"
+}
+
+# For an owned watcher: returns 0 when registration $1 is positively gone
+# or names another lane, 1 when it still names $lane, 2 when that cannot be
+# told (registry unsearchable, a read error) -- never "gone" on doubt.
+reg_released() {
+    local file="$1" dir
+    dir="$(dirname -- "$file")"
+    [[ -d "$dir" && -x "$dir" ]] || return 2
+    if [[ ! -e "$file" ]]; then
+        # Re-check the directory: it may have vanished meanwhile.
+        [[ -d "$dir" && -x "$dir" ]] || return 2
+        return 0
+    fi
+    lane_mail_reg_read "$file" || return 2
+    [[ "$lm_reg_lane" != "$lane" ]] || return 1
+    return 0
+}
+
 if (( wait_mode )); then
     fail_count=0
+    owned_file="$(owned_reg_file)"
+    released_count=0
     while :; do
         if scan_inbox; then
             fail_count=0
@@ -105,6 +159,19 @@ if (( wait_mode )); then
             if (( fail_count >= 5 )); then
                 printf '[lane-mail] @%s: inbox scan failed: %s\n' "$lane" "$unread"
                 exit 1
+            fi
+        fi
+        if [[ -n "$owned_file" ]]; then
+            rc=0
+            reg_released "$owned_file" || rc=$?
+            if (( rc == 0 )); then
+                released_count=$(( released_count + 1 ))
+                if (( released_count >= 2 )); then
+                    printf '[lane-mail] @%s: this session no longer holds @%s; watcher exiting, do not relaunch it\n' "$lane" "$lane"
+                    exit 3
+                fi
+            else
+                released_count=0
             fi
         fi
         sleep "$interval"

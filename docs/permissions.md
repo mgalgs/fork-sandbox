@@ -195,7 +195,8 @@ for its path under `~/.claude/scripts`.
 <lane>` in a loop and prints what comes back. It mutates nothing. Its
 `--wait` mode is the same read-only loop with a different exit condition —
 it blocks until that call returns something, then exits — so the same
-approval covers it.
+approval covers it. A `--wait` watcher owned by a registered session also
+reads that session's own registration file, and exits when it is gone.
 
 ## context-usage.sh
 

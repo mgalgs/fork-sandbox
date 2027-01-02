@@ -414,7 +414,9 @@ lane-mail-watch.sh <lane> --wait     # run_in_background; exits when mail lands
 
 Handle the mail, mark it `lane-mail.sh seen <lane> <id>...`, then launch
 `--wait` again. Relaunching before marking fires again at once on the same
-messages.
+messages. A watcher launched by a session registered to that lane exits 3
+once the session runs `lane-mail.sh unregister` (at handoff): do not
+relaunch it, the lane's mail is the successor's now.
 
 `lane-mail.sh lanes` lists the lanes there are: registered (`live` while a
 registering session's Claude Code process still runs, `stale` once none

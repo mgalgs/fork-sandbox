@@ -10,6 +10,7 @@
 #
 # Usage: tests/lane-mail-watch-test.sh
 
+# shellcheck disable=SC2015  # A && ok || no: ok never fails
 set -uo pipefail
 
 repo_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
@@ -21,7 +22,15 @@ ok() { printf '  ok    %s\n' "$1"; pass=$(( pass + 1 )); }
 no() { printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2"; fail=$(( fail + 1 )); }
 
 scratch="$(mktemp -d)"
-trap 'rm -rf -- "$scratch"' EXIT
+# Registrations live in the fixed per-user registry (as in lane-mail-test.sh);
+# this test only ever writes files named by its own invented session ids.
+reg_dir="/tmp/claude-$(id -u)/lane-mail-lanes"
+sid_base="watch-test-$$-$RANDOM"
+cleanup() {
+    rm -f -- "$reg_dir/$sid_base"-*
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
 
 stub_bin="$scratch/bin"
 mkdir -p "$stub_bin"
@@ -30,6 +39,7 @@ cat >"$stub_bin/lane-mail.sh" <<'STUB'
 # Test stub: serves TSV inbox lines from $INBOX_FILE. $FAIL_COUNTDOWN, if
 # set to a positive integer, is decremented on every call and makes that
 # call fail (nonzero exit, message on stderr) until it reaches zero.
+# shellcheck disable=SC2015  # A && ok || no: ok never fails
 set -uo pipefail
 cmd="${1:-}"; shift || true
 case "$cmd" in
@@ -66,6 +76,7 @@ run_wait() {
     # run_wait <dir> [extra watcher args...]
     local dir="$1"; shift
     PATH="$stub_bin:$PATH" INBOX_FILE="$dir/inbox.tsv" FAIL_COUNTDOWN_FILE="$dir/countdown" \
+        env -u CLAUDE_CODE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID \
         timeout 10 "$watcher" testlane --interval 0.1 --wait "$@"
 }
 
@@ -199,6 +210,130 @@ if (( rc11 == 0 )) && [[ "$out11" == "[lane-mail] @testlane: inbox scan failed: 
 else
     no "--once: a failed scan prints one error line with the stderr text" "rc=$rc11 out=$out11"
 fi
+
+echo "== an owned watcher exits 3 once its session unregisters =="
+mkdir -p "$reg_dir"
+# run_owned <dir> <sid> [timeout]: --wait as session <sid>; output and rc to files.
+run_owned() {
+    local dir="$1" sid="$2" t="${3:-10}"
+    PATH="$stub_bin:$PATH" INBOX_FILE="$dir/inbox.tsv" FAIL_COUNTDOWN_FILE="$dir/countdown" \
+        env -u ANTIGRAVITY_CONVERSATION_ID CLAUDE_CODE_SESSION_ID="$sid" \
+        timeout "$t" "$watcher" testlane --interval 0.1 --wait >"$dir/out" 2>&1
+    echo $? >"$dir/rc"
+}
+dir12="$scratch/case12"; new_env "$dir12"
+sid12="$sid_base-a"
+printf 'testlane\n' >"$reg_dir/$sid12"
+run_owned "$dir12" "$sid12" &
+bg12=$!
+sleep 0.5
+if [[ ! -s "$dir12/rc" ]]; then
+    ok "owned: keeps waiting while the session holds the lane"
+else
+    no "owned: keeps waiting while the session holds the lane" "rc=$(cat "$dir12/rc") out=$(cat "$dir12/out")"
+fi
+rm -f -- "$reg_dir/$sid12"
+wait "$bg12" 2>/dev/null
+rc12="$(cat "$dir12/rc")"; out12="$(cat "$dir12/out")"
+if (( rc12 == 3 )) && [[ "$out12" == *"no longer holds @testlane"* && "$out12" == *"do not relaunch"* ]] \
+    && [[ "$(wc -l <"$dir12/out")" == 1 ]]; then
+    ok "owned: exits 3 with one line after the session unregisters"
+else
+    no "owned: exits 3 with one line after the session unregisters" "rc=$rc12 out=$out12"
+fi
+
+echo "== an owned watcher exits 3 once its session moves to another lane =="
+dir13="$scratch/case13"; new_env "$dir13"
+sid13="$sid_base-b"
+printf 'testlane\nowner_pid=1\n' >"$reg_dir/$sid13"
+run_owned "$dir13" "$sid13" &
+bg13=$!
+sleep 0.5
+printf 'otherlane\n' >"$reg_dir/$sid13.new" && mv -f -- "$reg_dir/$sid13.new" "$reg_dir/$sid13"
+wait "$bg13" 2>/dev/null
+rc13="$(cat "$dir13/rc")"
+(( rc13 == 3 )) && ok "owned: a registration naming another lane exits 3" \
+    || no "owned: a registration naming another lane exits 3" "rc=$rc13 out=$(cat "$dir13/out")"
+
+echo "== unread mail beats the exit =="
+dir14="$scratch/case14"; new_env "$dir14"
+sid14="$sid_base-c"
+printf 'testlane\n' >"$reg_dir/$sid14"
+# The watcher sees the registration at startup, then both at once: mail
+# unread and the registration gone.
+run_owned "$dir14" "$sid14" &
+bg14=$!
+sleep 0.5
+printf 'm7\tt6\t0\t@sixth\tFor the lane\n' >"$dir14/inbox.tsv.new"
+rm -f -- "$reg_dir/$sid14"; mv -f -- "$dir14/inbox.tsv.new" "$dir14/inbox.tsv"
+wait "$bg14" 2>/dev/null
+rc14="$(cat "$dir14/rc")"; out14="$(cat "$dir14/out")"
+if (( rc14 == 0 )) && [[ "$out14" == "$(expect_line x m7 @sixth 'For the lane')" ]]; then
+    ok "owned: unread mail is printed and exits 0, not 3"
+else
+    no "owned: unread mail is printed and exits 0, not 3" "rc=$rc14 out=$out14"
+fi
+dir14b="$scratch/case14b"; new_env "$dir14b"
+printf 'm8\tt7\t0\t@seventh\tAlready here\n' >"$dir14b/inbox.tsv"
+sid14b="$sid_base-d"
+printf 'testlane\n' >"$reg_dir/$sid14b"
+run_owned "$dir14b" "$sid14b"
+rc14b="$(cat "$dir14b/rc")"
+(( rc14b == 0 )) && ok "owned: mail unread at launch exits 0 as before" \
+    || no "owned: mail unread at launch exits 0 as before" "rc=$rc14b out=$(cat "$dir14b/out")"
+rm -f -- "$reg_dir/$sid14b"
+
+echo "== an unowned watcher ignores registrations =="
+# Registered to another lane at startup: never owned, so later changes
+# to that registration (even removing it) do not end the wait.
+dir15="$scratch/case15"; new_env "$dir15"
+sid15="$sid_base-e"
+printf 'otherlane\n' >"$reg_dir/$sid15"
+run_owned "$dir15" "$sid15" 2 &
+bg15=$!
+sleep 0.5
+rm -f -- "$reg_dir/$sid15"
+wait "$bg15" 2>/dev/null
+rc15="$(cat "$dir15/rc")"
+(( rc15 == 124 )) && [[ ! -s "$dir15/out" ]] && ok "unowned (other lane at startup): keeps waiting" \
+    || no "unowned (other lane at startup): keeps waiting" "rc=$rc15 out=$(cat "$dir15/out")"
+# Not registered at all at startup: a registration appearing then vanishing
+# is ignored too.
+dir16="$scratch/case16"; new_env "$dir16"
+sid16="$sid_base-f"
+run_owned "$dir16" "$sid16" 2 &
+bg16=$!
+sleep 0.5
+printf 'testlane\n' >"$reg_dir/$sid16"; sleep 0.3; rm -f -- "$reg_dir/$sid16"
+wait "$bg16" 2>/dev/null
+rc16="$(cat "$dir16/rc")"
+(( rc16 == 124 )) && ok "unowned (unregistered at startup): keeps waiting" \
+    || no "unowned (unregistered at startup): keeps waiting" "rc=$rc16 out=$(cat "$dir16/out")"
+# No session id at all (an operator's terminal).
+dir17="$scratch/case17"; new_env "$dir17"
+PATH="$stub_bin:$PATH" INBOX_FILE="$dir17/inbox.tsv" FAIL_COUNTDOWN_FILE="$dir17/countdown" \
+    env -u CLAUDE_CODE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID \
+    timeout 1 "$watcher" testlane --interval 0.1 --wait >/dev/null 2>&1; rc17=$?
+(( rc17 == 124 )) && ok "unowned (no session id): keeps waiting" \
+    || no "unowned (no session id): keeps waiting" "rc=$rc17"
+
+echo "== an unreadable registration is not gone =="
+dir18="$scratch/case18"; new_env "$dir18"
+sid18="$sid_base-g"
+printf 'testlane\n' >"$reg_dir/$sid18"
+run_owned "$dir18" "$sid18" 2 &
+bg18=$!
+sleep 0.5
+chmod 000 "$reg_dir/$sid18"
+wait "$bg18" 2>/dev/null
+rc18="$(cat "$dir18/rc")"
+if [[ -r "$reg_dir/$sid18" ]]; then
+    ok "unreadable registration: skipped (running as root, files stay readable)"
+else
+    (( rc18 == 124 )) && ok "owned: an unreadable registration keeps waiting" \
+        || no "owned: an unreadable registration keeps waiting" "rc=$rc18 out=$(cat "$dir18/out")"
+fi
+rm -f -- "$reg_dir/$sid18"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))
