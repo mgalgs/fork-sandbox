@@ -416,7 +416,13 @@ Handle the mail, mark it `lane-mail.sh seen <lane> <id>...`, then launch
 `--wait` again. Relaunching before marking fires again at once on the same
 messages. A watcher launched by a session registered to that lane exits 3
 once the session runs `lane-mail.sh unregister` (at handoff): do not
-relaunch it, the lane's mail is the successor's now.
+relaunch it, the lane's mail is the successor's now. Mail that lands in
+the moment before it notices is still printed (exit 0), followed by a line
+saying the session no longer holds the lane: leave that mail to the
+successor and do not relaunch either. Only a session registered to a lane
+launches `--wait` for it; a watcher launched by any other session never
+exits on its own, so a retired session relaunching one would be woken for
+its successor's mail for good.
 
 `lane-mail.sh lanes` lists the lanes there are: registered (`live` while a
 registering session's Claude Code process still runs, `stale` once none

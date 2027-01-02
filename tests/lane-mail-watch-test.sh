@@ -268,10 +268,18 @@ printf 'm7\tt6\t0\t@sixth\tFor the lane\n' >"$dir14/inbox.tsv.new"
 rm -f -- "$reg_dir/$sid14"; mv -f -- "$dir14/inbox.tsv.new" "$dir14/inbox.tsv"
 wait "$bg14" 2>/dev/null
 rc14="$(cat "$dir14/rc")"; out14="$(cat "$dir14/out")"
-if (( rc14 == 0 )) && [[ "$out14" == "$(expect_line x m7 @sixth 'For the lane')" ]]; then
+if (( rc14 == 0 )) && [[ "$(head -n 1 "$dir14/out")" == "$(expect_line x m7 @sixth 'For the lane')" ]]; then
     ok "owned: unread mail is printed and exits 0, not 3"
 else
     no "owned: unread mail is printed and exits 0, not 3" "rc=$rc14 out=$out14"
+fi
+# The mail is the successor's now: without a word saying so, the old
+# session would relaunch --wait, unowned, and watch the lane for good.
+if [[ "$(wc -l <"$dir14/out")" == 2 ]] \
+    && [[ "$(tail -n 1 "$dir14/out")" == *"no longer holds @testlane"*"do not relaunch"* ]]; then
+    ok "owned: mail after unregister ends with a no-longer-holds line"
+else
+    no "owned: mail after unregister ends with a no-longer-holds line" "out=$out14"
 fi
 dir14b="$scratch/case14b"; new_env "$dir14b"
 printf 'm8\tt7\t0\t@seventh\tAlready here\n' >"$dir14b/inbox.tsv"
@@ -279,8 +287,10 @@ sid14b="$sid_base-d"
 printf 'testlane\n' >"$reg_dir/$sid14b"
 run_owned "$dir14b" "$sid14b"
 rc14b="$(cat "$dir14b/rc")"
-(( rc14b == 0 )) && ok "owned: mail unread at launch exits 0 as before" \
-    || no "owned: mail unread at launch exits 0 as before" "rc=$rc14b out=$(cat "$dir14b/out")"
+# Still registered: the mail is this session's, so no extra line.
+(( rc14b == 0 )) && [[ "$(cat "$dir14b/out")" == "$(expect_line x m8 @seventh 'Already here')" ]] \
+    && ok "owned: mail unread at launch exits 0 as before, with no extra line" \
+    || no "owned: mail unread at launch exits 0 as before, with no extra line" "rc=$rc14b out=$(cat "$dir14b/out")"
 rm -f -- "$reg_dir/$sid14b"
 
 echo "== an unowned watcher ignores registrations =="

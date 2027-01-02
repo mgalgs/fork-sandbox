@@ -45,13 +45,18 @@
 # each poll it re-reads the session's registration; once it is gone, or
 # names another lane, on two polls in a row, the watcher prints one line
 # saying so and exits 3. Exit 3 means: do NOT relaunch the watcher. Unread
-# mail on the same poll wins (printed, exit 0). A registration that cannot
+# mail on the same poll wins (printed, exit 0); if by then the registration
+# already reads as released (two checks, as for exit 3), a last line after
+# the mail says the session no longer holds <lane> and the mail is its
+# successor's -- do not act on it, do not relaunch. A registration that cannot
 # be read, or a registry directory that cannot be searched, never counts
 # as gone -- a false exit would leave a live lane deaf -- and the watcher
 # keeps waiting. Without a session id, or when the session is not
 # registered to <lane> at startup (an operator's terminal, a test, a
-# dashboard), the watcher never exits 3. Streaming mode and --once do not
-# look at registrations.
+# dashboard), the watcher never exits 3 -- so a session that is not
+# registered to <lane> must not launch --wait for it: such a watcher would
+# wake it for the lane's mail indefinitely. Streaming mode and --once do
+# not look at registrations.
 #
 # Exit codes (--wait): 0 mail printed; 1 the scan failed 5 times in a row;
 # 2 usage error; 3 this session no longer holds <lane>, do not relaunch.
@@ -140,6 +145,21 @@ reg_released() {
     return 0
 }
 
+# For an owned watcher that found mail: returns 0 when the registration
+# reads as released on two checks in a row -- the previous poll's and this
+# one, or this one and a re-check a moment later -- the same two-check rule
+# as exit 3, since a false "released" would tell a live session to go deaf.
+mail_after_release() {
+    local rc=0
+    reg_released "$owned_file" || rc=$?
+    (( rc == 0 )) || return 1
+    (( released_count >= 1 )) && return 0
+    sleep 0.5
+    rc=0
+    reg_released "$owned_file" || rc=$?
+    (( rc == 0 ))
+}
+
 if (( wait_mode )); then
     fail_count=0
     owned_file="$(owned_reg_file)"
@@ -152,6 +172,13 @@ if (( wait_mode )); then
                     [[ -n "$mid" ]] || continue
                     printf '[lane-mail] @%s new: %s -- %s (id %s)\n' "$lane" "$from" "$subject" "$mid"
                 done <<<"$unread"
+                # Mail still wins, but mail landing just after the session
+                # gave the lane up is its successor's: say so, or the old
+                # session follows the relaunch contract and, now unowned,
+                # watches the lane for good.
+                if [[ -n "$owned_file" ]] && mail_after_release; then
+                    printf '[lane-mail] @%s: this session no longer holds @%s; the mail above is for its successor; do not act on it, do not relaunch the watcher\n' "$lane" "$lane"
+                fi
                 exit 0
             fi
         else
