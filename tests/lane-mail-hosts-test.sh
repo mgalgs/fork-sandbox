@@ -42,6 +42,9 @@ trap 'rm -rf -- "$scratch"' EXIT
 mkdir -p "$scratch/home" "$scratch/tmp"
 export HOME="$scratch/home" TMPDIR="$scratch/tmp"
 unset TMUX FORK_SANDBOX_MAIL_ROOT
+# A session registered to a lane sends as it when --from is left off; this
+# suite runs as no session, whoever runs it.
+unset CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID
 
 # --- the ssh stand-in ------------------------------------------------------
 # argv: [-o K=V]... <destination> <request words...>. $SSH_TABLE lines are

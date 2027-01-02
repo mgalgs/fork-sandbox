@@ -325,5 +325,18 @@ if (( EUID != 0 )); then
     rm -f -- "$root/agents/racer/wrapped"
 fi
 
+printf '== send without --from ==\n'
+from_of() { lm show "$1" | sed -n 's/^From: //p' | head -n1; }
+CLAUDE_CODE_SESSION_ID=sender-session lm register sender-lane >/dev/null 2>&1
+id="$(printf 'hi\n' | CLAUDE_CODE_SESSION_ID=sender-session lm send --to @c --subject s --body - 2>/dev/null)"
+check "a registered session's send without --from is from its lane" "@sender-lane" "$(from_of "$id")"
+id="$(printf 'hi\n' | CLAUDE_CODE_SESSION_ID=sender-session lm send --from @noreply --to @c --subject s --body - 2>/dev/null)"
+check "an explicit --from @noreply stays one-way" "@noreply" "$(from_of "$id")"
+id="$(printf 'hi\n' | env -u CLAUDE_CODE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID "$scratch/scripts/lane-mail.sh" send --to @c --subject s --body - 2>/dev/null)"
+check "a send outside any session stays one-way" "@noreply" "$(from_of "$id")"
+id="$(printf 'hi\n' | CLAUDE_CODE_SESSION_ID=unregistered-session lm send --to @c --subject s --body - 2>/dev/null)"
+check "a send from an unregistered session stays one-way" "@noreply" "$(from_of "$id")"
+rm -f -- "$reg_dir/sender-session"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

@@ -36,6 +36,11 @@
 # with the exit status unchanged. A lane never registered (mailbox-only), a
 # remote `@lane:host`, @noreply and the sender's own lane are not checked.
 #
+# `send` without --from, run from a session registered to a lane, sends as
+# that lane: its mail must not lose its sender because a `--from` was left
+# off. Outside a registered session it stays one-way mail from @noreply,
+# as does an explicit `--from @noreply`. `reply` always needs --from.
+#
 # Broadcast. `@all` in --to or --cc of `send` or `reply` reaches every local
 # lane that `lanes` lists as `live`, `stale` or `mailbox` -- a parked lane
 # sees it when its next session resumes -- except @noreply and the sender's
@@ -1162,6 +1167,13 @@ case "$cmd" in
         if (( recip_help )); then exec "$mail_bin" "$@"; fi
         [[ -z "$recip_all_host" ]] || die "$recip_all_host: broadcast is local-only; @all takes no host (name a remote lane as @lane:host); nothing was sent"
         args=("${@:2}")
+        if [[ "$cmd" == send && -z "$recip_from" ]]; then
+            sid="$(lane_mail_session_id)"
+            if [[ -n "$sid" && -f "$LANES_DIR/$sid" ]] && lane_mail_reg_read "$LANES_DIR/$sid"; then
+                recip_from="@$lm_reg_lane"
+                args=(--from "$recip_from" "${args[@]}")
+            fi
+        fi
         for (( i = 0; i < ${#args[@]}; i++ )); do
             if [[ "${args[i]}" == --header && "${args[i+1]:-}" =~ ^[[:space:]]*[Xx]-[Ll][Aa][Nn][Ee]-[Bb][Rr][Oo][Aa][Dd][Cc][Aa][Ss][Tt][[:space:]]*: ]]; then
                 die "--header may not set X-Lane-Broadcast; address the message to @all instead"
